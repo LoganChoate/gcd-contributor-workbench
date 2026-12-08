@@ -14,6 +14,7 @@ from backend.gcd_db.exceptions import (
     SchemaCompatibilityError,
 )
 from backend.gcd_db.fts import build_fts_sidecar, search_gcd
+from backend.gcd_db.publisher_names import format_publisher_display_name
 from backend.gcd_db.schema import inspect_dump_schema
 
 __all__ = [
@@ -25,6 +26,7 @@ __all__ = [
     "search_gcd",
     "load_issue_draft",
     "clone_previous_issue_draft",
+    "format_publisher_display_name",
     "validate_safe_path",
     "open_gcd_readonly",
     "open_workbench_db",

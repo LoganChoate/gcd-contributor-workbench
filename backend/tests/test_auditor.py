@@ -295,6 +295,38 @@ class AuditorTests(unittest.TestCase):
             self.assertEqual(backlog[0].country_code, "us")
             self.assertEqual(backlog[0].country_name, "United States")
 
+    def test_non_latin_publisher_formatting_and_flexible_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = tmp / "non_latin.db"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE stddata_country (id INTEGER PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL);
+                CREATE TABLE gcd_publisher (id INTEGER PRIMARY KEY, name TEXT NOT NULL, country_id INTEGER, notes TEXT DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE gcd_series (id INTEGER PRIMARY KEY, name TEXT NOT NULL, publisher_id INTEGER NOT NULL, country_id INTEGER, deleted INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE gcd_issue (id INTEGER PRIMARY KEY, series_id INTEGER NOT NULL, number TEXT NOT NULL, is_indexed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE gcd_story_type (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE gcd_story (id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL, sequence_number INTEGER NOT NULL, type_id INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+                INSERT INTO stddata_country VALUES (1, 'jp', 'Japan');
+                INSERT INTO gcd_publisher VALUES (777, '三省堂', 1, '', 0);
+                INSERT INTO gcd_series VALUES (10, 'Sample Manga', 777, 1, 0);
+                INSERT INTO gcd_issue VALUES (100, 10, '1', 0, 0);
+                INSERT INTO gcd_story_type VALUES (19, 'comic story');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            wb_path = tmp / "workbench.db"
+            summary = run_audit_snapshot(db_path, wb_path)
+            self.assertEqual(summary.by_publisher[0].label, "三省堂 [Sanseido]")
+            self.assertEqual(summary.top_impact_targets[0].publisher_name, "三省堂 [Sanseido]")
+
+            for query in ("三省堂 [Sanseido]", "三省堂", "sanseido", "777"):
+                hits = query_impact_targets(wb_path, publisher=query)
+                self.assertEqual([h.gcd_issue_id for h in hits], [100], f"failed for query={query!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,7 @@ from backend.gcd_db.connection import (
     validate_safe_path,
 )
 from backend.gcd_db.exceptions import SchemaCompatibilityError
+from backend.gcd_db.publisher_names import format_publisher_display_name
 from backend.gcd_db.schema import get_usable_columns, inspect_connection_schema
 from shared.schemas.models import (
     AuditSnapshotSummary,
@@ -214,10 +215,22 @@ def run_audit_snapshot(
 
         publishers: dict[int, tuple[str, int | None]] = {}
         pub_country_expr = "p.country_id" if "country_id" in pub_cols else "NULL"
-        for pid, pname, p_cid in conn.execute(
-            f"SELECT p.id, p.name, {pub_country_expr} FROM gcd_publisher p WHERE {_not_deleted('p', pub_cols)}"
+        pub_notes_expr = (
+            "COALESCE(p.notes, '')"
+            if "notes" in set(report["tables"].get("gcd_publisher", {}).get("columns", []))
+            else "''"
+        )
+        for pid, pname, p_cid, p_notes in conn.execute(
+            f"SELECT p.id, p.name, {pub_country_expr}, {pub_notes_expr} FROM gcd_publisher p WHERE {_not_deleted('p', pub_cols)}"
         ).fetchall():
-            publishers[int(pid)] = (str(pname), int(p_cid) if p_cid is not None else None)
+            cid_int = int(p_cid) if p_cid is not None else None
+            ctry_code = countries[cid_int][0] if cid_int is not None and cid_int in countries else ""
+            formatted_name = format_publisher_display_name(
+                str(pname),
+                notes=str(p_notes or ""),
+                country_code=ctry_code,
+            )
+            publishers[int(pid)] = (formatted_name, cid_int)
         total_publishers = len(publishers)
 
         series_info: dict[int, tuple[str, int, int | None, str, str]] = {}
@@ -678,6 +691,7 @@ def run_audit_snapshot(
                         snapshot_id,
                         iid,
                         sid,
+                        pid,
                         pub_name,
                         ctry_key,
                         ctry_name,

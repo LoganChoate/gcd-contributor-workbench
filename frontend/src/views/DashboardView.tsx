@@ -102,6 +102,8 @@ export function DashboardView({
     "gcd_official" | "precision"
   >("gcd_official");
   const [drilldownTab, setDrilldownTab] = useState<DrilldownTab>("publisher");
+  const [dimensionSearch, setDimensionSearch] = useState("");
+  const [showAllDimensions, setShowAllDimensions] = useState(false);
   const [queueMode, setQueueMode] = useState<QueueModeFilter>("backlog");
   const [publisherFilter, setPublisherFilter] = useState("");
   const [decadeFilter, setDecadeFilter] = useState("");
@@ -235,11 +237,22 @@ export function DashboardView({
       ) {
         return false;
       }
-      if (
-        publisherFilter &&
-        t.publisher_name.toLowerCase() !== publisherFilter.toLowerCase()
-      ) {
-        return false;
+      if (!offlinePreview && hasCustomFilters) {
+        return true;
+      }
+      if (publisherFilter) {
+        const pf = publisherFilter.toLowerCase();
+        const matchedPub = summary.by_publisher.find(
+          (p) => p.key.toLowerCase() === pf || p.label.toLowerCase() === pf,
+        );
+        const pubName = t.publisher_name.toLowerCase();
+        const matchesDirect = pubName === pf || pubName.includes(pf);
+        const matchesDim = matchedPub
+          ? pubName === matchedPub.label.toLowerCase() ||
+            pubName.includes(matchedPub.label.toLowerCase()) ||
+            matchedPub.label.toLowerCase().includes(pubName)
+          : false;
+        if (!matchesDirect && !matchesDim) return false;
       }
       if (decadeFilter) {
         const decadeNum = Number.parseInt(decadeFilter, 10);
@@ -267,6 +280,7 @@ export function DashboardView({
     targets,
     summary.top_backlog_targets,
     summary.top_precision_targets,
+    summary.by_publisher,
     queueMode,
     publisherFilter,
     decadeFilter,
@@ -281,9 +295,27 @@ export function DashboardView({
     return summary.by_country;
   }, [drilldownTab, summary]);
 
+  const filteredDimensions: DimensionBreakdown[] = useMemo(() => {
+    const q = dimensionSearch.trim().toLowerCase();
+    if (!q) return activeDimensions;
+    return activeDimensions.filter(
+      (d) =>
+        d.label.toLowerCase().includes(q) || d.key.toLowerCase().includes(q),
+    );
+  }, [activeDimensions, dimensionSearch]);
+
+  const visibleDimensions: DimensionBreakdown[] = useMemo(() => {
+    if (dimensionSearch.trim() || showAllDimensions) {
+      return filteredDimensions;
+    }
+    return filteredDimensions.slice(0, 12);
+  }, [filteredDimensions, dimensionSearch, showAllDimensions]);
+
   const handleDimensionClick = (item: DimensionBreakdown) => {
     if (item.dimension === "publisher") {
-      setPublisherFilter((prev) => (prev === item.key ? "" : item.key));
+      setPublisherFilter((prev) =>
+        prev === item.key || prev === item.label ? "" : item.key,
+      );
     } else if (item.dimension === "decade") {
       setDecadeFilter((prev) => (prev === item.key ? "" : item.key));
     } else if (item.dimension === "country") {
@@ -775,7 +807,11 @@ export function DashboardView({
                 <button
                   key={tab}
                   type="button"
-                  onClick={() => setDrilldownTab(tab)}
+                  onClick={() => {
+                    setDrilldownTab(tab);
+                    setDimensionSearch("");
+                    setShowAllDimensions(false);
+                  }}
                   className={`rounded-md px-3 py-1 text-xs font-semibold capitalize transition ${
                     drilldownTab === tab
                       ? "bg-white text-slate-900 shadow-xs"
@@ -788,49 +824,85 @@ export function DashboardView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {activeDimensions.map((dim) => {
-              const isSelected =
-                (dim.dimension === "publisher" && publisherFilter === dim.key) ||
-                (dim.dimension === "decade" && decadeFilter === dim.key) ||
-                (dim.dimension === "country" &&
-                  (countryFilter === dim.key || countryFilter === dim.label));
-
-              return (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="relative flex-1 min-w-[200px]">
+              <input
+                type="search"
+                value={dimensionSearch}
+                onChange={(e) => setDimensionSearch(e.target.value)}
+                placeholder={`Search ${drilldownTab}s (e.g. native or English/phonetic name)...`}
+                aria-label={`Search ${drilldownTab}s`}
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-amber-500 focus:bg-white focus:outline-none"
+              />
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-slate-500 tabular-nums">
+              <span>
+                Showing {visibleDimensions.length} of{" "}
+                {filteredDimensions.length}
+              </span>
+              {!dimensionSearch.trim() && filteredDimensions.length > 12 && (
                 <button
-                  key={`${dim.dimension}-${dim.key}`}
                   type="button"
-                  onClick={() => handleDimensionClick(dim)}
-                  className={`rounded-xl border p-3.5 text-left transition ${
-                    isSelected
-                      ? "border-amber-500 bg-amber-50/70 ring-1 ring-amber-400"
-                      : "border-slate-200 bg-slate-50/50 hover:border-slate-300 hover:bg-slate-50"
-                  }`}
+                  onClick={() => setShowAllDimensions((prev) => !prev)}
+                  className="font-semibold text-amber-700 hover:underline"
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm font-semibold text-slate-900">
-                      {dim.label}
-                    </span>
-                    <span className="text-sm font-bold text-slate-900 tabular-nums">
-                      {dim.completeness_pct.toFixed(1)}%
-                    </span>
-                  </div>
-                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
-                    <div
-                      className="h-full rounded-full bg-emerald-600"
-                      style={{ width: `${dim.completeness_pct}%` }}
-                    />
-                  </div>
-                  <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
-                    <span>{dim.total_issues.toLocaleString()} issues</span>
-                    <span>
-                      {dim.skeleton_issues.toLocaleString()} skeleton
-                    </span>
-                  </div>
+                  {showAllDimensions ? "Show top 12" : "Show all"}
                 </button>
-              );
-            })}
+              )}
+            </div>
           </div>
+
+          {visibleDimensions.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-500">
+              No {drilldownTab}s match &ldquo;{dimensionSearch}&rdquo;.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {visibleDimensions.map((dim) => {
+                const isSelected =
+                  (dim.dimension === "publisher" &&
+                    (publisherFilter === dim.key ||
+                      publisherFilter === dim.label)) ||
+                  (dim.dimension === "decade" && decadeFilter === dim.key) ||
+                  (dim.dimension === "country" &&
+                    (countryFilter === dim.key || countryFilter === dim.label));
+
+                return (
+                  <button
+                    key={`${dim.dimension}-${dim.key}`}
+                    type="button"
+                    onClick={() => handleDimensionClick(dim)}
+                    className={`rounded-xl border p-3.5 text-left transition ${
+                      isSelected
+                        ? "border-amber-500 bg-amber-50/70 ring-1 ring-amber-400"
+                        : "border-slate-200 bg-slate-50/50 hover:border-slate-300 hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-slate-900">
+                        {dim.label}
+                      </span>
+                      <span className="shrink-0 text-sm font-bold text-slate-900 tabular-nums">
+                        {dim.completeness_pct.toFixed(1)}%
+                      </span>
+                    </div>
+                    <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                      <div
+                        className="h-full rounded-full bg-emerald-600"
+                        style={{ width: `${dim.completeness_pct}%` }}
+                      />
+                    </div>
+                    <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+                      <span>{dim.total_issues.toLocaleString()} issues</span>
+                      <span>
+                        {dim.skeleton_issues.toLocaleString()} skeleton
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       </section>
 

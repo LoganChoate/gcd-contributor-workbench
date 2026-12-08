@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS audit_impact_targets (
     snapshot_id TEXT NOT NULL,
     gcd_issue_id INTEGER NOT NULL,
     gcd_series_id INTEGER NOT NULL,
+    publisher_id INTEGER NOT NULL DEFAULT 0,
     publisher_name TEXT NOT NULL,
     country_code TEXT NOT NULL DEFAULT '',
     country_name TEXT NOT NULL DEFAULT '',
@@ -74,20 +75,24 @@ CREATE INDEX IF NOT EXISTS idx_audit_targets_filters
 
 _INSERT_TARGET_SQL = """
 INSERT INTO audit_impact_targets (
-    snapshot_id, gcd_issue_id, gcd_series_id, publisher_name,
+    snapshot_id, gcd_issue_id, gcd_series_id, publisher_id, publisher_name,
     country_code, country_name,
     series_name, issue_number, publication_date, year, decade,
     completeness_status, gcd_is_indexed, priority_mode,
     missing_categories_json, series_completeness_pct, series_total_issues,
     impact_score, effort_tier, rationale, comics_org_url
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA_SQL)
     existing_cols = set(get_table_columns(conn, "audit_impact_targets"))
+    if "publisher_id" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE audit_impact_targets ADD COLUMN publisher_id INTEGER NOT NULL DEFAULT 0"
+        )
     if "gcd_is_indexed" not in existing_cols:
         conn.execute(
             "ALTER TABLE audit_impact_targets ADD COLUMN gcd_is_indexed INTEGER NOT NULL DEFAULT 0"
@@ -114,6 +119,12 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_audit_targets_country
             ON audit_impact_targets (snapshot_id, country_code)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_audit_targets_publisher_id
+            ON audit_impact_targets (snapshot_id, publisher_id)
         """
     )
 
@@ -305,15 +316,21 @@ def query_impact_targets(
         params: list[object] = [snapshot_id]
 
         if publisher is not None and publisher.strip():
+            pub_clean = publisher.strip()
             escaped = (
-                publisher.strip()
-                .lower()
+                pub_clean.lower()
                 .replace("\\", "\\\\")
                 .replace("%", "\\%")
                 .replace("_", "\\_")
             )
-            where_clauses.append("LOWER(publisher_name) LIKE ? ESCAPE '\\'")
-            params.append(f"%{escaped}%")
+            if pub_clean.isdigit() and "publisher_id" in cols:
+                where_clauses.append(
+                    "(publisher_id = ? OR LOWER(publisher_name) LIKE ? ESCAPE '\\')"
+                )
+                params.extend([int(pub_clean), f"%{escaped}%"])
+            else:
+                where_clauses.append("LOWER(publisher_name) LIKE ? ESCAPE '\\'")
+                params.append(f"%{escaped}%")
 
         if decade is not None and decade.strip():
             where_clauses.append("decade = ?")
