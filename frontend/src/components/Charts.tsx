@@ -10,6 +10,12 @@ interface CompletenessDonutChartProps {
   partial: number;
   skeleton: number;
   overallPct: number;
+  labels?: {
+    complete: string;
+    partial: string;
+    skeleton: string;
+    centerCaption: string;
+  };
 }
 
 export function CompletenessDonutChart({
@@ -17,6 +23,12 @@ export function CompletenessDonutChart({
   partial,
   skeleton,
   overallPct,
+  labels = {
+    complete: "Complete",
+    partial: "Partial",
+    skeleton: "Skeleton",
+    centerCaption: "Complete",
+  },
 }: CompletenessDonutChartProps) {
   const total = Math.max(complete + partial + skeleton, 1);
   const radius = 58;
@@ -28,7 +40,7 @@ export function CompletenessDonutChart({
 
   const segments = [
     {
-      label: "Complete",
+      label: labels.complete,
       count: complete,
       pct: (complete / total) * 100,
       color: "#059669",
@@ -37,7 +49,7 @@ export function CompletenessDonutChart({
       offset: 0,
     },
     {
-      label: "Partial",
+      label: labels.partial,
       count: partial,
       pct: (partial / total) * 100,
       color: "#d97706",
@@ -46,7 +58,7 @@ export function CompletenessDonutChart({
       offset: -completeLen,
     },
     {
-      label: "Skeleton",
+      label: labels.skeleton,
       count: skeleton,
       pct: (skeleton / total) * 100,
       color: "#e11d48",
@@ -93,7 +105,7 @@ export function CompletenessDonutChart({
             {overallPct.toFixed(1)}%
           </span>
           <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500">
-            Complete
+            {labels.centerCaption}
           </span>
         </div>
       </div>

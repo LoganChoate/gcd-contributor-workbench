@@ -98,6 +98,9 @@ export function DashboardView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Filters
+  const [completenessView, setCompletenessView] = useState<
+    "gcd_official" | "precision"
+  >("gcd_official");
   const [drilldownTab, setDrilldownTab] = useState<DrilldownTab>("publisher");
   const [queueMode, setQueueMode] = useState<QueueModeFilter>("backlog");
   const [publisherFilter, setPublisherFilter] = useState("");
@@ -336,20 +339,95 @@ export function DashboardView({
     publisherFilter || decadeFilter || categoryFilter || effortFilter,
   );
 
+  const official = summary.gcd_official_status;
+  const activeCompletenessView = official ? completenessView : "precision";
+  const officialPartialCount = official
+    ? official.partial_no_pages_2 +
+      official.partial_ten_percent_3 +
+      official.cover_only_1
+    : 0;
+
+  const activeOverallPct =
+    activeCompletenessView === "gcd_official" && official
+      ? official.gcd_full_index_pct
+      : summary.overall_completeness_pct;
+  const activeCompleteCount =
+    activeCompletenessView === "gcd_official" && official
+      ? official.full_index_10
+      : summary.complete_issues;
+  const activePartialCount =
+    activeCompletenessView === "gcd_official" && official
+      ? officialPartialCount
+      : summary.partial_issues;
+  const activeSkeletonCount =
+    activeCompletenessView === "gcd_official" && official
+      ? official.skeleton_0
+      : summary.skeleton_issues;
+
+  const comparisonCaption = official
+    ? activeCompletenessView === "gcd_official"
+      ? `Gold-Standard Precision (strict page/barcode/creator/synopsis): ${summary.overall_completeness_pct.toFixed(1)}% (${summary.complete_issues.toLocaleString()} issues)`
+      : `GCD Official Full Index (is_indexed = 10): ${official.gcd_full_index_pct.toFixed(1)}% (${official.full_index_10.toLocaleString()} issues)`
+    : null;
+
   return (
     <div className="space-y-6">
       {/* Top KPI Cards */}
-      <section aria-label="Completeness Overview">
+      <section aria-label="Completeness Overview" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-sm font-semibold text-slate-900">
+              Overall Completeness
+            </h1>
+            {comparisonCaption && (
+              <p className="text-xs text-slate-500">{comparisonCaption}</p>
+            )}
+          </div>
+
+          {official && (
+            <div
+              className="inline-flex rounded-lg border border-slate-200 bg-white p-1 shadow-xs"
+              role="group"
+              aria-label="Overall completeness metric mode"
+            >
+              <button
+                type="button"
+                onClick={() => setCompletenessView("gcd_official")}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                  activeCompletenessView === "gcd_official"
+                    ? "bg-slate-900 text-amber-300 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                GCD Official (is_indexed)
+              </button>
+              <button
+                type="button"
+                onClick={() => setCompletenessView("precision")}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                  activeCompletenessView === "precision"
+                    ? "bg-slate-900 text-amber-300 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                Gold-Standard Precision
+              </button>
+            </div>
+          )}
+        </div>
+
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="text-xs font-medium text-slate-500">
               Overall Completeness
             </div>
             <div className="mt-1 text-2xl font-bold text-slate-900 tabular-nums">
-              {summary.overall_completeness_pct.toFixed(1)}%
+              {activeOverallPct.toFixed(1)}%
             </div>
             <div className="mt-1 text-[11px] text-slate-500">
-              {summary.complete_issues.toLocaleString()} complete
+              {activeCompletenessView === "gcd_official"
+                ? `${activeCompleteCount.toLocaleString()} · GCD Official Full Index (is_indexed = 10)`
+                : `${activeCompleteCount.toLocaleString()} · Gold-Standard Complete`}
             </div>
           </div>
 
@@ -367,25 +445,33 @@ export function DashboardView({
 
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="text-xs font-medium text-slate-500">
-              Partial Issues
+              {activeCompletenessView === "gcd_official"
+                ? "Partial / Cover (1–3)"
+                : "Partial Issues"}
             </div>
             <div className="mt-1 text-2xl font-bold text-amber-600 tabular-nums">
-              {summary.partial_issues.toLocaleString()}
+              {activePartialCount.toLocaleString()}
             </div>
             <div className="mt-1 text-[11px] text-slate-500">
-              Missing high-precision fields
+              {activeCompletenessView === "gcd_official"
+                ? "is_indexed = 1, 2, or 3"
+                : "Missing high-precision fields"}
             </div>
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="text-xs font-medium text-slate-500">
-              Skeleton / Unindexed
+              {activeCompletenessView === "gcd_official"
+                ? "Skeleton (0)"
+                : "Skeleton / Unindexed"}
             </div>
             <div className="mt-1 text-2xl font-bold text-rose-600 tabular-nums">
-              {summary.skeleton_issues.toLocaleString()}
+              {activeSkeletonCount.toLocaleString()}
             </div>
             <div className="mt-1 text-[11px] text-slate-500">
-              0 sequences or unindexed
+              {activeCompletenessView === "gcd_official"
+                ? "is_indexed = 0"
+                : "0 sequences or unindexed"}
             </div>
           </div>
 
@@ -562,19 +648,46 @@ export function DashboardView({
       <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5">
           <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900">
-              Issue Completeness Breakdown
-            </h2>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Issue Completeness Breakdown
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                {activeCompletenessView === "gcd_official"
+                  ? "GCD Official (is_indexed)"
+                  : "Gold-Standard Precision"}
+              </p>
+            </div>
             <span className="text-xs text-slate-500">
               {summary.dump_date ?? "Latest snapshot"}
             </span>
           </div>
           <CompletenessDonutChart
-            complete={summary.complete_issues}
-            partial={summary.partial_issues}
-            skeleton={summary.skeleton_issues}
-            overallPct={summary.overall_completeness_pct}
+            complete={activeCompleteCount}
+            partial={activePartialCount}
+            skeleton={activeSkeletonCount}
+            overallPct={activeOverallPct}
+            labels={
+              activeCompletenessView === "gcd_official"
+                ? {
+                    complete: "Full Index (10)",
+                    partial: "Partial / Cover (1–3)",
+                    skeleton: "Skeleton (0)",
+                    centerCaption: "Full Index",
+                  }
+                : {
+                    complete: "Complete",
+                    partial: "Partial",
+                    skeleton: "Skeleton",
+                    centerCaption: "Complete",
+                  }
+            }
           />
+          {comparisonCaption && (
+            <p className="mt-3 border-t border-slate-100 pt-2.5 text-[11px] text-slate-500">
+              {comparisonCaption}
+            </p>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-7">
