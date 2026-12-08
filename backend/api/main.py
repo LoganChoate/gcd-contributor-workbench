@@ -385,6 +385,7 @@ _ALLOWED_AUDIT_MODES = frozenset({"all", "backlog", "precision"})
 def audit_targets(
     publisher: Annotated[str | None, Query()] = None,
     decade: Annotated[str | None, Query()] = None,
+    country: Annotated[str | None, Query()] = None,
     category: Annotated[str | None, Query()] = None,
     effort: Annotated[str | None, Query()] = None,
     mode: Annotated[str | None, Query()] = None,
@@ -411,10 +412,13 @@ def audit_targets(
         "offset": offset,
     }
     sig = inspect.signature(query_targets)
-    if "mode" in sig.parameters or any(
+    accepts_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    ):
+    )
+    if "mode" in sig.parameters or accepts_var_kw:
         kwargs["mode"] = normalized_mode
+    if "country" in sig.parameters or accepts_var_kw:
+        kwargs["country"] = country or None
 
     return query_targets(cfg.workbench_db_path, **kwargs)
 

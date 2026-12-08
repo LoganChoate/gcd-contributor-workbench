@@ -168,6 +168,8 @@ export interface ImpactTarget {
   gcd_issue_id: number;
   gcd_series_id: number;
   publisher_name: string;
+  country_code: string;
+  country_name: string;
   series_name: string;
   issue_number: string;
   publication_date: string;

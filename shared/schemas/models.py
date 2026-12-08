@@ -230,6 +230,8 @@ class ImpactTarget(BaseModel):
     gcd_issue_id: int
     gcd_series_id: int
     publisher_name: str
+    country_code: str = ""
+    country_name: str = ""
     series_name: str
     issue_number: str
     publication_date: str = ""

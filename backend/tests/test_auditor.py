@@ -149,6 +149,14 @@ class AuditorTests(unittest.TestCase):
             all_mode = query_impact_targets(wb_path, mode="all")
             self.assertEqual(len(all_mode), 3)
 
+            us_code = query_impact_targets(wb_path, country="us")
+            self.assertEqual(len(us_code), 3)
+            self.assertTrue(all(t.country_code == "us" and t.country_name == "United States" for t in us_code))
+            us_name = query_impact_targets(wb_path, country="United States")
+            self.assertEqual(len(us_name), 3)
+            jp_empty = query_impact_targets(wb_path, country="jp")
+            self.assertEqual(jp_empty, [])
+
             with self.assertRaises(AuditError):
                 query_impact_targets(wb_path, category="not_a_real_category")
             with self.assertRaises(AuditError):
@@ -282,8 +290,10 @@ class AuditorTests(unittest.TestCase):
             conn.close()
 
             run_audit_snapshot(dump_path, wb_path)
-            backlog = query_impact_targets(wb_path, mode="backlog")
+            backlog = query_impact_targets(wb_path, mode="backlog", country="us")
             self.assertEqual([t.gcd_issue_id for t in backlog], [20002, 20001])
+            self.assertEqual(backlog[0].country_code, "us")
+            self.assertEqual(backlog[0].country_name, "United States")
 
 
 if __name__ == "__main__":

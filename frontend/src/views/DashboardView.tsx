@@ -105,6 +105,7 @@ export function DashboardView({
   const [queueMode, setQueueMode] = useState<QueueModeFilter>("backlog");
   const [publisherFilter, setPublisherFilter] = useState("");
   const [decadeFilter, setDecadeFilter] = useState("");
+  const [countryFilter, setCountryFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<GapCategory | "">("");
   const [effortFilter, setEffortFilter] = useState<EffortTier | "">("");
 
@@ -159,6 +160,7 @@ export function DashboardView({
       const res = await apiClient.getAuditTargets({
         publisher: publisherFilter || undefined,
         decade: decadeFilter || undefined,
+        country: countryFilter || undefined,
         category: categoryFilter || undefined,
         effort: effortFilter || undefined,
         mode: queueMode,
@@ -175,6 +177,7 @@ export function DashboardView({
     offlinePreview,
     publisherFilter,
     decadeFilter,
+    countryFilter,
     categoryFilter,
     effortFilter,
     queueMode,
@@ -190,7 +193,11 @@ export function DashboardView({
 
   const filteredTargets = useMemo(() => {
     const hasCustomFilters = Boolean(
-      publisherFilter || decadeFilter || categoryFilter || effortFilter,
+      publisherFilter ||
+        decadeFilter ||
+        countryFilter ||
+        categoryFilter ||
+        effortFilter,
     );
 
     let source: ImpactTarget[];
@@ -241,6 +248,12 @@ export function DashboardView({
           if (tDecade !== decadeNum) return false;
         }
       }
+      if (countryFilter) {
+        const cf = countryFilter.toLowerCase();
+        const matchCode = (t.country_code || "").toLowerCase() === cf;
+        const matchName = (t.country_name || "").toLowerCase() === cf;
+        if (!matchCode && !matchName) return false;
+      }
       if (categoryFilter && !t.missing_categories.includes(categoryFilter)) {
         return false;
       }
@@ -257,6 +270,7 @@ export function DashboardView({
     queueMode,
     publisherFilter,
     decadeFilter,
+    countryFilter,
     categoryFilter,
     effortFilter,
   ]);
@@ -272,6 +286,10 @@ export function DashboardView({
       setPublisherFilter((prev) => (prev === item.key ? "" : item.key));
     } else if (item.dimension === "decade") {
       setDecadeFilter((prev) => (prev === item.key ? "" : item.key));
+    } else if (item.dimension === "country") {
+      setCountryFilter((prev) =>
+        prev === item.key || prev === item.label ? "" : item.key,
+      );
     }
   };
 
@@ -331,12 +349,17 @@ export function DashboardView({
   const clearFilters = () => {
     setPublisherFilter("");
     setDecadeFilter("");
+    setCountryFilter("");
     setCategoryFilter("");
     setEffortFilter("");
   };
 
   const hasActiveFilters = Boolean(
-    publisherFilter || decadeFilter || categoryFilter || effortFilter,
+    publisherFilter ||
+      decadeFilter ||
+      countryFilter ||
+      categoryFilter ||
+      effortFilter,
   );
 
   const official = summary.gcd_official_status;
@@ -744,7 +767,7 @@ export function DashboardView({
                 Dimension Drilldown
               </h2>
               <p className="text-xs text-slate-500">
-                Select a publisher or decade to filter targets
+                Click any publisher, decade, or country card below to filter the Impact Queue (click again to clear)
               </p>
             </div>
             <div className="inline-flex rounded-lg bg-slate-100 p-1">
@@ -769,7 +792,9 @@ export function DashboardView({
             {activeDimensions.map((dim) => {
               const isSelected =
                 (dim.dimension === "publisher" && publisherFilter === dim.key) ||
-                (dim.dimension === "decade" && decadeFilter === dim.key);
+                (dim.dimension === "decade" && decadeFilter === dim.key) ||
+                (dim.dimension === "country" &&
+                  (countryFilter === dim.key || countryFilter === dim.label));
 
               return (
                 <button
@@ -879,6 +904,20 @@ export function DashboardView({
             </select>
 
             <select
+              aria-label="Filter by country"
+              value={countryFilter}
+              onChange={(e) => setCountryFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+            >
+              <option value="">All Countries</option>
+              {summary.by_country.map((c) => (
+                <option key={c.key} value={c.key}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+
+            <select
               aria-label="Filter by effort tier"
               value={effortFilter}
               onChange={(e) =>
@@ -936,6 +975,11 @@ export function DashboardView({
                       <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-700">
                         {target.completeness_status}
                       </span>
+                      {(target.country_name || target.country_code) && (
+                        <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800">
+                          {target.country_name || target.country_code.toUpperCase()}
+                        </span>
+                      )}
                       <a
                         href={target.comics_org_url}
                         target="_blank"

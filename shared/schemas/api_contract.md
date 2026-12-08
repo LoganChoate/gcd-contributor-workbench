@@ -10,7 +10,7 @@ All endpoints live under `/api` on the FastAPI backend (`backend/api/`) and use 
 ## Completeness & High-Value Gap Analytics (`backend/auditor`)
 - `GET /api/audit/latest` -> `AuditSnapshotSummary`
 - `GET /api/audit/history` -> `list[AuditSnapshotHistoryPoint]`
-- `GET /api/audit/targets?publisher=&decade=&category=&effort=&mode=&limit=50&offset=0` -> `list[ImpactTarget]` (`mode` in `all | backlog | precision`)
+- `GET /api/audit/targets?publisher=&decade=&country=&category=&effort=&mode=&limit=50&offset=0` -> `list[ImpactTarget]` (`mode` in `all | backlog | precision`)
 - `POST /api/audit/targets/{gcd_issue_id}/forum-request` -> `ForumVerificationRequest`
 
 ## GCD Offline Search & Prefill (`backend/gcd_db`)

@@ -618,7 +618,7 @@ def run_audit_snapshot(
                     )
                     effective_series_pct = s_full10_pct if has_official_10 else s_pct
 
-                series_name = series_info[sid][0]
+                series_name, pid, _, ctry_key, ctry_name = series_info[sid]
                 pub_name = publishers[pid][0]
                 url = f"https://www.comics.org/issue/{iid}/"
                 dec = decade_label(yr)
@@ -629,6 +629,8 @@ def run_audit_snapshot(
                         gcd_issue_id=iid,
                         gcd_series_id=sid,
                         publisher_name=pub_name,
+                        country_code=ctry_key,
+                        country_name=ctry_name,
                         series_name=series_name,
                         issue_number=number_s,
                         publication_date=pub_date_s,
@@ -677,6 +679,8 @@ def run_audit_snapshot(
                         iid,
                         sid,
                         pub_name,
+                        ctry_key,
+                        ctry_name,
                         series_name,
                         number_s,
                         pub_date_s,

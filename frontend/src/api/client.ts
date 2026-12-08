@@ -157,6 +157,7 @@ export const apiClient = {
     const query = new URLSearchParams();
     if (params.publisher) query.set("publisher", params.publisher);
     if (params.decade) query.set("decade", params.decade);
+    if (params.country) query.set("country", params.country);
     if (params.category) query.set("category", params.category);
     if (params.effort) query.set("effort", params.effort);
     if (params.mode) query.set("mode", params.mode);

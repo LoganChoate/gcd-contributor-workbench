@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS audit_impact_targets (
     gcd_issue_id INTEGER NOT NULL,
     gcd_series_id INTEGER NOT NULL,
     publisher_name TEXT NOT NULL,
+    country_code TEXT NOT NULL DEFAULT '',
+    country_name TEXT NOT NULL DEFAULT '',
     series_name TEXT NOT NULL,
     issue_number TEXT NOT NULL,
     publication_date TEXT NOT NULL,
@@ -73,12 +75,13 @@ CREATE INDEX IF NOT EXISTS idx_audit_targets_filters
 _INSERT_TARGET_SQL = """
 INSERT INTO audit_impact_targets (
     snapshot_id, gcd_issue_id, gcd_series_id, publisher_name,
+    country_code, country_name,
     series_name, issue_number, publication_date, year, decade,
     completeness_status, gcd_is_indexed, priority_mode,
     missing_categories_json, series_completeness_pct, series_total_issues,
     impact_score, effort_tier, rationale, comics_org_url
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -93,10 +96,24 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE audit_impact_targets ADD COLUMN priority_mode TEXT NOT NULL DEFAULT 'precision'"
         )
+    if "country_code" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE audit_impact_targets ADD COLUMN country_code TEXT NOT NULL DEFAULT ''"
+        )
+    if "country_name" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE audit_impact_targets ADD COLUMN country_name TEXT NOT NULL DEFAULT ''"
+        )
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_audit_targets_mode_rank
             ON audit_impact_targets (snapshot_id, priority_mode, impact_score DESC, gcd_issue_id ASC)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_audit_targets_country
+            ON audit_impact_targets (snapshot_id, country_code)
         """
     )
 
@@ -232,6 +249,7 @@ def query_impact_targets(
     category: str | None = None,
     effort: str | None = None,
     mode: str | None = None,
+    country: str | None = None,
     limit: int = 50,
     offset: int = 0,
     *,
@@ -313,6 +331,11 @@ def query_impact_targets(
             where_clauses.append("priority_mode = ?")
             params.append(mode_filter)
 
+        if country is not None and country.strip() and "country_code" in cols and "country_name" in cols:
+            c_clean = country.strip()
+            where_clauses.append("(LOWER(country_code) = LOWER(?) OR LOWER(country_name) = LOWER(?))")
+            params.extend([c_clean, c_clean])
+
         params.extend([clamped_limit, offset])
         sql = f"""
             SELECT *
@@ -328,6 +351,8 @@ def query_impact_targets(
                 gcd_issue_id=int(row["gcd_issue_id"]),
                 gcd_series_id=int(row["gcd_series_id"]),
                 publisher_name=str(row["publisher_name"]),
+                country_code=str(row["country_code"] or "") if "country_code" in cols else "",
+                country_name=str(row["country_name"] or "") if "country_name" in cols else "",
                 series_name=str(row["series_name"]),
                 issue_number=str(row["issue_number"]),
                 publication_date=str(row["publication_date"] or ""),

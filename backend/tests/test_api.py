@@ -332,6 +332,14 @@ class EndToEndApiWiringTests(unittest.TestCase):
                 precision_targets = audit_targets(mode="precision", limit=10, offset=0)
                 self.assertIsInstance(precision_targets, list)
 
+                country_code_targets = audit_targets(country="us", limit=10, offset=0)
+                self.assertIsInstance(country_code_targets, list)
+
+                country_name_targets = audit_targets(
+                    country="United States", limit=10, offset=0
+                )
+                self.assertIsInstance(country_name_targets, list)
+
                 with self.assertRaises(BadRequestError) as bad_mode_ctx:
                     audit_targets(mode="invalid_mode")
                 self.assertEqual(bad_mode_ctx.exception.status_code, 400)

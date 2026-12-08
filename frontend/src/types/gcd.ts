@@ -47,6 +47,7 @@ export interface DumpStatusResponse {
 export interface AuditTargetsQuery {
   publisher?: string;
   decade?: string;
+  country?: string;
   category?: string;
   effort?: string;
   mode?: "all" | import("@shared/schemas/types").PriorityMode;
