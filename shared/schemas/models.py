@@ -1,0 +1,323 @@
+"""Canonical Pydantic v2 contracts shared across all backend modules and API routes.
+
+LOCKED CONTRACT: Update this file and shared/schemas/types.ts together before
+changing payload shapes across parallel worker modules.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import Enum
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------------------
+# Core GCD Enums
+# ---------------------------------------------------------------------------
+
+
+class StoryType(str, Enum):
+    COVER = "cover"
+    COMIC_STORY = "comic story"
+    TEXT_STORY = "text story"
+    TEXT_ARTICLE = "text article"
+    LETTERS_PAGE = "letters page"
+    ADVERTISEMENT = "advertisement"
+    PINUP = "pinup"
+    COVER_REPRINT = "cover reprint"
+    CARTOON = "cartoon"
+    CREDITS_TITLE_PAGE = "credits, title page"
+    BLANK_PAGES = "blank page(s)"
+    PROMO = "promo (ad from the publisher)"
+    STATEMENT_OF_OWNERSHIP = "statement of ownership"
+    ILLUSTRATION = "illustration"
+    OTHER = "other"
+
+
+class CreditRole(str, Enum):
+    SCRIPT = "script"
+    PENCILS = "pencils"
+    INKS = "inks"
+    COLORS = "colors"
+    LETTERS = "letters"
+    EDITING = "editing"
+
+
+class ValidationSeverity(str, Enum):
+    ERROR = "error"
+    WARNING = "warning"
+    INFO = "info"
+
+
+class CompletenessStatus(str, Enum):
+    COMPLETE = "complete"
+    PARTIAL = "partial"
+    SKELETON = "skeleton"
+
+
+class GapCategory(str, Enum):
+    UNINDEXED = "unindexed"
+    MISSING_PAGE_COUNT = "missing_page_count"
+    MISSING_BARCODE_OR_ISBN = "missing_barcode_or_isbn"
+    MISSING_PUBLICATION_DATE = "missing_publication_date"
+    MISSING_PRICE = "missing_price"
+    MISSING_INDICIA_PUBLISHER = "missing_indicia_publisher"
+    UNLINKED_CREATORS = "unlinked_creators"
+    MISSING_STORY_CREDITS = "missing_story_credits"
+    MISSING_SYNOPSIS = "missing_synopsis"
+    MISSING_CHARACTERS_OR_GENRE = "missing_characters_or_genre"
+    PAGE_TOTAL_MISMATCH = "page_total_mismatch"
+
+
+class EffortTier(str, Enum):
+    QUICK_WIN = "quick_win"  # e.g., barcode, page count, creator link (< 2 min)
+    STANDARD = "standard"  # e.g., partial sequence cleanup (5-15 min)
+    DEEP_INDEX = "deep_index"  # e.g., full issue sequence-by-sequence indexing
+
+
+class ExtractorProvider(str, Enum):
+    LOCAL_OCR = "local_ocr"
+    OLLAMA = "ollama"
+    GEMINI = "gemini"
+    NONE = "none"
+
+
+# ---------------------------------------------------------------------------
+# Indexing Drafts (Issue + Sequences)
+# ---------------------------------------------------------------------------
+
+
+class CreditEntry(BaseModel):
+    role: CreditRole
+    creator_name: str = Field(..., description="Display or credited name as entered")
+    gcd_creator_id: int | None = Field(
+        default=None, description="Resolved gcd_creator.id when linked"
+    )
+    is_credited: bool = True
+    uncertain: bool = False
+    note: str = ""
+
+
+class SequenceDraft(BaseModel):
+    sequence_number: int = Field(..., ge=0)
+    story_type: StoryType = StoryType.COMIC_STORY
+    title: str = ""
+    title_inferred: bool = False
+    feature: str = ""
+    page_count: float | None = Field(default=None, ge=0)
+    page_count_uncertain: bool = False
+
+    # Flat GCD TSV credit strings (plus structured links where resolved)
+    script: str = ""
+    pencils: str = ""
+    inks: str = ""
+    colors: str = ""
+    letters: str = ""
+    editing: str = ""
+    no_script: bool = False
+    no_pencils: bool = False
+    no_inks: bool = False
+    no_colors: bool = False
+    no_letters: bool = False
+    no_editing: bool = False
+    linked_credits: list[CreditEntry] = Field(default_factory=list)
+
+    genre: str = ""
+    characters: str = ""
+    job_number: str = ""
+    synopsis: str = ""
+    reprint_notes: str = ""
+    notes: str = ""
+
+
+class IssueDraft(BaseModel):
+    draft_id: str | None = None
+    gcd_issue_id: int | None = None
+    gcd_series_id: int | None = None
+    series_name: str = ""
+    publisher_name: str = ""
+    number: str = ""
+    volume: str = ""
+    no_volume: bool = False
+    indicia_publisher: str = ""
+    brand: str = ""
+    publication_date: str = ""
+    key_date: str = ""
+    indicia_frequency: str = ""
+    price: str = ""
+    page_count: float | None = Field(default=None, ge=0)
+    page_count_uncertain: bool = False
+    editing: str = ""
+    no_editing: bool = False
+    barcode: str = ""
+    no_barcode: bool = False
+    isbn: str = ""
+    no_isbn: bool = False
+    on_sale_date: str = ""
+    notes: str = ""
+    sequences: list[SequenceDraft] = Field(default_factory=list)
+    updated_at: datetime | None = None
+
+
+# ---------------------------------------------------------------------------
+# Rule Coach & Validation
+# ---------------------------------------------------------------------------
+
+
+class ValidationIssue(BaseModel):
+    rule_id: str = Field(..., description="Stable GCD rule identifier, e.g. GCD-PAGE-001")
+    severity: ValidationSeverity
+    field_path: str = Field(
+        ..., description="Dot path, e.g. 'issue.price' or 'sequences[1].pencils'"
+    )
+    message: str
+    coach_tip: str = Field(
+        default="", description="Plain-English onboarding tip for new GCD indexers"
+    )
+    example_fix: str = ""
+    doc_reference: str = ""
+
+
+class ValidationReport(BaseModel):
+    is_valid: bool
+    error_count: int = 0
+    warning_count: int = 0
+    info_count: int = 0
+    issues: list[ValidationIssue] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Database Completeness & High-Value Gap Analytics
+# ---------------------------------------------------------------------------
+
+
+class FieldGapMetric(BaseModel):
+    category: GapCategory
+    label: str
+    missing_count: int = Field(..., ge=0)
+    applicable_total: int = Field(..., ge=0)
+    missing_pct: float = Field(..., ge=0.0, le=100.0)
+
+
+class DimensionBreakdown(BaseModel):
+    dimension: Literal["publisher", "decade", "country", "language", "series"]
+    key: str
+    label: str
+    total_issues: int = Field(..., ge=0)
+    complete_issues: int = Field(..., ge=0)
+    partial_issues: int = Field(..., ge=0)
+    skeleton_issues: int = Field(..., ge=0)
+    completeness_pct: float = Field(..., ge=0.0, le=100.0)
+    top_missing_category: GapCategory | None = None
+
+
+class ImpactTarget(BaseModel):
+    gcd_issue_id: int
+    gcd_series_id: int
+    publisher_name: str
+    series_name: str
+    issue_number: str
+    publication_date: str = ""
+    year: int | None = None
+    completeness_status: CompletenessStatus
+    missing_categories: list[GapCategory] = Field(default_factory=list)
+    series_completeness_pct: float = Field(..., ge=0.0, le=100.0)
+    series_total_issues: int = Field(..., ge=0)
+    impact_score: float = Field(..., ge=0.0, le=100.0)
+    effort_tier: EffortTier
+    rationale: str
+    comics_org_url: str
+
+
+class AuditSnapshotSummary(BaseModel):
+    snapshot_id: str
+    dump_filename: str
+    dump_date: str | None = None
+    analyzed_at: datetime
+    total_publishers: int = Field(..., ge=0)
+    total_series: int = Field(..., ge=0)
+    total_issues: int = Field(..., ge=0)
+    total_stories: int = Field(..., ge=0)
+    complete_issues: int = Field(..., ge=0)
+    partial_issues: int = Field(..., ge=0)
+    skeleton_issues: int = Field(..., ge=0)
+    overall_completeness_pct: float = Field(..., ge=0.0, le=100.0)
+    field_gaps: list[FieldGapMetric] = Field(default_factory=list)
+    by_publisher: list[DimensionBreakdown] = Field(default_factory=list)
+    by_decade: list[DimensionBreakdown] = Field(default_factory=list)
+    by_country: list[DimensionBreakdown] = Field(default_factory=list)
+    top_impact_targets: list[ImpactTarget] = Field(default_factory=list)
+
+
+class AuditSnapshotHistoryPoint(BaseModel):
+    snapshot_id: str
+    dump_date: str | None = None
+    analyzed_at: datetime
+    total_issues: int
+    complete_issues: int
+    overall_completeness_pct: float
+
+
+class ForumVerificationRequest(BaseModel):
+    gcd_issue_id: int
+    series_name: str
+    issue_number: str
+    publisher_name: str
+    missing_fields: list[str]
+    comics_org_url: str
+    markdown_post: str
+    plain_text_post: str
+
+
+# ---------------------------------------------------------------------------
+# Pluggable Extraction (OCR / Barcode / VLM)
+# ---------------------------------------------------------------------------
+
+
+class ExtractedBoundingBox(BaseModel):
+    image_id: str
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    width: float = Field(..., ge=0.0, le=1.0)
+    height: float = Field(..., ge=0.0, le=1.0)
+
+
+class FieldConfidence(BaseModel):
+    field_path: str
+    value: str
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    source: Literal["barcode", "ocr", "vlm", "gcd_db"]
+    needs_review: bool = True
+    bbox: ExtractedBoundingBox | None = None
+
+
+class ExtractionResult(BaseModel):
+    provider: ExtractorProvider
+    draft: IssueDraft
+    confidences: list[FieldConfidence] = Field(default_factory=list)
+    detected_barcodes: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Search & TSV Export
+# ---------------------------------------------------------------------------
+
+
+class GcdSearchResult(BaseModel):
+    entity_type: Literal["publisher", "series", "issue", "creator", "indicia_publisher", "brand"]
+    gcd_id: int
+    label: str
+    subtitle: str = ""
+    score: float = 0.0
+
+
+class TsvExportBundle(BaseModel):
+    issue_tsv_filename: str
+    sequences_tsv_filename: str
+    issue_tsv_content: str
+    sequences_tsv_content: str
+    encoding: Literal["utf-8"] = "utf-8"
+    validation_report: ValidationReport

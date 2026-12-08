@@ -1,0 +1,34 @@
+[project]
+name = "gcd-contributor-workbench"
+version = "0.1.0"
+description = "Open-source contributor workbench and database completeness analytics tool for the Grand Comics Database (GCD)."
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "pydantic>=2.10.0",
+    "sqlalchemy>=2.0.30",
+    "uvicorn>=0.32.0",
+    "python-multipart>=0.0.12",
+    "rapidfuzz>=3.10.0",
+    "pyyaml>=6.0.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "httpx>=0.28.0",
+]
+ocr = [
+    "pillow>=10.4.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["backend/tests"]
