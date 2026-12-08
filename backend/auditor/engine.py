@@ -8,7 +8,7 @@ import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 from uuid import uuid4
 
 from backend.auditor.exceptions import AuditError
@@ -22,6 +22,7 @@ from backend.auditor.rules import (
     decade_label,
     evaluate_issue_fast,
     mask_to_categories,
+    score_backlog_fast,
     score_impact_fast,
 )
 from backend.auditor.storage import save_audit_snapshot
@@ -37,6 +38,7 @@ from shared.schemas.models import (
     DimensionBreakdown,
     FieldGapMetric,
     GapCategory,
+    GcdIndexStatusBreakdown,
     ImpactTarget,
 )
 
@@ -161,6 +163,20 @@ def _iter_tuple_batches(
             yield row
 
 
+def _push_top_heap(
+    heap: list[tuple[float, int, ImpactTarget]],
+    score: float,
+    iid: int,
+    target_obj: ImpactTarget,
+    max_size: int = 50,
+) -> None:
+    heap_key = (score, -iid)
+    if len(heap) < max_size:
+        heapq.heappush(heap, (score, -iid, target_obj))
+    elif heap_key > (heap[0][0], heap[0][1]):
+        heapq.heapreplace(heap, (score, -iid, target_obj))
+
+
 def run_audit_snapshot(
     dump_path: Path | str,
     workbench_db_path: Path | str,
@@ -189,7 +205,6 @@ def run_audit_snapshot(
         sc_cols = get_usable_columns(report, "gcd_story_credit")
         ct_cols = get_usable_columns(report, "gcd_credit_type")
 
-        # 1. Load compact dimension lookups (countries, publishers, series, story types)
         countries: dict[int, tuple[str, str]] = {}
         if country_cols:
             for cid, code, cname in conn.execute(
@@ -220,7 +235,11 @@ def run_audit_snapshot(
             if pub is None:
                 continue
             ctry_id = int(s_cid) if s_cid is not None else pub[1]
-            ctry_key, ctry_name = countries.get(ctry_id, ("unknown", "Unknown")) if ctry_id is not None else ("unknown", "Unknown")
+            ctry_key, ctry_name = (
+                countries.get(ctry_id, ("unknown", "Unknown"))
+                if ctry_id is not None
+                else ("unknown", "Unknown")
+            )
             series_info[int(sid)] = (
                 str(sname),
                 pid_int,
@@ -240,7 +259,6 @@ def run_audit_snapshot(
         else:
             credit_masks, credit_masks_len = {}, 0
 
-        # 2. Stream issues (ORDER BY id) & stories (ORDER BY issue_id) in lockstep merge-join
         issue_cur = conn.cursor()
         issue_cur.row_factory = None
         issue_cur.execute(
@@ -309,11 +327,13 @@ def run_audit_snapshot(
         complete_issues = 0
         partial_issues = 0
         skeleton_issues = 0
+        gcd_idx_counts: dict[int, int] = {0: 0, 1: 0, 2: 0, 3: 0, 10: 0}
         gap_missing_counts = [0] * len(GAP_ORDER)
         gap_applicable_counts = [0] * len(GAP_ORDER)
 
         series_totals: Counter[int] = Counter()
         series_completes: Counter[int] = Counter()
+        series_full_10: Counter[int] = Counter()
 
         def _new_bucket(label: str) -> dict[str, Any]:
             return {
@@ -330,8 +350,8 @@ def run_audit_snapshot(
         country_buckets: dict[str, dict[str, Any]] = {}
 
         # Compact incomplete records for Pass 2:
-        # (issue_id, series_id, pub_id, number_str, pub_date_str, year_or_none, status_code, missing_mask)
-        incomplete_records: list[tuple[int, int, int, str, str, int | None, int, int]] = []
+        # (iid, sid, pid, number_s, pub_date_s, year, status_code, missing_mask, gcd_is_indexed, head_flags)
+        incomplete_records: list[tuple[int, int, int, str, str, int | None, int, int, int, int]] = []
         issue_stories: list[tuple[Any, ...]] = []
 
         for irow in _iter_tuple_batches(issue_cur):
@@ -400,8 +420,22 @@ def run_audit_snapshot(
                 has_isbn_col=has_isbn_col,
             )
 
+            raw_idx = irow[13]
+            if raw_idx is not None:
+                gcd_idx = int(raw_idx)
+            else:
+                gcd_idx = 0 if status_code == STATUS_SKELETON else 2
+
+            if gcd_idx in gcd_idx_counts:
+                gcd_idx_counts[gcd_idx] += 1
+            else:
+                # Unknown non-zero status code falls into partial bucket
+                gcd_idx_counts[2] += 1
+
             total_issues += 1
             series_totals[sid] += 1
+            if gcd_idx == 10:
+                series_full_10[sid] += 1
 
             if status_code == STATUS_COMPLETE:
                 complete_issues += 1
@@ -442,6 +476,12 @@ def run_audit_snapshot(
                     bucket["gaps"][cat] += 1
 
             if status_code != STATUS_COMPLETE:
+                head_flags = (
+                    (1 if (irow[3] and str(irow[3]).strip()) else 0)
+                    | (2 if (irow[5] and str(irow[5]).strip()) else 0)
+                    | (4 if irow[6] is not None else 0)
+                    | (8 if irow[8] is not None else 0)
+                )
                 incomplete_records.append(
                     (
                         iid,
@@ -452,15 +492,39 @@ def run_audit_snapshot(
                         year,
                         status_code,
                         missing_mask,
+                        gcd_idx,
+                        head_flags,
                     )
                 )
 
-        # Count any remaining stories belonging to deleted issues if not already counted
-        # (non-deleted stories for valid issues were counted above).
         del credit_masks
 
         overall_pct = (
             round((complete_issues / total_issues) * 100.0, 1) if total_issues > 0 else 0.0
+        )
+
+        full_10 = gcd_idx_counts[10]
+        part_2 = gcd_idx_counts[2]
+        part_3 = gcd_idx_counts[3]
+        cover_1 = gcd_idx_counts[1]
+        skel_0 = gcd_idx_counts[0]
+        has_official_10 = full_10 > 0
+
+        gcd_official_status = GcdIndexStatusBreakdown(
+            full_index_10=full_10,
+            partial_no_pages_2=part_2,
+            partial_ten_percent_3=part_3,
+            cover_only_1=cover_1,
+            skeleton_0=skel_0,
+            gcd_full_index_pct=round((full_10 / total_issues) * 100.0, 1)
+            if total_issues > 0
+            else 0.0,
+            gcd_partial_pct=round(((part_2 + part_3 + cover_1) / total_issues) * 100.0, 1)
+            if total_issues > 0
+            else 0.0,
+            gcd_skeleton_pct=round((skel_0 / total_issues) * 100.0, 1)
+            if total_issues > 0
+            else 0.0,
         )
 
         field_gaps: list[FieldGapMetric] = []
@@ -484,8 +548,9 @@ def run_audit_snapshot(
         analyzed_at = datetime.now(timezone.utc)
         snapshot_id = f"snap-{analyzed_at.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:6]}"
 
-        # Pass 2: maintain min-heap of top 50 ImpactTargets + stream batched rows to SQLite
         top_heap: list[tuple[float, int, ImpactTarget]] = []
+        backlog_heap: list[tuple[float, int, ImpactTarget]] = []
+        precision_heap: list[tuple[float, int, ImpactTarget]] = []
         cat_json_cache: dict[int, str] = {}
 
         def _get_cat_json(mask: int) -> str:
@@ -497,26 +562,70 @@ def run_audit_snapshot(
 
         def _generate_target_batches() -> Iterator[list[tuple[object, ...]]]:
             batch: list[tuple[object, ...]] = []
-            for iid, sid, pid, number_s, pub_date_s, yr, st_code, m_mask in incomplete_records:
+            for (
+                iid,
+                sid,
+                pid,
+                number_s,
+                pub_date_s,
+                yr,
+                st_code,
+                m_mask,
+                gcd_idx,
+                head_flags,
+            ) in incomplete_records:
                 s_total = series_totals[sid]
                 s_comp = series_completes[sid]
                 s_pct = round((s_comp / s_total) * 100.0, 1) if s_total > 0 else 0.0
-                score, effort, rationale = score_impact_fast(
-                    st_code,
-                    m_mask,
-                    series_completeness_pct=s_pct,
-                    series_total_issues=s_total,
-                    series_complete_issues=s_comp,
-                )
+
+                if has_official_10:
+                    p_mode: Literal["backlog", "precision"] = (
+                        "precision" if gcd_idx == 10 else "backlog"
+                    )
+                else:
+                    p_mode = (
+                        "precision"
+                        if (gcd_idx == 1 and st_code != STATUS_SKELETON)
+                        else "backlog"
+                    )
+
+                if p_mode == "precision":
+                    score, effort, rationale = score_impact_fast(
+                        st_code,
+                        m_mask,
+                        series_completeness_pct=s_pct,
+                        series_total_issues=s_total,
+                        series_complete_issues=s_comp,
+                    )
+                    effective_series_pct = s_pct
+                else:
+                    s_full10 = series_full_10[sid]
+                    s_full10_pct = (
+                        round((s_full10 / s_total) * 100.0, 1) if s_total > 0 else 0.0
+                    )
+                    score, effort, rationale = score_backlog_fast(
+                        st_code,
+                        m_mask,
+                        gcd_idx,
+                        series_full_10_pct=s_full10_pct,
+                        series_total_issues=s_total,
+                        series_full_10_issues=s_full10,
+                        year=yr,
+                        has_pub_date=bool(head_flags & 1),
+                        has_price=bool(head_flags & 2),
+                        has_page_count=bool(head_flags & 4),
+                        has_indicia=bool(head_flags & 8),
+                    )
+                    effective_series_pct = s_full10_pct if has_official_10 else s_pct
+
                 series_name = series_info[sid][0]
                 pub_name = publishers[pid][0]
                 url = f"https://www.comics.org/issue/{iid}/"
                 dec = decade_label(yr)
                 status_val = STATUS_FROM_CODE[st_code]
 
-                heap_key = (score, -iid)
-                if len(top_heap) < 50 or heap_key > (top_heap[0][0], top_heap[0][1]):
-                    target_obj = ImpactTarget(
+                def _make_target() -> ImpactTarget:
+                    return ImpactTarget(
                         gcd_issue_id=iid,
                         gcd_series_id=sid,
                         publisher_name=pub_name,
@@ -525,18 +634,42 @@ def run_audit_snapshot(
                         publication_date=pub_date_s,
                         year=yr,
                         completeness_status=status_val,
+                        gcd_is_indexed=gcd_idx,
+                        priority_mode=p_mode,
                         missing_categories=mask_to_categories(m_mask),
-                        series_completeness_pct=s_pct,
+                        series_completeness_pct=effective_series_pct,
                         series_total_issues=s_total,
                         impact_score=score,
                         effort_tier=effort,
                         rationale=rationale,
                         comics_org_url=url,
                     )
-                    if len(top_heap) < 50:
-                        heapq.heappush(top_heap, (score, -iid, target_obj))
+
+                needs_obj = (
+                    len(top_heap) < 50
+                    or (score, -iid) > (top_heap[0][0], top_heap[0][1])
+                    or (
+                        p_mode == "backlog"
+                        and (
+                            len(backlog_heap) < 50
+                            or (score, -iid) > (backlog_heap[0][0], backlog_heap[0][1])
+                        )
+                    )
+                    or (
+                        p_mode == "precision"
+                        and (
+                            len(precision_heap) < 50
+                            or (score, -iid) > (precision_heap[0][0], precision_heap[0][1])
+                        )
+                    )
+                )
+                if needs_obj:
+                    target_obj = _make_target()
+                    _push_top_heap(top_heap, score, iid, target_obj)
+                    if p_mode == "backlog":
+                        _push_top_heap(backlog_heap, score, iid, target_obj)
                     else:
-                        heapq.heapreplace(top_heap, (score, -iid, target_obj))
+                        _push_top_heap(precision_heap, score, iid, target_obj)
 
                 batch.append(
                     (
@@ -550,8 +683,10 @@ def run_audit_snapshot(
                         yr,
                         dec,
                         status_val.value,
+                        gcd_idx,
+                        p_mode,
                         _get_cat_json(m_mask),
-                        s_pct,
+                        effective_series_pct,
                         s_total,
                         score,
                         effort.value,
@@ -565,11 +700,6 @@ def run_audit_snapshot(
             if batch:
                 yield batch
 
-        # Materialize top_impact_targets while streaming batches into workbench_db
-        # Note: save_audit_snapshot consumes _generate_target_batches(), which populates top_heap!
-        # Since summary_json needs top_impact_targets BEFORE inserting audit_snapshots row,
-        # we insert targets first or compute top 50 in a fast lightweight pass or update summary.
-        # Even cleaner: compute heap & stream target rows in one pass into wb_conn directly!
         summary_placeholder = AuditSnapshotSummary(
             snapshot_id=snapshot_id,
             dump_filename=resolved_dump.name,
@@ -583,20 +713,29 @@ def run_audit_snapshot(
             partial_issues=partial_issues,
             skeleton_issues=skeleton_issues,
             overall_completeness_pct=overall_pct,
+            gcd_official_status=gcd_official_status,
             field_gaps=field_gaps,
             by_publisher=_build_dimension_breakdowns("publisher", pub_buckets),
             by_decade=_build_dimension_breakdowns("decade", dec_buckets),
             by_country=_build_dimension_breakdowns("country", country_buckets),
             top_impact_targets=[],
+            top_backlog_targets=[],
+            top_precision_targets=[],
         )
 
         def _build_final_summary() -> AuditSnapshotSummary:
-            top_targets = [
-                item[2]
-                for item in sorted(top_heap, key=lambda x: (-x[0], -x[1]))
-            ]
             return summary_placeholder.model_copy(
-                update={"top_impact_targets": top_targets}
+                update={
+                    "top_impact_targets": [
+                        item[2] for item in sorted(top_heap, key=lambda x: (-x[0], -x[1]))
+                    ],
+                    "top_backlog_targets": [
+                        item[2] for item in sorted(backlog_heap, key=lambda x: (-x[0], -x[1]))
+                    ],
+                    "top_precision_targets": [
+                        item[2] for item in sorted(precision_heap, key=lambda x: (-x[0], -x[1]))
+                    ],
+                }
             )
 
         return save_audit_snapshot(

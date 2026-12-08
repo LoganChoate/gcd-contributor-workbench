@@ -71,6 +71,27 @@ class AuditorTests(unittest.TestCase):
             self.assertEqual(top.series_completeness_pct, 66.7)
             self.assertEqual(top.comics_org_url, "https://www.comics.org/issue/10002/")
 
+            # Verify official GCD is_indexed breakdown & dual Backlog/Precision queues
+            self.assertIsNotNone(summary.gcd_official_status)
+            assert summary.gcd_official_status is not None
+            self.assertEqual(summary.gcd_official_status.full_index_10, 3)
+            self.assertEqual(summary.gcd_official_status.partial_no_pages_2, 1)
+            self.assertEqual(summary.gcd_official_status.partial_ten_percent_3, 0)
+            self.assertEqual(summary.gcd_official_status.cover_only_1, 0)
+            self.assertEqual(summary.gcd_official_status.skeleton_0, 1)
+            self.assertEqual(summary.gcd_official_status.gcd_full_index_pct, 60.0)
+            self.assertEqual(summary.gcd_official_status.gcd_partial_pct, 20.0)
+            self.assertEqual(summary.gcd_official_status.gcd_skeleton_pct, 20.0)
+
+            self.assertEqual([t.gcd_issue_id for t in summary.top_precision_targets], [10002])
+            self.assertEqual(summary.top_precision_targets[0].priority_mode, "precision")
+            self.assertEqual(summary.top_precision_targets[0].gcd_is_indexed, 10)
+
+            self.assertEqual([t.gcd_issue_id for t in summary.top_backlog_targets], [20002, 20001])
+            self.assertTrue(all(t.priority_mode == "backlog" for t in summary.top_backlog_targets))
+            self.assertEqual(summary.top_backlog_targets[0].gcd_is_indexed, 2)
+            self.assertEqual(summary.top_backlog_targets[1].gcd_is_indexed, 0)
+
     def test_snapshot_persistence_and_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -121,10 +142,19 @@ class AuditorTests(unittest.TestCase):
             self.assertEqual(len(paged), 1)
             self.assertEqual(paged[0].gcd_issue_id, all_targets[1].gcd_issue_id)
 
+            backlog = query_impact_targets(wb_path, mode="backlog")
+            self.assertEqual([t.gcd_issue_id for t in backlog], [20002, 20001])
+            precision = query_impact_targets(wb_path, mode="precision")
+            self.assertEqual([t.gcd_issue_id for t in precision], [10002])
+            all_mode = query_impact_targets(wb_path, mode="all")
+            self.assertEqual(len(all_mode), 3)
+
             with self.assertRaises(AuditError):
                 query_impact_targets(wb_path, category="not_a_real_category")
             with self.assertRaises(AuditError):
                 query_impact_targets(wb_path, effort="not_a_real_effort")
+            with self.assertRaises(AuditError):
+                query_impact_targets(wb_path, mode="invalid_mode")
             with self.assertRaises(AuditError):
                 query_impact_targets(wb_path, offset=-1)
 
@@ -219,6 +249,41 @@ class AuditorTests(unittest.TestCase):
             summary = run_audit_snapshot(db_path, wb_path)
             self.assertEqual(summary.complete_issues, 1)
             self.assertEqual(summary.overall_completeness_pct, 100.0)
+
+    def test_storage_migrates_legacy_audit_targets_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            wb_path = tmp / "legacy_workbench.db"
+
+            # Simulate an older workbench.db before gcd_is_indexed & priority_mode columns existed
+            conn = sqlite3.connect(wb_path)
+            conn.executescript(
+                """
+                CREATE TABLE audit_snapshots (
+                    snapshot_id TEXT PRIMARY KEY, dump_filename TEXT NOT NULL, dump_date TEXT,
+                    analyzed_at TEXT NOT NULL, total_publishers INTEGER NOT NULL, total_series INTEGER NOT NULL,
+                    total_issues INTEGER NOT NULL, total_stories INTEGER NOT NULL, complete_issues INTEGER NOT NULL,
+                    partial_issues INTEGER NOT NULL, skeleton_issues INTEGER NOT NULL,
+                    overall_completeness_pct REAL NOT NULL, summary_json TEXT NOT NULL
+                );
+                CREATE TABLE audit_impact_targets (
+                    snapshot_id TEXT NOT NULL, gcd_issue_id INTEGER NOT NULL, gcd_series_id INTEGER NOT NULL,
+                    publisher_name TEXT NOT NULL, series_name TEXT NOT NULL, issue_number TEXT NOT NULL,
+                    publication_date TEXT NOT NULL, year INTEGER, decade TEXT NOT NULL,
+                    completeness_status TEXT NOT NULL, missing_categories_json TEXT NOT NULL,
+                    series_completeness_pct REAL NOT NULL, series_total_issues INTEGER NOT NULL,
+                    impact_score REAL NOT NULL, effort_tier TEXT NOT NULL, rationale TEXT NOT NULL,
+                    comics_org_url TEXT NOT NULL, PRIMARY KEY (snapshot_id, gcd_issue_id)
+                );
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            run_audit_snapshot(dump_path, wb_path)
+            backlog = query_impact_targets(wb_path, mode="backlog")
+            self.assertEqual([t.gcd_issue_id for t in backlog], [20002, 20001])
 
 
 if __name__ == "__main__":

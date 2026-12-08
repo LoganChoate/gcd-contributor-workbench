@@ -13,9 +13,11 @@ export type {
   FieldGapMetric,
   ForumVerificationRequest,
   GapCategory,
+  GcdIndexStatusBreakdown,
   GcdSearchResult,
   ImpactTarget,
   IssueDraft,
+  PriorityMode,
   SequenceDraft,
   StoryType,
   TsvExportBundle,
@@ -47,6 +49,7 @@ export interface AuditTargetsQuery {
   decade?: string;
   category?: string;
   effort?: string;
+  mode?: "all" | import("@shared/schemas/types").PriorityMode;
   limit?: number;
   offset?: number;
 }

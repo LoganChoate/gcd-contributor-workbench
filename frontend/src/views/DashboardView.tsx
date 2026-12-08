@@ -24,6 +24,7 @@ import type {
   GapCategory,
   ImpactTarget,
   IssueDraft,
+  PriorityMode,
 } from "../types/gcd";
 
 interface DashboardViewProps {
@@ -33,6 +34,40 @@ interface DashboardViewProps {
 }
 
 type DrilldownTab = "publisher" | "decade" | "country";
+type QueueModeFilter = "backlog" | "precision" | "all";
+
+function formatGcdStatusBadge(isIndexed: number): {
+  label: string;
+  className: string;
+} {
+  switch (isIndexed) {
+    case 10:
+      return {
+        label: "Full Index (10)",
+        className: "bg-emerald-50 text-emerald-800 border-emerald-200",
+      };
+    case 2:
+      return {
+        label: "Partial (2)",
+        className: "bg-amber-50 text-amber-800 border-amber-200",
+      };
+    case 3:
+      return {
+        label: "Partial (3)",
+        className: "bg-amber-50 text-amber-800 border-amber-200",
+      };
+    case 1:
+      return {
+        label: "Cover Only (1)",
+        className: "bg-orange-50 text-orange-800 border-orange-200",
+      };
+    default:
+      return {
+        label: `Skeleton (${isIndexed})`,
+        className: "bg-rose-50 text-rose-800 border-rose-200",
+      };
+  }
+}
 
 const EFFORT_LABELS: Record<EffortTier, { label: string; className: string }> = {
   quick_win: {
@@ -64,6 +99,7 @@ export function DashboardView({
 
   // Filters
   const [drilldownTab, setDrilldownTab] = useState<DrilldownTab>("publisher");
+  const [queueMode, setQueueMode] = useState<QueueModeFilter>("backlog");
   const [publisherFilter, setPublisherFilter] = useState("");
   const [decadeFilter, setDecadeFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<GapCategory | "">("");
@@ -122,6 +158,7 @@ export function DashboardView({
         decade: decadeFilter || undefined,
         category: categoryFilter || undefined,
         effort: effortFilter || undefined,
+        mode: queueMode,
         limit: 50,
         offset: 0,
       });
@@ -131,7 +168,14 @@ export function DashboardView({
         setTargets(SAMPLE_IMPACT_TARGETS);
       }
     }
-  }, [offlinePreview, publisherFilter, decadeFilter, categoryFilter, effortFilter]);
+  }, [
+    offlinePreview,
+    publisherFilter,
+    decadeFilter,
+    categoryFilter,
+    effortFilter,
+    queueMode,
+  ]);
 
   useEffect(() => {
     void loadDashboard();
@@ -142,8 +186,45 @@ export function DashboardView({
   }, [loadTargets]);
 
   const filteredTargets = useMemo(() => {
-    const source = offlinePreview ? SAMPLE_IMPACT_TARGETS : targets;
+    const hasCustomFilters = Boolean(
+      publisherFilter || decadeFilter || categoryFilter || effortFilter,
+    );
+
+    let source: ImpactTarget[];
+    if (offlinePreview) {
+      if (queueMode === "backlog") {
+        source = summary.top_backlog_targets?.length
+          ? summary.top_backlog_targets
+          : SAMPLE_IMPACT_TARGETS.filter((t) => t.priority_mode === "backlog");
+      } else if (queueMode === "precision") {
+        source = summary.top_precision_targets?.length
+          ? summary.top_precision_targets
+          : SAMPLE_IMPACT_TARGETS.filter((t) => t.priority_mode === "precision");
+      } else {
+        source = SAMPLE_IMPACT_TARGETS;
+      }
+    } else if (!hasCustomFilters) {
+      if (queueMode === "backlog" && summary.top_backlog_targets?.length) {
+        source = summary.top_backlog_targets;
+      } else if (
+        queueMode === "precision" &&
+        summary.top_precision_targets?.length
+      ) {
+        source = summary.top_precision_targets;
+      } else {
+        source = targets;
+      }
+    } else {
+      source = targets;
+    }
+
     return source.filter((t) => {
+      if (
+        queueMode !== "all" &&
+        t.priority_mode !== (queueMode as PriorityMode)
+      ) {
+        return false;
+      }
       if (
         publisherFilter &&
         t.publisher_name.toLowerCase() !== publisherFilter.toLowerCase()
@@ -168,6 +249,9 @@ export function DashboardView({
   }, [
     offlinePreview,
     targets,
+    summary.top_backlog_targets,
+    summary.top_precision_targets,
+    queueMode,
     publisherFilter,
     decadeFilter,
     categoryFilter,
@@ -328,6 +412,152 @@ export function DashboardView({
         </div>
       )}
 
+      {/* Dual Completeness Comparison: GCD Official Index Status vs Gold-Standard Precision */}
+      {summary.gcd_official_status && (
+        <section
+          aria-label="Dual Completeness Comparison"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+        >
+          <div className="mb-4 flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Dual Completeness Comparison: GCD Official Status vs. Gold-Standard Precision
+              </h2>
+              <p className="text-xs text-slate-500">
+                GCD Official <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px]">is_indexed</code> tracks basic indexing progress, while Gold-Standard Precision enforces page reconciliation, barcodes/ISBNs, indicia publisher, linked creators, and synopses.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* GCD Official Index Status */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  GCD Official Index Status
+                </span>
+                <span className="text-sm font-bold text-emerald-700 tabular-nums">
+                  {summary.gcd_official_status.gcd_full_index_pct.toFixed(1)}% Full Index (10)
+                </span>
+              </div>
+
+              <div className="mt-2.5 flex h-3 w-full overflow-hidden rounded-full bg-slate-200">
+                <div
+                  className="bg-emerald-600"
+                  style={{
+                    width: `${summary.gcd_official_status.gcd_full_index_pct}%`,
+                  }}
+                  title={`Full Index (10): ${summary.gcd_official_status.gcd_full_index_pct.toFixed(1)}%`}
+                />
+                <div
+                  className="bg-amber-500"
+                  style={{
+                    width: `${summary.gcd_official_status.gcd_partial_pct}%`,
+                  }}
+                  title={`Partial / Cover Only (1/2/3): ${summary.gcd_official_status.gcd_partial_pct.toFixed(1)}%`}
+                />
+                <div
+                  className="bg-rose-500"
+                  style={{
+                    width: `${summary.gcd_official_status.gcd_skeleton_pct}%`,
+                  }}
+                  title={`Skeleton (0): ${summary.gcd_official_status.gcd_skeleton_pct.toFixed(1)}%`}
+                />
+              </div>
+
+              <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+                <div className="rounded-lg bg-white p-2 border border-slate-200">
+                  <div className="text-[11px] text-slate-500">Full Index (10)</div>
+                  <div className="mt-0.5 font-bold text-emerald-700 tabular-nums">
+                    {summary.gcd_official_status.full_index_10.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white p-2 border border-slate-200">
+                  <div className="text-[11px] text-slate-500">Partial (2/3)</div>
+                  <div className="mt-0.5 font-bold text-amber-700 tabular-nums">
+                    {(
+                      summary.gcd_official_status.partial_no_pages_2 +
+                      summary.gcd_official_status.partial_ten_percent_3
+                    ).toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white p-2 border border-slate-200">
+                  <div className="text-[11px] text-slate-500">Cover Only (1)</div>
+                  <div className="mt-0.5 font-bold text-orange-700 tabular-nums">
+                    {summary.gcd_official_status.cover_only_1.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white p-2 border border-slate-200">
+                  <div className="text-[11px] text-slate-500">Skeleton (0)</div>
+                  <div className="mt-0.5 font-bold text-rose-700 tabular-nums">
+                    {summary.gcd_official_status.skeleton_0.toLocaleString()}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Gold-Standard Precision */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                  Gold-Standard Precision
+                </span>
+                <span className="text-sm font-bold text-slate-900 tabular-nums">
+                  {summary.overall_completeness_pct.toFixed(1)}% Complete
+                </span>
+              </div>
+
+              {(() => {
+                const total = Math.max(summary.total_issues, 1);
+                const compPct = (summary.complete_issues / total) * 100;
+                const partPct = (summary.partial_issues / total) * 100;
+                const skelPct = (summary.skeleton_issues / total) * 100;
+                return (
+                  <div className="mt-2.5 flex h-3 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="bg-emerald-600"
+                      style={{ width: `${compPct}%` }}
+                      title={`Complete: ${compPct.toFixed(1)}%`}
+                    />
+                    <div
+                      className="bg-amber-500"
+                      style={{ width: `${partPct}%` }}
+                      title={`Partial: ${partPct.toFixed(1)}%`}
+                    />
+                    <div
+                      className="bg-rose-500"
+                      style={{ width: `${skelPct}%` }}
+                      title={`Skeleton: ${skelPct.toFixed(1)}%`}
+                    />
+                  </div>
+                );
+              })()}
+
+              <div className="mt-3 grid grid-cols-3 gap-2 text-xs">
+                <div className="rounded-lg bg-white p-2 border border-slate-200">
+                  <div className="text-[11px] text-slate-500">Complete</div>
+                  <div className="mt-0.5 font-bold text-emerald-700 tabular-nums">
+                    {summary.complete_issues.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white p-2 border border-slate-200">
+                  <div className="text-[11px] text-slate-500">Partial</div>
+                  <div className="mt-0.5 font-bold text-amber-700 tabular-nums">
+                    {summary.partial_issues.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-white p-2 border border-slate-200">
+                  <div className="text-[11px] text-slate-500">Skeleton</div>
+                  <div className="mt-0.5 font-bold text-rose-700 tabular-nums">
+                    {summary.skeleton_issues.toLocaleString()}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Charts Grid */}
       <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5">
@@ -479,6 +709,34 @@ export function DashboardView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Backlog vs. Precision Mode Toggle */}
+            <div
+              className="inline-flex rounded-lg bg-slate-100 p-1"
+              role="group"
+              aria-label="Queue priority mode"
+            >
+              {(
+                [
+                  { id: "backlog", label: "GCD Backlog" },
+                  { id: "precision", label: "Precision Polish" },
+                  { id: "all", label: "All" },
+                ] as const
+              ).map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => setQueueMode(m.id)}
+                  className={`rounded-md px-3 py-1 text-xs font-semibold transition ${
+                    queueMode === m.id
+                      ? "bg-slate-900 text-amber-300 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+
             <select
               aria-label="Filter by publisher"
               value={publisherFilter}
@@ -541,6 +799,7 @@ export function DashboardView({
           <div className="space-y-3">
             {filteredTargets.map((target) => {
               const effort = EFFORT_LABELS[target.effort_tier];
+              const gcdStatus = formatGcdStatusBadge(target.gcd_is_indexed);
               return (
                 <div
                   key={target.gcd_issue_id}
@@ -555,6 +814,11 @@ export function DashboardView({
                         className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${effort.className}`}
                       >
                         {effort.label}
+                      </span>
+                      <span
+                        className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${gcdStatus.className}`}
+                      >
+                        GCD: {gcdStatus.label}
                       </span>
                       <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-700">
                         {target.completeness_status}

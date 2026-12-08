@@ -151,6 +151,19 @@ export interface DimensionBreakdown {
   top_missing_category?: GapCategory | null;
 }
 
+export type PriorityMode = "backlog" | "precision";
+
+export interface GcdIndexStatusBreakdown {
+  full_index_10: number;
+  partial_no_pages_2: number;
+  partial_ten_percent_3: number;
+  cover_only_1: number;
+  skeleton_0: number;
+  gcd_full_index_pct: number;
+  gcd_partial_pct: number;
+  gcd_skeleton_pct: number;
+}
+
 export interface ImpactTarget {
   gcd_issue_id: number;
   gcd_series_id: number;
@@ -160,6 +173,8 @@ export interface ImpactTarget {
   publication_date: string;
   year?: number | null;
   completeness_status: CompletenessStatus;
+  gcd_is_indexed: number;
+  priority_mode: PriorityMode;
   missing_categories: GapCategory[];
   series_completeness_pct: number;
   series_total_issues: number;
@@ -182,11 +197,14 @@ export interface AuditSnapshotSummary {
   partial_issues: number;
   skeleton_issues: number;
   overall_completeness_pct: number;
+  gcd_official_status?: GcdIndexStatusBreakdown | null;
   field_gaps: FieldGapMetric[];
   by_publisher: DimensionBreakdown[];
   by_decade: DimensionBreakdown[];
   by_country: DimensionBreakdown[];
   top_impact_targets: ImpactTarget[];
+  top_backlog_targets: ImpactTarget[];
+  top_precision_targets: ImpactTarget[];
 }
 
 export interface AuditSnapshotHistoryPoint {

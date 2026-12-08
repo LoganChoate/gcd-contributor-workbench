@@ -9,7 +9,12 @@ from typing import Callable, Iterable
 
 from backend.auditor.exceptions import AuditError
 from backend.auditor.rules import normalize_decade_filter
-from backend.gcd_db.connection import list_tables, open_workbench_db, validate_safe_path
+from backend.gcd_db.connection import (
+    get_table_columns,
+    list_tables,
+    open_workbench_db,
+    validate_safe_path,
+)
 from shared.schemas.models import (
     AuditSnapshotHistoryPoint,
     AuditSnapshotSummary,
@@ -47,6 +52,8 @@ CREATE TABLE IF NOT EXISTS audit_impact_targets (
     year INTEGER,
     decade TEXT NOT NULL,
     completeness_status TEXT NOT NULL,
+    gcd_is_indexed INTEGER NOT NULL DEFAULT 0,
+    priority_mode TEXT NOT NULL DEFAULT 'precision',
     missing_categories_json TEXT NOT NULL,
     series_completeness_pct REAL NOT NULL,
     series_total_issues INTEGER NOT NULL,
@@ -67,16 +74,31 @@ _INSERT_TARGET_SQL = """
 INSERT INTO audit_impact_targets (
     snapshot_id, gcd_issue_id, gcd_series_id, publisher_name,
     series_name, issue_number, publication_date, year, decade,
-    completeness_status, missing_categories_json,
-    series_completeness_pct, series_total_issues,
+    completeness_status, gcd_is_indexed, priority_mode,
+    missing_categories_json, series_completeness_pct, series_total_issues,
     impact_score, effort_tier, rationale, comics_org_url
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA_SQL)
+    existing_cols = set(get_table_columns(conn, "audit_impact_targets"))
+    if "gcd_is_indexed" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE audit_impact_targets ADD COLUMN gcd_is_indexed INTEGER NOT NULL DEFAULT 0"
+        )
+    if "priority_mode" not in existing_cols:
+        conn.execute(
+            "ALTER TABLE audit_impact_targets ADD COLUMN priority_mode TEXT NOT NULL DEFAULT 'precision'"
+        )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_audit_targets_mode_rank
+            ON audit_impact_targets (snapshot_id, priority_mode, impact_score DESC, gcd_issue_id ASC)
+        """
+    )
 
 
 def save_audit_snapshot(
@@ -209,6 +231,7 @@ def query_impact_targets(
     decade: str | None = None,
     category: str | None = None,
     effort: str | None = None,
+    mode: str | None = None,
     limit: int = 50,
     offset: int = 0,
     *,
@@ -234,6 +257,14 @@ def query_impact_targets(
         except ValueError as exc:
             raise AuditError(f"Invalid effort filter '{effort}'.") from exc
 
+    mode_filter: str | None = None
+    if mode is not None and mode.strip():
+        mode_norm = mode.strip().lower()
+        if mode_norm not in ("all", "backlog", "precision"):
+            raise AuditError(f"Invalid mode filter '{mode}'.")
+        if mode_norm != "all":
+            mode_filter = mode_norm
+
     resolved = validate_safe_path(workbench_db_path, base_dir=base_dir, must_exist=False)
     if not resolved.is_file():
         return []
@@ -251,6 +282,7 @@ def query_impact_targets(
             return []
         snapshot_id = str(snap_row["snapshot_id"])
 
+        cols = set(get_table_columns(wb_conn, "audit_impact_targets"))
         where_clauses = ["snapshot_id = ?"]
         params: list[object] = [snapshot_id]
 
@@ -277,6 +309,10 @@ def query_impact_targets(
             where_clauses.append("LOWER(effort_tier) = LOWER(?)")
             params.append(effort.strip())
 
+        if mode_filter is not None and "priority_mode" in cols:
+            where_clauses.append("priority_mode = ?")
+            params.append(mode_filter)
+
         params.extend([clamped_limit, offset])
         sql = f"""
             SELECT *
@@ -297,6 +333,12 @@ def query_impact_targets(
                 publication_date=str(row["publication_date"] or ""),
                 year=int(row["year"]) if row["year"] is not None else None,
                 completeness_status=CompletenessStatus(str(row["completeness_status"])),
+                gcd_is_indexed=int(row["gcd_is_indexed"]) if "gcd_is_indexed" in cols else 0,
+                priority_mode=(
+                    str(row["priority_mode"])  # type: ignore[arg-type]
+                    if "priority_mode" in cols and row["priority_mode"] in ("backlog", "precision")
+                    else "precision"
+                ),
                 missing_categories=[
                     GapCategory(c) for c in json.loads(str(row["missing_categories_json"]))
                 ],

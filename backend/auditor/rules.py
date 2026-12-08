@@ -441,12 +441,90 @@ def score_impact_fast(
         rationale = (
             f"Series is {series_completeness_pct:.1f}% complete "
             f"({series_complete_issues}/{series_total_issues} issues); "
-            f"missing {gap_names}."
+            f"gaps: {gap_names}."
         )
     else:
         rationale = (
             f"{status_word} issue in a {series_total_issues}-issue series; "
-            f"missing {gap_names}."
+            f"gaps: {gap_names}."
+        )
+
+    return score, effort, rationale
+
+
+_GCD_STATUS_LABELS: dict[int, str] = {
+    0: "Skeleton (0)",
+    1: "Cover Only (1)",
+    2: "Partial - No Pages (2)",
+    3: "Partial - 10% (3)",
+    10: "Full Index (10)",
+}
+
+
+def score_backlog_fast(
+    status_code: int,
+    missing_mask: int,
+    gcd_is_indexed: int,
+    *,
+    series_full_10_pct: float,
+    series_total_issues: int,
+    series_full_10_issues: int,
+    year: int | None,
+    has_pub_date: bool,
+    has_price: bool,
+    has_page_count: bool,
+    has_indicia: bool,
+) -> tuple[float, EffortTier, str]:
+    """Compute effort tier, 0-100 backlog score, and rationale for unindexed/partial GCD issues."""
+    if gcd_is_indexed == 0 or status_code == STATUS_SKELETON:
+        effort = EffortTier.DEEP_INDEX
+    elif gcd_is_indexed in (2, 3) and missing_mask.bit_count() <= 3:
+        effort = EffortTier.QUICK_WIN
+    else:
+        effort = EffortTier.STANDARD
+
+    series_leverage = (series_full_10_pct / 100.0) * 45.0
+
+    if gcd_is_indexed in (2, 3):
+        proximity_bonus = 25.0
+    elif gcd_is_indexed == 1:
+        proximity_bonus = 18.0
+    else:
+        proximity_bonus = 10.0
+
+    visibility_bonus = 0.0
+    if series_total_issues >= 12:
+        visibility_bonus += 10.0
+    elif series_total_issues >= 4:
+        visibility_bonus += 7.0
+    elif series_total_issues >= 2:
+        visibility_bonus += 4.0
+
+    if series_full_10_issues > 0:
+        visibility_bonus += 6.0
+
+    if year is not None:
+        visibility_bonus += 4.0 if year <= 1999 else 3.0
+
+    head_start = (
+        (3.0 if has_pub_date else 0.0)
+        + (2.0 if has_price else 0.0)
+        + (3.0 if has_page_count else 0.0)
+        + (2.0 if has_indicia else 0.0)
+    )
+
+    score = round(min(100.0, series_leverage + proximity_bonus + visibility_bonus + head_start), 1)
+
+    status_label = _GCD_STATUS_LABELS.get(gcd_is_indexed, f"Status ({gcd_is_indexed})")
+    if series_full_10_issues > 0:
+        rationale = (
+            f"GCD {status_label}; series is {series_full_10_pct:.1f}% officially indexed "
+            f"({series_full_10_issues}/{series_total_issues} full-index issues)."
+        )
+    else:
+        rationale = (
+            f"GCD {status_label} in a {series_total_issues}-issue series; "
+            f"needs full sequence indexing."
         )
 
     return score, effort, rationale

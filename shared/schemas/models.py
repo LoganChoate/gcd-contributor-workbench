@@ -213,6 +213,19 @@ class DimensionBreakdown(BaseModel):
     top_missing_category: GapCategory | None = None
 
 
+class GcdIndexStatusBreakdown(BaseModel):
+    """Official GCD `gcd_issue.is_indexed` tier distribution."""
+
+    full_index_10: int = Field(..., ge=0)
+    partial_no_pages_2: int = Field(..., ge=0)
+    partial_ten_percent_3: int = Field(..., ge=0)
+    cover_only_1: int = Field(..., ge=0)
+    skeleton_0: int = Field(..., ge=0)
+    gcd_full_index_pct: float = Field(..., ge=0.0, le=100.0)
+    gcd_partial_pct: float = Field(..., ge=0.0, le=100.0)
+    gcd_skeleton_pct: float = Field(..., ge=0.0, le=100.0)
+
+
 class ImpactTarget(BaseModel):
     gcd_issue_id: int
     gcd_series_id: int
@@ -222,6 +235,8 @@ class ImpactTarget(BaseModel):
     publication_date: str = ""
     year: int | None = None
     completeness_status: CompletenessStatus
+    gcd_is_indexed: int = 0
+    priority_mode: Literal["backlog", "precision"] = "precision"
     missing_categories: list[GapCategory] = Field(default_factory=list)
     series_completeness_pct: float = Field(..., ge=0.0, le=100.0)
     series_total_issues: int = Field(..., ge=0)
@@ -244,11 +259,14 @@ class AuditSnapshotSummary(BaseModel):
     partial_issues: int = Field(..., ge=0)
     skeleton_issues: int = Field(..., ge=0)
     overall_completeness_pct: float = Field(..., ge=0.0, le=100.0)
+    gcd_official_status: GcdIndexStatusBreakdown | None = None
     field_gaps: list[FieldGapMetric] = Field(default_factory=list)
     by_publisher: list[DimensionBreakdown] = Field(default_factory=list)
     by_decade: list[DimensionBreakdown] = Field(default_factory=list)
     by_country: list[DimensionBreakdown] = Field(default_factory=list)
     top_impact_targets: list[ImpactTarget] = Field(default_factory=list)
+    top_backlog_targets: list[ImpactTarget] = Field(default_factory=list)
+    top_precision_targets: list[ImpactTarget] = Field(default_factory=list)
 
 
 class AuditSnapshotHistoryPoint(BaseModel):

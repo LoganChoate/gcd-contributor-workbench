@@ -159,6 +159,7 @@ export const apiClient = {
     if (params.decade) query.set("decade", params.decade);
     if (params.category) query.set("category", params.category);
     if (params.effort) query.set("effort", params.effort);
+    if (params.mode) query.set("mode", params.mode);
     query.set("limit", String(params.limit ?? 50));
     query.set("offset", String(params.offset ?? 0));
     return requestJson<ImpactTarget[]>(`/audit/targets?${query.toString()}`);

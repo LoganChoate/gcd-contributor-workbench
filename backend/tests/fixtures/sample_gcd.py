@@ -234,23 +234,23 @@ def build_sample_gcd_sqlite(db_path: Path) -> Path:
             ],
         )
 
-        # Issues across all 3 completeness tiers:
-        # 10001: Complete issue (all metadata + linked credits + matching pages)
-        # 10002: Partial issue (near-complete series! Missing barcode, page_count, unlinked credits)
-        # 10003: Complete issue (makes Cosmic Rangers 2/3 = 66.7% complete)
-        # 20001: Skeleton / Unindexed issue (no stories, missing metadata)
-        # 20002: Partial issue (page sum mismatch, missing synopsis/characters)
+        # Issues across all 3 completeness tiers and realistic GCD is_indexed codes:
+        # 10001: Complete issue (is_indexed=10, all metadata + linked credits + matching pages)
+        # 10002: Partial issue (is_indexed=10 precision polish: missing barcode, page_count, unlinked credits)
+        # 10003: Complete issue (is_indexed=10, makes Cosmic Rangers 2/3 = 66.7% complete)
+        # 20001: Skeleton / Unindexed issue (is_indexed=0 backlog: no stories, missing metadata)
+        # 20002: Partial issue (is_indexed=2 backlog: page sum mismatch, missing synopsis/characters)
         conn.executemany(
             """INSERT INTO gcd_issue
                (id, series_id, number, volume, publication_date, key_date, price, page_count,
                 indicia_publisher_id, brand_id, indicia_frequency, editing, barcode, is_indexed)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
-                (10001, 1000, "1", "1", "May 1985", "1985-05-00", "0.75 USD", 36.0, 100, 200, "monthly", "Devon Brooks", "07148602123405", 1),
-                (10002, 1000, "2", "1", "June 1985", "1985-06-00", "0.75 USD", None, None, 200, "monthly", "", "", 1),
-                (10003, 1000, "3", "1", "July 1985", "1985-07-00", "0.75 USD", 36.0, 100, 200, "monthly", "Devon Brooks", "07148602123407", 1),
+                (10001, 1000, "1", "1", "May 1985", "1985-05-00", "0.75 USD", 36.0, 100, 200, "monthly", "Devon Brooks", "07148602123405", 10),
+                (10002, 1000, "2", "1", "June 1985", "1985-06-00", "0.75 USD", None, None, 200, "monthly", "", "", 10),
+                (10003, 1000, "3", "1", "July 1985", "1985-07-00", "0.75 USD", 36.0, 100, 200, "monthly", "Devon Brooks", "07148602123407", 10),
                 (20001, 2000, "1", "1", "", "1991-00-00", "", None, None, None, "", "", "", 0),
-                (20002, 2000, "2", "1", "October 1991", "1991-10-00", "1.95 USD", 32.0, None, None, "quarterly", "?", "", 1),
+                (20002, 2000, "2", "1", "October 1991", "1991-10-00", "1.95 USD", 32.0, None, None, "quarterly", "?", "", 2),
             ],
         )
 

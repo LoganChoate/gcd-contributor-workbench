@@ -38,6 +38,7 @@ from backend.api.main import (
 from backend.auditor.engine import run_audit_snapshot
 from backend.core.config import REDACTED_VALUE, Settings, resolve_safe_path
 from backend.core.errors import (
+    BadRequestError,
     PathTraversalError,
     ServiceUnavailableError,
     WorkbenchError,
@@ -319,11 +320,22 @@ class EndToEndApiWiringTests(unittest.TestCase):
                 history = audit_history()
                 self.assertGreaterEqual(len(history), 1)
 
-                # 6. GET /api/audit/targets (with string decade filter!)
+                # 6. GET /api/audit/targets (with string decade filter + mode filter!)
                 targets = audit_targets(decade="1980s", limit=10, offset=0)
                 self.assertIsInstance(targets, list)
                 self.assertGreater(len(targets), 0)
                 target_issue_id = targets[0].gcd_issue_id
+
+                backlog_targets = audit_targets(mode="backlog", limit=10, offset=0)
+                self.assertIsInstance(backlog_targets, list)
+
+                precision_targets = audit_targets(mode="precision", limit=10, offset=0)
+                self.assertIsInstance(precision_targets, list)
+
+                with self.assertRaises(BadRequestError) as bad_mode_ctx:
+                    audit_targets(mode="invalid_mode")
+                self.assertEqual(bad_mode_ctx.exception.status_code, 400)
+                self.assertEqual(bad_mode_ctx.exception.code, "INVALID_AUDIT_MODE")
 
                 # 7. POST /api/audit/targets/{gcd_issue_id}/forum-request
                 forum_req = audit_forum_request(target_issue_id)

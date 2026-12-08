@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -377,26 +378,45 @@ def audit_history() -> list[AuditSnapshotHistoryPoint]:
     return get_history(cfg.workbench_db_path)
 
 
+_ALLOWED_AUDIT_MODES = frozenset({"all", "backlog", "precision"})
+
+
 @app.get("/api/audit/targets", response_model=list[ImpactTarget])
 def audit_targets(
     publisher: Annotated[str | None, Query()] = None,
     decade: Annotated[str | None, Query()] = None,
     category: Annotated[str | None, Query()] = None,
     effort: Annotated[str | None, Query()] = None,
+    mode: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[ImpactTarget]:
     cfg = _active_settings()
+    normalized_mode: str | None = None
+    if mode is not None and mode.strip():
+        normalized_mode = mode.strip().lower()
+        if normalized_mode not in _ALLOWED_AUDIT_MODES:
+            raise BadRequestError(
+                f"Invalid mode '{mode}'. Allowed values: all, backlog, precision.",
+                code="INVALID_AUDIT_MODE",
+            )
+
     query_targets = _load_symbol("backend.auditor", "query_impact_targets")
-    return query_targets(
-        cfg.workbench_db_path,
-        publisher=publisher or None,
-        decade=decade or None,
-        category=category or None,
-        effort=effort or None,
-        limit=limit,
-        offset=offset,
-    )
+    kwargs: dict[str, Any] = {
+        "publisher": publisher or None,
+        "decade": decade or None,
+        "category": category or None,
+        "effort": effort or None,
+        "limit": limit,
+        "offset": offset,
+    }
+    sig = inspect.signature(query_targets)
+    if "mode" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        kwargs["mode"] = normalized_mode
+
+    return query_targets(cfg.workbench_db_path, **kwargs)
 
 
 @app.post(
