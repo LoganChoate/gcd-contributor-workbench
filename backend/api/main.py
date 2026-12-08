@@ -1,25 +1,558 @@
-"""FastAPI entry point for the GCD Contributor Workbench."""
+"""FastAPI entry point and API route wiring for the GCD Contributor Workbench."""
 
 from __future__ import annotations
 
+import importlib
 import os
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Annotated, Any, Callable
 
-from fastapi import FastAPI
-
-app = FastAPI(
-    title="GCD Contributor Workbench API",
-    version="0.1.0",
-    description="Open-source contributor workbench and database completeness analytics for the Grand Comics Database.",
+from fastapi import (
+    BackgroundTasks,
+    FastAPI,
+    File,
+    Form,
+    Query,
+    Request,
+    UploadFile,
 )
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from backend.core.config import Settings, get_settings, resolve_safe_path
+from backend.core.errors import (
+    BadRequestError,
+    NotFoundError,
+    ServiceUnavailableError,
+    register_exception_handlers,
+)
+from shared.schemas.models import (
+    AuditSnapshotHistoryPoint,
+    AuditSnapshotSummary,
+    ExtractionResult,
+    ExtractorProvider,
+    ForumVerificationRequest,
+    GcdSearchResult,
+    ImpactTarget,
+    IssueDraft,
+    TsvExportBundle,
+    ValidationReport,
+)
+
+# ---------------------------------------------------------------------------
+# App & Middleware Setup
+# ---------------------------------------------------------------------------
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware that attaches baseline security headers."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Any],
+        send: Callable[[dict[str, Any]], Any],
+    ) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers: list[tuple[bytes, bytes]] = list(
+                    message.get("headers", [])
+                )
+                existing_keys = {k.lower() for k, _ in raw_headers}
+                defaults = (
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                    (b"permissions-policy", b"camera=(self)"),
+                )
+                for key, val in defaults:
+                    if key not in existing_keys:
+                        raw_headers.append((key, val))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create and configure the FastAPI application."""
+    cfg = settings or get_settings()
+
+    application = FastAPI(
+        title="GCD Contributor Workbench API",
+        version="0.1.0",
+        description=(
+            "Open-source contributor workbench and database completeness analytics "
+            "for the Grand Comics Database."
+        ),
+    )
+
+    register_exception_handlers(application)
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(cfg.allowed_origins),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    application.add_middleware(SecurityHeadersMiddleware)
+
+    application.state.settings = cfg
+    initial_dump = cfg.resolve_effective_dump_path()
+    dump_exists = initial_dump.is_file()
+    application.state.dump_job_state = {
+        "job_status": "idle",
+        "progress_pct": 100 if dump_exists else 0,
+        "fts_ready": False,
+        "message": "GCD dump mounted." if dump_exists else "No GCD dump loaded yet.",
+        "schema_warnings": [],
+        "active_dump_path": str(initial_dump) if dump_exists else None,
+        "last_updated": None,
+        "last_error": None,
+    }
+    return application
+
+
+app = create_app()
+
+
+# ---------------------------------------------------------------------------
+# Lazy Sibling Module Loader
+# ---------------------------------------------------------------------------
+
+
+def _load_symbol(module_path: str, symbol_name: str) -> Callable[..., Any]:
+    """Lazily import a sibling package function, raising HTTP 503 if unavailable."""
+    try:
+        module = importlib.import_module(module_path)
+    except ImportError as exc:
+        raise ServiceUnavailableError(
+            f"Module '{module_path}' is not available yet.",
+            code="MODULE_UNAVAILABLE",
+            details={"module": module_path, "symbol": symbol_name},
+        ) from exc
+
+    fn = getattr(module, symbol_name, None)
+    if fn is None or not callable(fn):
+        raise ServiceUnavailableError(
+            f"Function '{symbol_name}' is not available in '{module_path}'.",
+            code="SYMBOL_UNAVAILABLE",
+            details={"module": module_path, "symbol": symbol_name},
+        )
+    return fn
+
+
+def _active_settings() -> Settings:
+    return getattr(app.state, "settings", None) or get_settings()
+
+
+def _active_dump_path(cfg: Settings) -> Path:
+    job_state = getattr(app.state, "dump_job_state", {})
+    active = job_state.get("active_dump_path")
+    if active and Path(active).is_file():
+        return Path(active)
+    return cfg.resolve_effective_dump_path()
+
+
+def _extract_schema_warnings(schema_report: Any) -> list[str]:
+    if not isinstance(schema_report, dict):
+        return []
+    warnings = schema_report.get("warnings")
+    if isinstance(warnings, list):
+        return [str(w) for w in warnings]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Request Payloads
+# ---------------------------------------------------------------------------
+
+
+class DumpIngestRequest(BaseModel):
+    dump_path: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Health & Dump Management
+# ---------------------------------------------------------------------------
 
 
 @app.get("/api/health")
 def health() -> dict[str, object]:
-    dump_path_raw = os.getenv("GCD_SQLITE_PATH", "./data/gcd.db")
-    dump_path = Path(dump_path_raw)
+    """Return service health and whether a GCD SQLite dump is loaded."""
+    dump_path_raw = os.getenv("GCD_SQLITE_PATH")
+    if dump_path_raw and Path(dump_path_raw).is_file():
+        dump_path = Path(dump_path_raw)
+    else:
+        dump_path = _active_dump_path(_active_settings())
     return {
         "status": "ok",
         "gcd_dump_loaded": dump_path.is_file(),
         "dump_filename": dump_path.name if dump_path.is_file() else None,
     }
+
+
+def _run_background_audit(dump_path: Path, workbench_db_path: Path) -> None:
+    job_state = app.state.dump_job_state
+    job_state["job_status"] = "auditing"
+    job_state["progress_pct"] = 60
+    job_state["message"] = "Running completeness & gap audit..."
+    job_state["last_error"] = None
+    job_state["last_updated"] = datetime.now(timezone.utc).isoformat()
+    try:
+        run_audit = _load_symbol("backend.auditor", "run_audit_snapshot")
+        run_audit(dump_path, workbench_db_path)
+        job_state["job_status"] = "completed"
+        job_state["progress_pct"] = 100
+        job_state["message"] = "Dump ingested and audit snapshot completed."
+    except ServiceUnavailableError:
+        job_state["job_status"] = "completed"
+        job_state["progress_pct"] = 100
+        job_state["message"] = "Dump ingested (auditor module unavailable)."
+    except Exception as exc:  # pragma: no cover - defensive background guard
+        job_state["job_status"] = "failed"
+        job_state["progress_pct"] = 0
+        job_state["last_error"] = type(exc).__name__
+        job_state["message"] = f"Audit failed ({type(exc).__name__})."
+    finally:
+        job_state["last_updated"] = datetime.now(timezone.utc).isoformat()
+
+
+@app.post("/api/dumps/ingest")
+async def ingest_dump(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    file: UploadFile | None = File(default=None),
+    dump_path: str | None = Form(default=None),
+) -> dict[str, Any]:
+    """Validate/mount a local GCD SQLite dump or uploaded .db, build FTS5, and start audit."""
+    cfg = _active_settings()
+    resolved_path: Path | None = None
+
+    if file is not None and file.filename:
+        safe_name = Path(file.filename).name
+        if not safe_name.endswith((".db", ".sqlite", ".sqlite3")):
+            raise BadRequestError(
+                "Uploaded dump must be a .db, .sqlite, or .sqlite3 file.",
+                code="INVALID_DUMP_EXTENSION",
+            )
+        cfg.gcd_dump_watch_dir.mkdir(parents=True, exist_ok=True)
+        resolved_path = resolve_safe_path(
+            cfg.gcd_dump_watch_dir / safe_name, [cfg.gcd_dump_watch_dir]
+        )
+        content = await file.read()
+        resolved_path.write_bytes(content)
+    else:
+        raw_path = dump_path
+        if raw_path is None:
+            content_type = request.headers.get("content-type", "")
+            if "application/json" in content_type:
+                body = await request.json()
+                parsed = DumpIngestRequest.model_validate(body)
+                raw_path = parsed.dump_path
+
+        if not raw_path:
+            resolved_path = cfg.resolve_effective_dump_path()
+        else:
+            resolved_path = cfg.validate_dump_path(raw_path)
+
+    if not resolved_path.is_file():
+        raise NotFoundError(
+            "GCD SQLite dump file does not exist.",
+            code="DUMP_NOT_FOUND",
+        )
+
+    app.state.dump_job_state["job_status"] = "ingesting"
+    app.state.dump_job_state["progress_pct"] = 20
+    app.state.dump_job_state["message"] = "Inspecting schema and building FTS5 index..."
+
+    inspect_dump = _load_symbol("backend.gcd_db", "inspect_dump_schema")
+    build_fts = _load_symbol("backend.gcd_db", "build_fts_sidecar")
+
+    schema_report = inspect_dump(resolved_path)
+    fts_result = build_fts(resolved_path, cfg.workbench_db_path)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    warnings = _extract_schema_warnings(schema_report)
+    app.state.dump_job_state.update(
+        {
+            "active_dump_path": str(resolved_path),
+            "fts_ready": True,
+            "job_status": "auditing",
+            "progress_pct": 50,
+            "message": "FTS5 sidecar built; background audit queued.",
+            "schema_warnings": warnings,
+            "last_updated": now_iso,
+            "last_error": None,
+        }
+    )
+    background_tasks.add_task(
+        _run_background_audit, resolved_path, cfg.workbench_db_path
+    )
+
+    return {
+        "dump_loaded": True,
+        "dump_filename": resolved_path.name,
+        "dump_path": str(resolved_path),
+        "fts_ready": True,
+        "job_status": app.state.dump_job_state["job_status"],
+        "progress_pct": app.state.dump_job_state["progress_pct"],
+        "message": app.state.dump_job_state["message"],
+        "schema_warnings": warnings,
+        "last_updated": now_iso,
+        "schema_report": schema_report,
+        "fts_sidecar": fts_result,
+    }
+
+
+@app.get("/api/dumps/status")
+def dump_status() -> dict[str, Any]:
+    """Return current dump metadata, schema compatibility report, and background job progress."""
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    job_state = app.state.dump_job_state
+    dump_loaded = dump_path.is_file()
+
+    schema_report: Any = None
+    warnings: list[str] = list(job_state.get("schema_warnings", []))
+    if dump_loaded:
+        try:
+            inspect_dump = _load_symbol("backend.gcd_db", "inspect_dump_schema")
+            schema_report = inspect_dump(dump_path)
+            warnings = _extract_schema_warnings(schema_report)
+        except ServiceUnavailableError:
+            schema_report = {"available": False}
+
+    return {
+        "dump_loaded": dump_loaded,
+        "dump_filename": dump_path.name if dump_loaded else None,
+        "dump_path": str(dump_path) if dump_loaded else None,
+        "fts_ready": bool(job_state.get("fts_ready", False)),
+        "job_status": job_state.get("job_status", "idle"),
+        "progress_pct": int(job_state.get("progress_pct", 100 if dump_loaded else 0)),
+        "message": str(
+            job_state.get(
+                "message",
+                "GCD dump mounted." if dump_loaded else "No GCD dump loaded yet.",
+            )
+        ),
+        "schema_warnings": warnings,
+        "last_updated": job_state.get("last_updated"),
+        "last_error": job_state.get("last_error"),
+        "schema_report": schema_report,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Completeness & High-Value Gap Analytics
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/audit/latest", response_model=AuditSnapshotSummary)
+def audit_latest() -> AuditSnapshotSummary:
+    cfg = _active_settings()
+    get_latest = _load_symbol("backend.auditor", "get_latest_snapshot")
+    snapshot = get_latest(cfg.workbench_db_path)
+    if snapshot is None:
+        raise NotFoundError(
+            "No audit snapshot has been generated yet.",
+            code="AUDIT_NOT_FOUND",
+        )
+    return snapshot
+
+
+@app.get("/api/audit/history", response_model=list[AuditSnapshotHistoryPoint])
+def audit_history() -> list[AuditSnapshotHistoryPoint]:
+    cfg = _active_settings()
+    get_history = _load_symbol("backend.auditor", "get_snapshot_history")
+    return get_history(cfg.workbench_db_path)
+
+
+@app.get("/api/audit/targets", response_model=list[ImpactTarget])
+def audit_targets(
+    publisher: Annotated[str | None, Query()] = None,
+    decade: Annotated[str | None, Query()] = None,
+    category: Annotated[str | None, Query()] = None,
+    effort: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[ImpactTarget]:
+    cfg = _active_settings()
+    query_targets = _load_symbol("backend.auditor", "query_impact_targets")
+    return query_targets(
+        cfg.workbench_db_path,
+        publisher=publisher or None,
+        decade=decade or None,
+        category=category or None,
+        effort=effort or None,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post(
+    "/api/audit/targets/{gcd_issue_id}/forum-request",
+    response_model=ForumVerificationRequest,
+)
+def audit_forum_request(gcd_issue_id: int) -> ForumVerificationRequest:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    generate_request = _load_symbol(
+        "backend.auditor", "generate_forum_verification_request"
+    )
+    return generate_request(dump_path, gcd_issue_id, cfg.workbench_db_path)
+
+
+# ---------------------------------------------------------------------------
+# GCD Offline Search & Prefill
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/gcd/search", response_model=list[GcdSearchResult])
+def gcd_search(
+    q: Annotated[str, Query()] = "",
+    entity_type: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> list[GcdSearchResult]:
+    cfg = _active_settings()
+    search_fn = _load_symbol("backend.gcd_db", "search_gcd")
+    return search_fn(
+        query=q,
+        workbench_db_path=cfg.workbench_db_path,
+        entity_type=entity_type or None,
+        limit=limit,
+    )
+
+
+@app.get("/api/gcd/issues/{gcd_issue_id}/draft", response_model=IssueDraft)
+def gcd_issue_draft(gcd_issue_id: int) -> IssueDraft:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    load_draft = _load_symbol("backend.gcd_db", "load_issue_draft")
+    draft = load_draft(dump_path, gcd_issue_id)
+    if draft is None:
+        raise NotFoundError(
+            f"GCD issue {gcd_issue_id} was not found.",
+            code="ISSUE_NOT_FOUND",
+        )
+    return draft
+
+
+@app.get(
+    "/api/gcd/issues/{gcd_issue_id}/clone-previous",
+    response_model=IssueDraft,
+)
+def gcd_clone_previous(gcd_issue_id: int) -> IssueDraft:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    clone_fn = _load_symbol("backend.gcd_db", "clone_previous_issue_draft")
+    draft = clone_fn(dump_path, gcd_issue_id)
+    if draft is None:
+        raise NotFoundError(
+            f"No previous issue found to clone for GCD issue {gcd_issue_id}.",
+            code="PREVIOUS_ISSUE_NOT_FOUND",
+        )
+    return draft
+
+
+# ---------------------------------------------------------------------------
+# Rule Coach & Validation
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/validate", response_model=ValidationReport)
+def validate_draft(draft: IssueDraft) -> ValidationReport:
+    validate_fn = _load_symbol("backend.validator", "validate_issue_draft")
+    return validate_fn(draft)
+
+
+# ---------------------------------------------------------------------------
+# Pluggable OCR / Barcode / VLM Extraction
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/extract", response_model=ExtractionResult)
+async def extract_draft(
+    images: list[UploadFile] = File(...),
+    gcd_issue_id: int | None = Form(default=None),
+    provider: ExtractorProvider | None = Form(default=None),
+) -> ExtractionResult:
+    cfg = _active_settings()
+    extract_fn = _load_symbol("backend.extractor", "extract_from_images")
+
+    if not images:
+        raise BadRequestError("At least one image file is required.", code="NO_IMAGES")
+
+    selected_provider = provider or ExtractorProvider(cfg.extractor_provider)
+    image_tuples: list[tuple[str, bytes]] = []
+    for idx, upload in enumerate(images):
+        filename = upload.filename or f"image_{idx}.jpg"
+        image_tuples.append((filename, await upload.read()))
+
+    base_draft: IssueDraft | None = None
+    if gcd_issue_id is not None:
+        dump_path = _active_dump_path(cfg)
+        if dump_path.is_file():
+            try:
+                load_draft = _load_symbol("backend.gcd_db", "load_issue_draft")
+                base_draft = load_draft(dump_path, gcd_issue_id)
+            except ServiceUnavailableError:
+                base_draft = IssueDraft(gcd_issue_id=gcd_issue_id)
+        if base_draft is None:
+            base_draft = IssueDraft(gcd_issue_id=gcd_issue_id)
+
+    extractor_cfg = None
+    try:
+        security_mod = importlib.import_module("backend.extractor.security")
+        extractor_cfg_cls = getattr(security_mod, "ExtractorConfig", None)
+        if extractor_cfg_cls is not None:
+            extractor_cfg = extractor_cfg_cls(
+                provider=selected_provider,
+                ollama_base_url=cfg.ollama_base_url,
+                ollama_vision_model=cfg.ollama_vision_model,
+                gemini_api_key=cfg.gemini_api_key,
+            )
+    except ImportError:
+        extractor_cfg = None
+
+    return extract_fn(
+        image_tuples,
+        provider=selected_provider,
+        base_draft=base_draft,
+        config=extractor_cfg,
+    )
+
+
+# ---------------------------------------------------------------------------
+# TSV Import / Export
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/export/tsv", response_model=TsvExportBundle)
+def export_tsv(draft: IssueDraft) -> TsvExportBundle:
+    export_fn = _load_symbol("backend.exporter", "export_issue_tsv_bundle")
+    return export_fn(draft)
+
+
+@app.post("/api/import/tsv", response_model=IssueDraft)
+async def import_tsv(
+    issue_tsv: UploadFile = File(...),
+    sequences_tsv: UploadFile | None = File(default=None),
+) -> IssueDraft:
+    import_fn = _load_symbol("backend.exporter", "import_tsv_to_draft")
+    issue_text = (await issue_tsv.read()).decode("utf-8")
+    sequences_text = (
+        (await sequences_tsv.read()).decode("utf-8")
+        if sequences_tsv is not None
+        else None
+    )
+    return import_fn(issue_text, sequences_text)

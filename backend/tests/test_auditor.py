@@ -1,0 +1,225 @@
+"""Unit tests for backend/auditor (completeness snapshots, gap breakdowns, impact queue, forum requests)."""
+
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from backend.auditor import (
+    AuditError,
+    generate_forum_verification_request,
+    get_latest_snapshot,
+    get_snapshot_history,
+    query_impact_targets,
+    run_audit_snapshot,
+)
+from backend.gcd_db import DumpNotFoundError
+from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
+from shared.schemas.models import CompletenessStatus, EffortTier, GapCategory
+
+
+class AuditorTests(unittest.TestCase):
+    def test_run_audit_snapshot_completeness_and_breakdowns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            wb_path = tmp / "workbench.db"
+
+            summary = run_audit_snapshot(dump_path, wb_path, dump_date="2026-12-01")
+            self.assertEqual(summary.dump_filename, "gcd.db")
+            self.assertEqual(summary.dump_date, "2026-12-01")
+            self.assertEqual(summary.total_publishers, 2)
+            self.assertEqual(summary.total_series, 2)
+            self.assertEqual(summary.total_issues, 5)
+            self.assertEqual(summary.total_stories, 7)
+            self.assertEqual(summary.complete_issues, 2)
+            self.assertEqual(summary.partial_issues, 2)
+            self.assertEqual(summary.skeleton_issues, 1)
+            self.assertEqual(summary.overall_completeness_pct, 40.0)
+
+            pub_map = {item.label: item for item in summary.by_publisher}
+            self.assertEqual(pub_map["Starlight Comics"].complete_issues, 2)
+            self.assertEqual(pub_map["Starlight Comics"].partial_issues, 1)
+            self.assertEqual(pub_map["Starlight Comics"].completeness_pct, 66.7)
+            self.assertEqual(pub_map["Indie Press Collective"].complete_issues, 0)
+            self.assertEqual(pub_map["Indie Press Collective"].partial_issues, 1)
+            self.assertEqual(pub_map["Indie Press Collective"].skeleton_issues, 1)
+
+            dec_map = {item.key: item for item in summary.by_decade}
+            self.assertIn("1980s", dec_map)
+            self.assertIn("1990s", dec_map)
+            self.assertEqual(dec_map["1980s"].total_issues, 3)
+            self.assertEqual(dec_map["1990s"].total_issues, 2)
+
+            ctry_map = {item.key: item for item in summary.by_country}
+            self.assertEqual(ctry_map["us"].total_issues, 5)
+
+            gap_map = {g.category: g for g in summary.field_gaps}
+            self.assertEqual(gap_map[GapCategory.MISSING_BARCODE_OR_ISBN].missing_count, 3)
+            self.assertEqual(gap_map[GapCategory.MISSING_BARCODE_OR_ISBN].missing_pct, 60.0)
+            self.assertEqual(gap_map[GapCategory.UNINDEXED].missing_count, 1)
+            self.assertEqual(gap_map[GapCategory.PAGE_TOTAL_MISMATCH].missing_count, 1)
+            self.assertEqual(gap_map[GapCategory.UNLINKED_CREATORS].missing_count, 1)
+
+            # Top ranked target must be 10002 (Cosmic Rangers #2 in 66.7%-complete series)
+            self.assertEqual(len(summary.top_impact_targets), 3)
+            top = summary.top_impact_targets[0]
+            self.assertEqual(top.gcd_issue_id, 10002)
+            self.assertEqual(top.completeness_status, CompletenessStatus.PARTIAL)
+            self.assertEqual(top.series_completeness_pct, 66.7)
+            self.assertEqual(top.comics_org_url, "https://www.comics.org/issue/10002/")
+
+    def test_snapshot_persistence_and_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            wb_path = tmp / "workbench.db"
+
+            self.assertIsNone(get_latest_snapshot(wb_path))
+            self.assertEqual(get_snapshot_history(wb_path), [])
+            self.assertEqual(query_impact_targets(wb_path), [])
+
+            snap1 = run_audit_snapshot(dump_path, wb_path, dump_date="2026-11-01")
+            # Complete issue 10002 partial -> add another snapshot to verify diff/history
+            snap2 = run_audit_snapshot(dump_path, wb_path, dump_date="2026-12-01")
+
+            latest = get_latest_snapshot(wb_path)
+            self.assertIsNotNone(latest)
+            assert latest is not None
+            self.assertEqual(latest.snapshot_id, snap2.snapshot_id)
+
+            history = get_snapshot_history(wb_path)
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0].snapshot_id, snap1.snapshot_id)
+            self.assertEqual(history[1].snapshot_id, snap2.snapshot_id)
+
+    def test_query_impact_targets_filters_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            wb_path = tmp / "workbench.db"
+            run_audit_snapshot(dump_path, wb_path)
+
+            all_targets = query_impact_targets(wb_path)
+            self.assertEqual(len(all_targets), 3)
+
+            starlight = query_impact_targets(wb_path, publisher="Starlight Comics")
+            self.assertEqual([t.gcd_issue_id for t in starlight], [10002])
+
+            eighties = query_impact_targets(wb_path, decade="1980")
+            self.assertEqual([t.gcd_issue_id for t in eighties], [10002])
+
+            mismatch = query_impact_targets(wb_path, category=GapCategory.PAGE_TOTAL_MISMATCH.value)
+            self.assertEqual([t.gcd_issue_id for t in mismatch], [20002])
+
+            deep = query_impact_targets(wb_path, effort=EffortTier.DEEP_INDEX.value)
+            self.assertEqual([t.gcd_issue_id for t in deep], [20001])
+
+            paged = query_impact_targets(wb_path, limit=1, offset=1)
+            self.assertEqual(len(paged), 1)
+            self.assertEqual(paged[0].gcd_issue_id, all_targets[1].gcd_issue_id)
+
+            with self.assertRaises(AuditError):
+                query_impact_targets(wb_path, category="not_a_real_category")
+            with self.assertRaises(AuditError):
+                query_impact_targets(wb_path, effort="not_a_real_effort")
+            with self.assertRaises(AuditError):
+                query_impact_targets(wb_path, offset=-1)
+
+    def test_generate_forum_verification_request(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            wb_path = tmp / "workbench.db"
+
+            req = generate_forum_verification_request(dump_path, 10002, wb_path)
+            self.assertEqual(req.gcd_issue_id, 10002)
+            self.assertEqual(req.series_name, "Cosmic Rangers")
+            self.assertEqual(req.issue_number, "2")
+            self.assertEqual(req.publisher_name, "Starlight Comics")
+            self.assertEqual(req.comics_org_url, "https://www.comics.org/issue/10002/")
+            self.assertTrue(len(req.missing_fields) >= 4)
+            self.assertIn("Cosmic Rangers #2", req.markdown_post)
+            self.assertIn("https://www.comics.org/issue/10002/", req.markdown_post)
+            self.assertIn("Cosmic Rangers #2", req.plain_text_post)
+            self.assertNotIn(str(tmp), req.markdown_post)
+
+            with self.assertRaises(DumpNotFoundError):
+                generate_forum_verification_request(dump_path, 999999)
+
+    def test_auditor_degrades_gracefully_with_minimal_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            minimal_db = tmp / "minimal.db"
+            conn = sqlite3.connect(minimal_db)
+            conn.executescript(
+                """
+                CREATE TABLE gcd_publisher (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE gcd_series (id INTEGER PRIMARY KEY, name TEXT NOT NULL, publisher_id INTEGER NOT NULL);
+                CREATE TABLE gcd_issue (id INTEGER PRIMARY KEY, series_id INTEGER NOT NULL, number TEXT NOT NULL);
+                CREATE TABLE gcd_story_type (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE gcd_story (id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL, sequence_number INTEGER NOT NULL, type_id INTEGER);
+                INSERT INTO gcd_publisher VALUES (1, 'Minimal Press');
+                INSERT INTO gcd_series VALUES (10, 'Minimal Series', 1);
+                INSERT INTO gcd_issue VALUES (100, 10, '1');
+                INSERT INTO gcd_story_type VALUES (1, 'comic story');
+                INSERT INTO gcd_story VALUES (1000, 100, 0, 1);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            wb_path = tmp / "workbench.db"
+            summary = run_audit_snapshot(minimal_db, wb_path)
+            self.assertEqual(summary.total_issues, 1)
+            self.assertEqual(summary.partial_issues, 1)
+            self.assertEqual(summary.by_country[0].label, "Unknown")
+
+            req = generate_forum_verification_request(minimal_db, 100)
+            self.assertEqual(req.gcd_issue_id, 100)
+            self.assertEqual(req.series_name, "Minimal Series")
+
+    def test_compound_credit_types_satisfy_story_credits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = tmp / "compound.db"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE gcd_publisher (id INTEGER PRIMARY KEY, name TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE gcd_series (id INTEGER PRIMARY KEY, name TEXT NOT NULL, publisher_id INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE gcd_issue (
+                    id INTEGER PRIMARY KEY, series_id INTEGER NOT NULL, number TEXT NOT NULL,
+                    publication_date TEXT, key_date TEXT, price TEXT, page_count REAL,
+                    indicia_publisher_id INTEGER, barcode TEXT, is_indexed INTEGER, deleted INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE gcd_story_type (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE gcd_story (
+                    id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL, sequence_number INTEGER NOT NULL, type_id INTEGER NOT NULL,
+                    page_count REAL, no_editing INTEGER DEFAULT 0, genre TEXT, characters TEXT, synopsis TEXT,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE gcd_credit_type (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE gcd_story_credit (id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL, creator_id INTEGER NOT NULL, credit_type_id INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+                INSERT INTO gcd_publisher VALUES (1, 'Pub', 0);
+                INSERT INTO gcd_series VALUES (10, 'Ser', 1, 0);
+                INSERT INTO gcd_issue VALUES (100, 10, '1', 'Jan 2020', '2020-01-00', '3.99 USD', 20.0, 1, '123456789012', 1, 0);
+                INSERT INTO gcd_story_type VALUES (19, 'comic story');
+                INSERT INTO gcd_story VALUES (1000, 100, 1, 19, 20.0, 1, 'action', 'Hero', 'Summary', 0);
+                INSERT INTO gcd_credit_type VALUES (13, 'script, pencils, inks, colors, and letters');
+                INSERT INTO gcd_story_credit VALUES (1, 1000, 50, 13, 0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            wb_path = tmp / "workbench.db"
+            summary = run_audit_snapshot(db_path, wb_path)
+            self.assertEqual(summary.complete_issues, 1)
+            self.assertEqual(summary.overall_completeness_pct, 100.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

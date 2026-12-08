@@ -1,0 +1,244 @@
+import type {
+  AuditSnapshotHistoryPoint,
+  AuditSnapshotSummary,
+  AuditTargetsQuery,
+  DumpStatusResponse,
+  ExtractionResult,
+  ExtractorProvider,
+  ForumVerificationRequest,
+  GcdSearchResult,
+  HealthResponse,
+  ImpactTarget,
+  IssueDraft,
+  TsvExportBundle,
+  ValidationReport,
+} from "../types/gcd";
+
+const RAW_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api";
+export const API_BASE_URL = RAW_BASE_URL.replace(/\/+$/, "");
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly detail: string;
+  readonly isNetworkError: boolean;
+
+  constructor(options: {
+    message: string;
+    status?: number;
+    code?: string;
+    detail?: string;
+    isNetworkError?: boolean;
+  }) {
+    super(options.message);
+    this.name = "ApiClientError";
+    this.status = options.status ?? 0;
+    this.code = options.code ?? "API_ERROR";
+    this.detail = options.detail ?? options.message;
+    this.isNetworkError = options.isNetworkError ?? false;
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit & { timeoutMs?: number },
+): Promise<T> {
+  const { timeoutMs = 15000, ...fetchInit } = init ?? {};
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const url = `${API_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`;
+
+  try {
+    const response = await fetch(url, {
+      ...fetchInit,
+      signal: controller.signal,
+      headers: {
+        ...(fetchInit.body instanceof FormData
+          ? {}
+          : { "Content-Type": "application/json" }),
+        ...(fetchInit.headers ?? {}),
+      },
+    });
+
+    if (!response.ok) {
+      let detail = response.statusText || `HTTP ${response.status}`;
+      let code = `HTTP_${response.status}`;
+      try {
+        const errBody = (await response.json()) as {
+          error?: { code?: string; message?: string; details?: unknown };
+          detail?: unknown;
+          code?: string;
+          message?: string;
+        };
+        if (errBody.error && typeof errBody.error === "object") {
+          if (typeof errBody.error.message === "string") {
+            detail = errBody.error.message;
+          }
+          if (typeof errBody.error.code === "string") {
+            code = errBody.error.code;
+          }
+        } else if (typeof errBody.detail === "string") {
+          detail = errBody.detail;
+        } else if (errBody.detail !== undefined) {
+          detail = JSON.stringify(errBody.detail);
+        } else if (typeof errBody.message === "string") {
+          detail = errBody.message;
+        }
+        if (typeof errBody.code === "string") {
+          code = errBody.code;
+        }
+      } catch {
+        // Response body was not JSON; keep statusText
+      }
+      throw new ApiClientError({
+        message: `Request failed (${response.status}): ${detail}`,
+        status: response.status,
+        code,
+        detail,
+        isNetworkError: false,
+      });
+    }
+
+    return (await response.json()) as T;
+  } catch (err) {
+    if (err instanceof ApiClientError) {
+      throw err;
+    }
+    const isAbort = err instanceof DOMException && err.name === "AbortError";
+    throw new ApiClientError({
+      message: isAbort
+        ? "Backend request timed out."
+        : "Unable to reach GCD Workbench backend.",
+      status: 0,
+      code: isAbort ? "TIMEOUT" : "NETWORK_ERROR",
+      detail: err instanceof Error ? err.message : String(err),
+      isNetworkError: true,
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export const apiClient = {
+  getHealth(): Promise<HealthResponse> {
+    return requestJson<HealthResponse>("/health", { timeoutMs: 4000 });
+  },
+
+  ingestDump(payload: { dump_path?: string; file?: File }): Promise<DumpStatusResponse> {
+    if (payload.file) {
+      const form = new FormData();
+      form.append("file", payload.file);
+      return requestJson<DumpStatusResponse>("/dumps/ingest", {
+        method: "POST",
+        body: form,
+        timeoutMs: 60000,
+      });
+    }
+    return requestJson<DumpStatusResponse>("/dumps/ingest", {
+      method: "POST",
+      body: JSON.stringify({ dump_path: payload.dump_path ?? "" }),
+      timeoutMs: 30000,
+    });
+  },
+
+  getDumpStatus(): Promise<DumpStatusResponse> {
+    return requestJson<DumpStatusResponse>("/dumps/status");
+  },
+
+  getAuditLatest(): Promise<AuditSnapshotSummary> {
+    return requestJson<AuditSnapshotSummary>("/audit/latest");
+  },
+
+  getAuditHistory(): Promise<AuditSnapshotHistoryPoint[]> {
+    return requestJson<AuditSnapshotHistoryPoint[]>("/audit/history");
+  },
+
+  getAuditTargets(params: AuditTargetsQuery = {}): Promise<ImpactTarget[]> {
+    const query = new URLSearchParams();
+    if (params.publisher) query.set("publisher", params.publisher);
+    if (params.decade) query.set("decade", params.decade);
+    if (params.category) query.set("category", params.category);
+    if (params.effort) query.set("effort", params.effort);
+    query.set("limit", String(params.limit ?? 50));
+    query.set("offset", String(params.offset ?? 0));
+    return requestJson<ImpactTarget[]>(`/audit/targets?${query.toString()}`);
+  },
+
+  createForumVerificationRequest(
+    gcdIssueId: number,
+  ): Promise<ForumVerificationRequest> {
+    return requestJson<ForumVerificationRequest>(
+      `/audit/targets/${gcdIssueId}/forum-request`,
+      { method: "POST" },
+    );
+  },
+
+  searchGcd(
+    q: string,
+    entityType = "",
+    limit = 20,
+  ): Promise<GcdSearchResult[]> {
+    const query = new URLSearchParams();
+    query.set("q", q);
+    if (entityType) query.set("entity_type", entityType);
+    query.set("limit", String(limit));
+    return requestJson<GcdSearchResult[]>(`/gcd/search?${query.toString()}`);
+  },
+
+  getIssueDraft(gcdIssueId: number): Promise<IssueDraft> {
+    return requestJson<IssueDraft>(`/gcd/issues/${gcdIssueId}/draft`);
+  },
+
+  clonePreviousIssue(gcdIssueId: number): Promise<IssueDraft> {
+    return requestJson<IssueDraft>(
+      `/gcd/issues/${gcdIssueId}/clone-previous`,
+    );
+  },
+
+  validateDraft(draft: IssueDraft): Promise<ValidationReport> {
+    return requestJson<ValidationReport>("/validate", {
+      method: "POST",
+      body: JSON.stringify(draft),
+    });
+  },
+
+  extractFromImages(
+    files: File[],
+    options: { gcdIssueId?: number | null; provider?: ExtractorProvider } = {},
+  ): Promise<ExtractionResult> {
+    const form = new FormData();
+    for (const file of files) {
+      form.append("images", file);
+    }
+    if (options.gcdIssueId !== undefined && options.gcdIssueId !== null) {
+      form.append("gcd_issue_id", String(options.gcdIssueId));
+    }
+    if (options.provider) {
+      form.append("provider", options.provider);
+    }
+    return requestJson<ExtractionResult>("/extract", {
+      method: "POST",
+      body: form,
+      timeoutMs: 45000,
+    });
+  },
+
+  exportTsv(draft: IssueDraft): Promise<TsvExportBundle> {
+    return requestJson<TsvExportBundle>("/export/tsv", {
+      method: "POST",
+      body: JSON.stringify(draft),
+    });
+  },
+
+  importTsv(issueTsv: File, sequencesTsv?: File): Promise<IssueDraft> {
+    const form = new FormData();
+    form.append("issue_tsv", issueTsv);
+    if (sequencesTsv) {
+      form.append("sequences_tsv", sequencesTsv);
+    }
+    return requestJson<IssueDraft>("/import/tsv", {
+      method: "POST",
+      body: form,
+    });
+  },
+};

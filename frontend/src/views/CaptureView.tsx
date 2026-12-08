@@ -1,0 +1,359 @@
+import { useState } from "react";
+import { apiClient, ApiClientError } from "../api/client";
+import { buildSampleExtractionResult } from "../data/sampleData";
+import type {
+  CaptureSlotId,
+  ExtractorProvider,
+  UploadedScanImage,
+  WorkbenchLaunchPayload,
+} from "../types/gcd";
+
+interface CaptureViewProps {
+  offlinePreview: boolean;
+  onLaunchWorkbench: (payload: WorkbenchLaunchPayload) => void;
+}
+
+interface CaptureCardSpec {
+  id: CaptureSlotId;
+  title: string;
+  hint: string;
+}
+
+const CAPTURE_SLOTS: CaptureCardSpec[] = [
+  {
+    id: "cover",
+    title: "Front Cover",
+    hint: "Captures issue number, cover price, brand emblem, and cover credits.",
+  },
+  {
+    id: "barcode",
+    title: "UPC / Direct Barcode",
+    hint: "Reads 12/17-digit UPC/EAN and variant/print-run suffix.",
+  },
+  {
+    id: "indicia",
+    title: "Indicia / Copyright Box",
+    hint: "Extracts legal indicia publisher, publication date, frequency, and volume.",
+  },
+  {
+    id: "credits",
+    title: "Credits / Title Page",
+    hint: "Extracts story titles, script/pencils/inks/colors/letters/editing credits.",
+  },
+];
+
+export function CaptureView({
+  offlinePreview,
+  onLaunchWorkbench,
+}: CaptureViewProps) {
+  const [photos, setPhotos] = useState<
+    Partial<Record<CaptureSlotId, UploadedScanImage>>
+  >({});
+  const [gcdIssueIdInput, setGcdIssueIdInput] = useState("");
+  const [provider, setProvider] = useState<ExtractorProvider>("local_ocr");
+  const [extracting, setExtracting] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  const handleFileChange = (
+    slot: CaptureSlotId,
+    fileList: FileList | null,
+  ) => {
+    const file = fileList?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    setPhotos((prev) => {
+      const existing = prev[slot];
+      if (existing?.url.startsWith("blob:")) {
+        URL.revokeObjectURL(existing.url);
+      }
+      return {
+        ...prev,
+        [slot]: {
+          id: slot,
+          slot,
+          name: file.name,
+          url,
+          file,
+        },
+      };
+    });
+    setStatusMessage(null);
+  };
+
+  const handleRemove = (slot: CaptureSlotId) => {
+    setPhotos((prev) => {
+      const existing = prev[slot];
+      if (existing?.url.startsWith("blob:")) {
+        URL.revokeObjectURL(existing.url);
+      }
+      const next = { ...prev };
+      delete next[slot];
+      return next;
+    });
+  };
+
+  const capturedList = Object.values(photos).filter(
+    (p): p is UploadedScanImage => Boolean(p),
+  );
+
+  const handleExtractAndOpen = async () => {
+    const files = capturedList
+      .map((p) => p.file)
+      .filter((f): f is File => Boolean(f));
+
+    if (files.length === 0) {
+      setStatusMessage("Capture or upload at least one photo first.");
+      return;
+    }
+
+    const parsedIssueId = gcdIssueIdInput.trim()
+      ? Number.parseInt(gcdIssueIdInput.trim(), 10)
+      : null;
+
+    setExtracting(true);
+    setStatusMessage(null);
+    try {
+      if (offlinePreview) {
+        const fallback = buildSampleExtractionResult(
+          provider,
+          Number.isNaN(parsedIssueId as number) ? null : parsedIssueId,
+        );
+        onLaunchWorkbench({
+          draft: fallback.draft,
+          images: capturedList,
+          confidences: fallback.confidences,
+          detectedBarcodes: fallback.detected_barcodes,
+          warnings: fallback.warnings,
+          sourceLabel: `Captured Offline Preview (${capturedList.length} photos)`,
+        });
+        return;
+      }
+
+      const result = await apiClient.extractFromImages(files, {
+        gcdIssueId: Number.isNaN(parsedIssueId as number) ? null : parsedIssueId,
+        provider,
+      });
+      onLaunchWorkbench({
+        draft: result.draft,
+        images: capturedList,
+        confidences: result.confidences,
+        detectedBarcodes: result.detected_barcodes,
+        warnings: result.warnings,
+        sourceLabel: `Captured (${capturedList.length} photos · ${result.provider})`,
+      });
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        const fallback = buildSampleExtractionResult(
+          provider,
+          Number.isNaN(parsedIssueId as number) ? null : parsedIssueId,
+        );
+        onLaunchWorkbench({
+          draft: fallback.draft,
+          images: capturedList,
+          confidences: fallback.confidences,
+          detectedBarcodes: fallback.detected_barcodes,
+          warnings: fallback.warnings,
+          sourceLabel: `Captured Offline Preview (${capturedList.length} photos)`,
+        });
+      } else {
+        setStatusMessage(
+          err instanceof Error
+            ? err.message
+            : "Extraction failed. Check image format and size.",
+        );
+      }
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-4xl space-y-6">
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+          <div>
+            <h1 className="text-lg font-bold text-slate-900">
+              Mobile Comic Capture Flow
+            </h1>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Photograph the physical comic pages with your rear camera, then
+              extract a pre-filled GCD draft directly into the 3-Pane Workbench.
+            </p>
+          </div>
+          <span className="inline-flex shrink-0 items-center rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
+            {capturedList.length} / 4 captured
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <label
+              htmlFor="capture-issue-id"
+              className="block text-xs font-semibold text-slate-700"
+            >
+              Optional GCD Issue ID (for prefill)
+            </label>
+            <input
+              id="capture-issue-id"
+              type="number"
+              inputMode="numeric"
+              value={gcdIssueIdInput}
+              onChange={(e) => setGcdIssueIdInput(e.target.value)}
+              placeholder="e.g. 41892"
+              className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-amber-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="capture-provider"
+              className="block text-xs font-semibold text-slate-700"
+            >
+              Extraction Provider
+            </label>
+            <select
+              id="capture-provider"
+              value={provider}
+              onChange={(e) => setProvider(e.target.value as ExtractorProvider)}
+              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-amber-500 focus:outline-none"
+            >
+              <option value="local_ocr">Local OCR + Barcode (Private)</option>
+              <option value="ollama">Local Ollama Vision</option>
+              <option value="gemini">Gemini Vision (Optional)</option>
+              <option value="none">Manual Only (No Extraction)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        {CAPTURE_SLOTS.map((slot) => {
+          const captured = photos[slot.id];
+          return (
+            <div
+              key={slot.id}
+              className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-xs"
+            >
+              <div>
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    {slot.title}
+                  </h2>
+                  {captured && (
+                    <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                      Ready
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-slate-500">{slot.hint}</p>
+              </div>
+
+              <div className="mt-4">
+                {captured ? (
+                  <div className="space-y-3">
+                    <div className="relative aspect-[4/3] overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+                      <img
+                        src={captured.url}
+                        alt={slot.title}
+                        className="h-full w-full object-contain"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs text-slate-500">
+                        {captured.name}
+                      </span>
+                      <div className="flex shrink-0 gap-2">
+                        <label className="cursor-pointer rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                          Retake
+                          <input
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            className="sr-only"
+                            onChange={(e) =>
+                              handleFileChange(slot.id, e.target.files)
+                            }
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => handleRemove(slot.id)}
+                          className="rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <label className="flex min-h-36 cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-4 text-center transition hover:border-amber-500 hover:bg-amber-50/40 active:scale-[0.99]">
+                    <span className="mb-1.5 flex h-10 w-10 items-center justify-center rounded-full bg-slate-900 text-amber-300">
+                      <svg
+                        className="h-5 w-5"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                      >
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"
+                        />
+                        <path
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"
+                        />
+                      </svg>
+                    </span>
+                    <span className="text-xs font-semibold text-slate-800">
+                      Tap to Capture {slot.title}
+                    </span>
+                    <span className="mt-0.5 text-[11px] text-slate-500">
+                      Uses rear camera or photo library
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      className="sr-only"
+                      onChange={(e) =>
+                        handleFileChange(slot.id, e.target.files)
+                      }
+                    />
+                  </label>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {statusMessage && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900"
+        >
+          {statusMessage}
+        </div>
+      )}
+
+      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:flex-row sm:items-center sm:justify-between">
+        <div className="text-xs text-slate-600">
+          Photos stay local on your machine or configured backend extractor.
+        </div>
+        <button
+          type="button"
+          onClick={() => void handleExtractAndOpen()}
+          disabled={extracting || capturedList.length === 0}
+          className="w-full rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 sm:w-auto"
+        >
+          {extracting
+            ? "Extracting Draft..."
+            : "Extract Draft & Open in Workbench →"}
+        </button>
+      </div>
+    </div>
+  );
+}

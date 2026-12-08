@@ -1,0 +1,26 @@
+{
+	# Override via SITE_ADDRESS env var (e.g. workbench.example.com) for Let's Encrypt HTTPS,
+	# or keep :80 / localhost for local LAN testing.
+	email {$CADDY_EMAIL:admin@localhost}
+}
+
+{$SITE_ADDRESS:localhost} {
+	encode gzip zstd
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(self)"
+		-Server
+	}
+
+	handle /api/* {
+		reverse_proxy backend:8000
+	}
+
+	handle {
+		reverse_proxy frontend:8080
+	}
+}

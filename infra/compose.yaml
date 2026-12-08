@@ -1,0 +1,75 @@
+services:
+  backend:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.backend
+    container_name: gcd-workbench-backend
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8000"
+      GCD_SQLITE_PATH: /app/data/gcd.db
+      WORKBENCH_DB_PATH: /app/data/workbench.db
+      GCD_DUMP_WATCH_DIR: /app/data/dumps
+      USER_UPLOADS_DIR: /app/data/uploads
+    volumes:
+      # Official GCD SQLite dump mounted strictly read-only
+      - ../data/gcd.db:/app/data/gcd.db:ro
+      - workbench_data:/app/data
+      - workbench_dumps:/app/data/dumps
+      - workbench_uploads:/app/data/uploads
+    networks:
+      - workbench_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.frontend
+      args:
+        VITE_API_BASE_URL: /api
+    container_name: gcd-workbench-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - workbench_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: gcd-workbench-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
+      CADDY_EMAIL: ${CADDY_EMAIL:-admin@localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+      - frontend
+    networks:
+      - workbench_net
+
+volumes:
+  workbench_data:
+  workbench_dumps:
+  workbench_uploads:
+  caddy_data:
+  caddy_config:
+
+networks:
+  workbench_net:
+    driver: bridge

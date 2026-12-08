@@ -1,0 +1,484 @@
+"""Unit tests for the OCR, barcode, indicia, and VLM extraction pipeline."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import types
+import unittest
+import urllib.error
+from unittest import mock
+
+from backend.extractor import (
+    ExtractionParseError,
+    ExtractorConfig,
+    GeminiVisionProvider,
+    InvalidImageError,
+    LocalOcrProvider,
+    NoOpProvider,
+    OllamaVisionProvider,
+    ProviderAuthError,
+    ProviderUnavailableError,
+    decode_barcodes_from_images,
+    extract_barcodes_from_text,
+    extract_from_images,
+    load_extractor_config,
+    parse_indicia_and_credits,
+    redact_secret,
+    validate_image_upload,
+    validate_ollama_base_url,
+)
+from shared.schemas.models import ExtractorProvider, IssueDraft, StoryType
+
+VALID_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+VALID_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+VALID_WEBP = b"RIFF\x18\x00\x00\x00WEBP" + b"\x00" * 16
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: dict[str, object] | str, status: int = 200) -> None:
+        self._body = (
+            payload.encode("utf-8")
+            if isinstance(payload, str)
+            else json.dumps(payload).encode("utf-8")
+        )
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+class SecurityAndValidationTests(unittest.TestCase):
+    def test_valid_image_magic_headers(self) -> None:
+        jpg = validate_image_upload("cover.jpg", VALID_JPEG, declared_mime="image/jpeg")
+        png = validate_image_upload("indicia.png", VALID_PNG, declared_mime="image/png")
+        webp = validate_image_upload("credits.webp", VALID_WEBP, declared_mime="image/webp")
+        self.assertEqual(jpg.image_format, "jpeg")
+        self.assertEqual(png.image_format, "png")
+        self.assertEqual(webp.image_format, "webp")
+
+    def test_rejects_invalid_magic_bytes_and_empty_payload(self) -> None:
+        with self.assertRaises(InvalidImageError):
+            validate_image_upload("fake.jpg", b"not-a-real-jpeg-payload")
+        with self.assertRaises(InvalidImageError):
+            validate_image_upload("empty.png", b"")
+        with self.assertRaises(InvalidImageError):
+            extract_from_images([])
+
+    def test_rejects_oversized_upload(self) -> None:
+        oversized = VALID_JPEG + b"\x00" * 1024
+        with self.assertRaises(InvalidImageError):
+            validate_image_upload("big.jpg", oversized, max_bytes=512)
+
+    def test_rejects_path_traversal_and_unsafe_filenames(self) -> None:
+        unsafe_names = [
+            "../secret.jpg",
+            "subdir/../cover.png",
+            "/etc/passwd.jpg",
+            "\\Windows\\System32\\img.png",
+            "C:\\Users\\cover.jpg",
+            "folder/cover.jpg",
+            "cover.jpg\x00.png",
+            "payload.exe",
+            "   ",
+        ]
+        for bad_name in unsafe_names:
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(InvalidImageError):
+                    validate_image_upload(bad_name, VALID_JPEG)
+
+    def test_rejects_mismatched_declared_mime(self) -> None:
+        with self.assertRaises(InvalidImageError):
+            validate_image_upload("cover.jpg", VALID_JPEG, declared_mime="image/png")
+
+    def test_ssrf_validation_for_ollama_base_url(self) -> None:
+        self.assertEqual(
+            validate_ollama_base_url("http://localhost:11434/"),
+            "http://localhost:11434",
+        )
+        self.assertEqual(
+            validate_ollama_base_url("https://ollama.internal.net:8443"),
+            "https://ollama.internal.net:8443",
+        )
+        bad_urls = [
+            "file:///etc/passwd",
+            "ftp://localhost:21",
+            "javascript:alert(1)",
+            "http://169.254.169.254/latest/meta-data",
+            "http://metadata.google.internal",
+            "http://user:secret@localhost:11434",
+            "http://localhost:11434?token=abc",
+            "",
+        ]
+        for bad_url in bad_urls:
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ProviderUnavailableError):
+                    validate_ollama_base_url(bad_url)
+
+    def test_config_and_provider_redact_secrets(self) -> None:
+        secret = "AIzaSySecretTestKey1234567890"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "EXTRACTOR_PROVIDER": "gemini",
+                "OLLAMA_BASE_URL": "http://localhost:11434",
+                "OLLAMA_VISION_MODEL": "qwen2.5vl",
+                "GEMINI_API_KEY": secret,
+            },
+            clear=False,
+        ):
+            cfg = load_extractor_config()
+            self.assertEqual(cfg.provider, ExtractorProvider.GEMINI)
+            self.assertNotIn(secret, repr(cfg))
+            self.assertNotIn(secret, str(cfg))
+            self.assertEqual(cfg.to_safe_dict()["gemini_api_key"], "[REDACTED]")
+
+        provider = GeminiVisionProvider(api_key=secret)
+        self.assertNotIn(secret, repr(provider))
+        self.assertNotIn(secret, str(provider))
+        self.assertNotIn(secret, redact_secret(f"error with {secret}", secret))
+
+
+class BarcodeTests(unittest.TestCase):
+    def test_extracts_valid_upc_addon_ean_and_isbns(self) -> None:
+        sample = (
+            "UPC 7 59606 08999 4 00111\n"
+            "ISBN-13: 978-1-302-94567-1\n"
+            "Older ISBN 0-7851-0738-X\n"
+            "Invalid noise 123456789019\n"
+        )
+        res = extract_barcodes_from_text(sample)
+        self.assertEqual(res.primary_barcode, "75960608999400111")
+        self.assertEqual(res.primary_isbn, "9781302945671")
+        self.assertIn("078510738X", res.detected_barcodes)
+        self.assertNotIn("123456789019", res.detected_barcodes)
+
+    def test_graceful_warning_when_native_barcode_libs_absent(self) -> None:
+        img = validate_image_upload("barcode.jpg", VALID_JPEG)
+        with mock.patch("backend.extractor.barcode._optional_import", return_value=None):
+            res = decode_barcodes_from_images([img])
+        self.assertEqual(res.detected_barcodes, [])
+        self.assertTrue(any("zxingcpp/pyzbar" in w for w in res.warnings))
+
+    def test_native_zxingcpp_decode_when_present(self) -> None:
+        img = validate_image_upload("barcode.png", VALID_PNG)
+        fake_pil_image = types.SimpleNamespace(open=lambda buf: object())
+        fake_hit = types.SimpleNamespace(text="75960608999400111")
+        fake_zxing = types.SimpleNamespace(read_barcodes=lambda pil_img: [fake_hit])
+
+        def fake_import(name: str):
+            if name == "PIL.Image":
+                return fake_pil_image
+            if name == "zxingcpp":
+                return fake_zxing
+            return None
+
+        with mock.patch("backend.extractor.barcode._optional_import", side_effect=fake_import):
+            res = decode_barcodes_from_images([img])
+        self.assertEqual(res.primary_barcode, "75960608999400111")
+        self.assertEqual(res.confidences[0].source, "barcode")
+        self.assertFalse(res.confidences[0].needs_review)
+
+
+class IndiciaParserTests(unittest.TestCase):
+    def test_parses_bronze_age_marvel_indicia(self) -> None:
+        indicia = (
+            "THE AMAZING SPIDER-MAN Vol. 1, No. 252, May, 1984. "
+            "Published monthly by MARVEL COMICS GROUP, 387 Park Avenue South, New York, N.Y. 10016. "
+            "Price 60¢ per copy in the U.S. and 75¢ in Canada."
+        )
+        res = parse_indicia_and_credits(indicia)
+        self.assertEqual(res.draft.volume, "1")
+        self.assertEqual(res.draft.number, "252")
+        self.assertEqual(res.draft.publication_date, "May 1984")
+        self.assertEqual(res.draft.key_date, "1984-05-00")
+        self.assertEqual(res.draft.indicia_frequency, "monthly")
+        self.assertEqual(res.draft.indicia_publisher, "Marvel Comics Group")
+        self.assertEqual(res.draft.price, "0.60 USD")
+
+        for conf in res.confidences:
+            self.assertEqual(conf.needs_review, conf.confidence < 0.85)
+
+    def test_parses_modern_indicia_credits_and_barcodes(self) -> None:
+        text = (
+            "DAREDEVIL Vol. 8, No. 1, February 2023. "
+            "Published Monthly by MARVEL WORLDWIDE, INC., a subsidiary of MARVEL ENTERTAINMENT, LLC. "
+            "Price $4.99 US / $6.25 CAN. ISBN 978-1-302-94567-1. UPC 759606089994 00111.\n"
+            "Script: Saladin Ahmed\n"
+            "Pencils: Aaron Kuder\n"
+            "Inks: Aaron Kuder\n"
+            "Colors: Jesus Aburtov\n"
+            "Letters: Clayton Cowles\n"
+            "Editor: Devin Lewis\n"
+        )
+        res = parse_indicia_and_credits(text)
+        self.assertEqual(res.draft.volume, "8")
+        self.assertEqual(res.draft.number, "1")
+        self.assertEqual(res.draft.publication_date, "February 2023")
+        self.assertEqual(res.draft.indicia_publisher, "Marvel Worldwide, Inc.")
+        self.assertEqual(res.draft.indicia_frequency, "monthly")
+        self.assertEqual(res.draft.price, "4.99 USD")
+        self.assertEqual(res.draft.isbn, "9781302945671")
+        self.assertEqual(res.draft.barcode, "75960608999400111")
+        self.assertEqual(res.draft.editing, "Devin Lewis")
+        self.assertEqual(len(res.draft.sequences), 1)
+        seq = res.draft.sequences[0]
+        self.assertEqual(seq.story_type, StoryType.COMIC_STORY)
+        self.assertEqual(seq.script, "Saladin Ahmed")
+        self.assertEqual(seq.pencils, "Aaron Kuder")
+        self.assertEqual(seq.inks, "Aaron Kuder")
+        self.assertEqual(seq.colors, "Jesus Aburtov")
+        self.assertEqual(seq.letters, "Clayton Cowles")
+        self.assertEqual(seq.editing, "Devin Lewis")
+
+    def test_ambiguous_artist_credit_flags_needs_review(self) -> None:
+        text = (
+            "BATMAN #404, February 1987. Published monthly by DC Comics, Inc., 666 Fifth Ave.\n"
+            "Writer: Frank Miller\n"
+            "Artist: David Mazzucchelli\n"
+        )
+        res = parse_indicia_and_credits(text)
+        seq = res.draft.sequences[0]
+        self.assertEqual(seq.script, "Frank Miller")
+        self.assertEqual(seq.pencils, "David Mazzucchelli")
+        self.assertEqual(seq.inks, "David Mazzucchelli")
+        by_path = {c.field_path: c for c in res.confidences}
+        self.assertFalse(by_path["sequences[0].script"].needs_review)
+        self.assertTrue(by_path["sequences[0].pencils"].needs_review)
+        self.assertTrue(by_path["sequences[0].inks"].needs_review)
+
+    def test_preserves_existing_base_draft_fields(self) -> None:
+        base = IssueDraft(gcd_issue_id=10002, series_name="Cosmic Rangers", number="2")
+        res = parse_indicia_and_credits(
+            "COSMIC RANGERS #99, June 1985. Price $0.75 US.",
+            base_draft=base,
+        )
+        self.assertEqual(res.draft.gcd_issue_id, 10002)
+        self.assertEqual(res.draft.series_name, "Cosmic Rangers")
+        self.assertEqual(res.draft.number, "2")
+        self.assertEqual(res.draft.publication_date, "June 1985")
+        self.assertEqual(res.draft.price, "0.75 USD")
+
+
+class ProviderAndPipelineTests(unittest.TestCase):
+    def test_local_ocr_degrades_gracefully_without_native_libs(self) -> None:
+        with mock.patch("backend.extractor.barcode._optional_import", return_value=None), mock.patch(
+            "backend.extractor.providers._optional_import", return_value=None
+        ):
+            res = extract_from_images(
+                [("cover.jpg", VALID_JPEG)],
+                provider=ExtractorProvider.LOCAL_OCR,
+            )
+        self.assertEqual(res.provider, ExtractorProvider.LOCAL_OCR)
+        self.assertTrue(any("zxingcpp/pyzbar" in w for w in res.warnings))
+        self.assertTrue(any("pytesseract/paddleocr" in w for w in res.warnings))
+
+    def test_noop_provider_returns_base_draft_with_warning(self) -> None:
+        base = IssueDraft(gcd_issue_id=42, series_name="Test Series")
+        res = extract_from_images(
+            [("cover.png", VALID_PNG)],
+            provider=ExtractorProvider.NONE,
+            base_draft=base,
+        )
+        self.assertEqual(res.provider, ExtractorProvider.NONE)
+        self.assertEqual(res.draft.gcd_issue_id, 42)
+        self.assertTrue(any("none" in w.lower() for w in res.warnings))
+
+    def test_local_ocr_with_mocked_pytesseract(self) -> None:
+        fake_pil_image = types.SimpleNamespace(open=lambda buf: object())
+        fake_tess = types.SimpleNamespace(
+            image_to_string=lambda img: (
+                "SAGA #1, March 2012. Published monthly by Image Comics, Inc. Price $2.99 US.\n"
+                "Writer: Brian K. Vaughan\n"
+                "Artist: Fiona Staples\n"
+            )
+        )
+
+        def fake_import(name: str):
+            if name == "PIL.Image":
+                return fake_pil_image
+            if name == "pytesseract":
+                return fake_tess
+            return None
+
+        with mock.patch("backend.extractor.providers._optional_import", side_effect=fake_import), mock.patch(
+            "backend.extractor.barcode._optional_import", return_value=None
+        ):
+            res = extract_from_images(
+                [("indicia.jpg", VALID_JPEG)],
+                provider=ExtractorProvider.LOCAL_OCR,
+            )
+        self.assertEqual(res.draft.number, "1")
+        self.assertEqual(res.draft.publication_date, "March 2012")
+        self.assertEqual(res.draft.indicia_publisher, "Image Comics, Inc")
+        self.assertEqual(res.draft.price, "2.99 USD")
+        self.assertEqual(res.draft.sequences[0].script, "Brian K. Vaughan")
+
+    def test_mocked_ollama_http_call_and_parse(self) -> None:
+        captured_requests: list[tuple[str, dict[str, object]]] = []
+
+        def fake_urlopen(req, timeout=30.0):
+            captured_requests.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            vlm_json = {
+                "series_name": "Cosmic Rangers",
+                "number": "2",
+                "publication_date": "June 1985",
+                "price": "0.75 USD",
+                "page_count": 36,
+                "barcode": "75960608999400111",
+                "sequences": [
+                    {
+                        "sequence_number": 1,
+                        "story_type": "comic story",
+                        "title": "Orbit Trap",
+                        "script": "Alex Rivera",
+                        "pencils": "Samira Chen",
+                    }
+                ],
+                "confidences": {
+                    "issue.series_name": 0.94,
+                    "issue.price": 0.91,
+                    "sequences[0].title": 0.78,
+                },
+            }
+            return _FakeHttpResponse({"message": {"content": json.dumps(vlm_json)}})
+
+        ollama = OllamaVisionProvider(
+            base_url="http://localhost:11434",
+            model="qwen2.5vl",
+            urlopen_fn=fake_urlopen,
+        )
+        res = extract_from_images(
+            [("cover.webp", VALID_WEBP)],
+            provider=ExtractorProvider.OLLAMA,
+            provider_instance=ollama,
+        )
+        self.assertEqual(captured_requests[0][0], "http://localhost:11434/api/chat")
+        self.assertEqual(captured_requests[0][1]["model"], "qwen2.5vl")
+        self.assertEqual(res.provider, ExtractorProvider.OLLAMA)
+        self.assertEqual(res.draft.series_name, "Cosmic Rangers")
+        self.assertEqual(res.draft.page_count, 36.0)
+        self.assertIn("75960608999400111", res.detected_barcodes)
+        conf_map = {c.field_path: c for c in res.confidences}
+        self.assertFalse(conf_map["issue.series_name"].needs_review)
+        self.assertTrue(conf_map["sequences[0].title"].needs_review)
+
+    def test_ollama_malformed_json_raises_parse_error(self) -> None:
+        def fake_urlopen(req, timeout=30.0):
+            return _FakeHttpResponse({"message": {"content": "not valid json"}})
+
+        ollama = OllamaVisionProvider(urlopen_fn=fake_urlopen)
+        with self.assertRaises(ExtractionParseError):
+            ollama.extract([validate_image_upload("cover.jpg", VALID_JPEG)])
+
+    def test_ollama_unavailable_falls_back_gracefully_in_pipeline(self) -> None:
+        def failing_urlopen(req, timeout=30.0):
+            raise urllib.error.URLError("Connection refused")
+
+        ollama = OllamaVisionProvider(urlopen_fn=failing_urlopen)
+        with mock.patch("backend.extractor.barcode._optional_import", return_value=None), mock.patch(
+            "backend.extractor.providers._optional_import", return_value=None
+        ):
+            res = extract_from_images(
+                [("cover.jpg", VALID_JPEG)],
+                provider=ExtractorProvider.OLLAMA,
+                provider_instance=ollama,
+            )
+        self.assertEqual(res.provider, ExtractorProvider.LOCAL_OCR)
+        self.assertTrue(any("fell back to local_ocr" in w for w in res.warnings))
+
+    def test_mocked_gemini_uses_header_only_and_redacts_errors(self) -> None:
+        secret = "AIzaSyFakeSecretValue987654321"
+        captured: list[tuple[str, dict[str, str]]] = []
+
+        def fake_urlopen(req, timeout=30.0):
+            headers = {k.lower(): v for k, v in req.header_items()}
+            captured.append((req.full_url, headers))
+            payload = {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "series_name": "Starlight",
+                                            "number": "5",
+                                            "price": "3.99 USD",
+                                            "raw_indicia_text": "Published monthly by Starlight Press.\nScript: Lee Park",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+            return _FakeHttpResponse(payload)
+
+        gemini = GeminiVisionProvider(api_key=secret, urlopen_fn=fake_urlopen)
+        res = extract_from_images(
+            [("indicia.png", VALID_PNG)],
+            provider=ExtractorProvider.GEMINI,
+            provider_instance=gemini,
+        )
+        url, headers = captured[0]
+        self.assertNotIn("key=", url)
+        self.assertNotIn(secret, url)
+        self.assertEqual(headers.get("x-goog-api-key"), secret)
+        self.assertEqual(res.provider, ExtractorProvider.GEMINI)
+        self.assertEqual(res.draft.indicia_publisher, "Starlight Press")
+        self.assertEqual(res.draft.sequences[0].script, "Lee Park")
+
+        # Verify 401 HTTP error redacts secret from ProviderAuthError.
+        def auth_error_urlopen(req, timeout=30.0):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                401,
+                "Unauthorized",
+                hdrs=None,
+                fp=io.BytesIO(f"Invalid key {secret}".encode("utf-8")),
+            )
+
+        bad_gemini = GeminiVisionProvider(api_key=secret, urlopen_fn=auth_error_urlopen)
+        with self.assertRaises(ProviderAuthError) as ctx:
+            bad_gemini.extract([validate_image_upload("cover.jpg", VALID_JPEG)])
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+        # Verify 503 error falls back in pipeline without leaking secret.
+        def unavailable_urlopen(req, timeout=30.0):
+            raise urllib.error.URLError(f"Service unreachable for key={secret}")
+
+        down_gemini = GeminiVisionProvider(api_key=secret, urlopen_fn=unavailable_urlopen)
+        cfg = ExtractorConfig(provider=ExtractorProvider.GEMINI, gemini_api_key=secret)
+        with mock.patch("backend.extractor.barcode._optional_import", return_value=None), mock.patch(
+            "backend.extractor.providers._optional_import", return_value=None
+        ):
+            fallback_res = extract_from_images(
+                [("cover.jpg", VALID_JPEG)],
+                provider=ExtractorProvider.GEMINI,
+                provider_instance=down_gemini,
+                config=cfg,
+            )
+        self.assertEqual(fallback_res.provider, ExtractorProvider.LOCAL_OCR)
+        joined_warnings = "\n".join(fallback_res.warnings)
+        self.assertNotIn(secret, joined_warnings)
+        self.assertIn("[REDACTED]", joined_warnings)
+
+    def test_gemini_missing_key_raises_provider_auth_error(self) -> None:
+        gemini = GeminiVisionProvider(api_key="")
+        with self.assertRaises(ProviderAuthError):
+            gemini.extract([validate_image_upload("cover.jpg", VALID_JPEG)])
+
+
+if __name__ == "__main__":
+    unittest.main()

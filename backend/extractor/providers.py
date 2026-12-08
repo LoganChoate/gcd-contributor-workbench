@@ -1,0 +1,639 @@
+"""Pluggable extraction providers: Local OCR, Ollama Vision, Gemini Vision, and NoOp."""
+
+from __future__ import annotations
+
+import base64
+import importlib
+import io
+import json
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable, Protocol, runtime_checkable
+
+from backend.extractor.errors import (
+    ExtractionParseError,
+    ProviderAuthError,
+    ProviderUnavailableError,
+)
+from backend.extractor.indicia_parser import REVIEW_THRESHOLD, parse_indicia_and_credits
+from backend.extractor.security import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_VISION_MODEL,
+    ExtractorConfig,
+    ValidatedImage,
+    redact_secret,
+    validate_ollama_base_url,
+)
+from shared.schemas.models import (
+    ExtractorProvider,
+    FieldConfidence,
+    IssueDraft,
+    SequenceDraft,
+    StoryType,
+)
+
+_VLM_EXTRACTION_PROMPT = (
+    "You are a Grand Comics Database (GCD) indexing assistant. Extract visible comic book "
+    "indicia, cover, barcode, and creator credits into a single JSON object with keys: "
+    "series_name, publisher_name, number, volume, indicia_publisher, brand, publication_date, "
+    "key_date, indicia_frequency, price (formatted as '<amount> <CURRENCY>' e.g. '4.99 USD'), "
+    "page_count (number or null), editing, barcode, isbn, raw_indicia_text, "
+    "sequences (array of {sequence_number, story_type, title, feature, page_count, script, "
+    "pencils, inks, colors, letters, editing, characters, genre}), and confidences (object mapping "
+    "field_path to float 0.0-1.0). Return ONLY valid JSON."
+)
+
+_ISSUE_STRING_FIELDS = (
+    "series_name",
+    "publisher_name",
+    "number",
+    "volume",
+    "indicia_publisher",
+    "brand",
+    "publication_date",
+    "key_date",
+    "indicia_frequency",
+    "price",
+    "editing",
+    "barcode",
+    "isbn",
+    "on_sale_date",
+    "notes",
+)
+
+
+@dataclass
+class ProviderExtractionOutput:
+    """Intermediate normalized output returned by an extractor provider."""
+
+    provider: ExtractorProvider
+    draft: IssueDraft
+    confidences: list[FieldConfidence] = field(default_factory=list)
+    raw_texts: list[str] = field(default_factory=list)
+    detected_barcodes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@runtime_checkable
+class BaseExtractorProvider(Protocol):
+    """Protocol implemented by all OCR/VLM/NoOp extractor providers."""
+
+    provider_type: ExtractorProvider
+
+    def extract(
+        self,
+        images: list[ValidatedImage],
+        base_draft: IssueDraft | None = None,
+    ) -> ProviderExtractionOutput:
+        """Extract GCD metadata and confidence scores from validated images."""
+
+
+def _optional_import(module_name: str):
+    try:
+        return importlib.import_module(module_name)
+    except ImportError:
+        return None
+
+
+def _strip_json_fences(raw: str) -> str:
+    stripped = raw.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    return stripped
+
+
+def _coerce_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num < 0:
+        return None
+    return num
+
+
+def _coerce_confidence(raw_map: Any, field_path: str, default: float = 0.82) -> float:
+    if isinstance(raw_map, dict) and field_path in raw_map:
+        val = _coerce_float(raw_map[field_path])
+        if val is not None:
+            return max(0.0, min(1.0, round(val, 3)))
+    return default
+
+
+def _merge_sequence_fields(target: SequenceDraft, payload: dict[str, Any]) -> None:
+    for role in ("title", "feature", "script", "pencils", "inks", "colors", "letters", "editing", "genre", "characters"):
+        val = payload.get(role)
+        if isinstance(val, str) and val.strip() and not getattr(target, role):
+            setattr(target, role, val.strip())
+    if target.page_count is None:
+        pg = _coerce_float(payload.get("page_count"))
+        if pg is not None:
+            target.page_count = pg
+
+
+def _parse_vlm_json_payload(
+    raw_content: str,
+    *,
+    provider_type: ExtractorProvider,
+    base_draft: IssueDraft | None = None,
+) -> ProviderExtractionOutput:
+    cleaned = _strip_json_fences(raw_content)
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ExtractionParseError(
+            f"{provider_type.value} returned invalid JSON output: {exc.msg}"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise ExtractionParseError(
+            f"{provider_type.value} output must be a JSON object."
+        )
+
+    draft = base_draft.model_copy(deep=True) if base_draft is not None else IssueDraft()
+    confidences: list[FieldConfidence] = []
+    warnings: list[str] = []
+    raw_texts: list[str] = []
+
+    raw_conf_map = payload.get("confidences")
+
+    for field_name in _ISSUE_STRING_FIELDS:
+        raw_val = payload.get(field_name)
+        if isinstance(raw_val, str) and raw_val.strip():
+            cleaned_val = raw_val.strip()
+            if not getattr(draft, field_name):
+                setattr(draft, field_name, cleaned_val)
+                conf = _coerce_confidence(raw_conf_map, f"issue.{field_name}")
+                confidences.append(
+                    FieldConfidence(
+                        field_path=f"issue.{field_name}",
+                        value=cleaned_val,
+                        confidence=conf,
+                        source="vlm",
+                        needs_review=conf < REVIEW_THRESHOLD,
+                    )
+                )
+
+    if draft.page_count is None:
+        page_count_val = _coerce_float(payload.get("page_count"))
+        if page_count_val is not None:
+            draft.page_count = page_count_val
+            conf = _coerce_confidence(raw_conf_map, "issue.page_count")
+            confidences.append(
+                FieldConfidence(
+                    field_path="issue.page_count",
+                    value=str(page_count_val),
+                    confidence=conf,
+                    source="vlm",
+                    needs_review=conf < REVIEW_THRESHOLD,
+                )
+            )
+
+    raw_sequences = payload.get("sequences")
+    if isinstance(raw_sequences, list) and raw_sequences:
+        for idx, seq_item in enumerate(raw_sequences):
+            if not isinstance(seq_item, dict):
+                continue
+            seq_num = seq_item.get("sequence_number")
+            if not isinstance(seq_num, int) or isinstance(seq_num, bool) or seq_num < 0:
+                seq_num = idx
+            raw_type = str(seq_item.get("story_type") or StoryType.COMIC_STORY.value).strip().lower()
+            try:
+                story_type = StoryType(raw_type)
+            except ValueError:
+                story_type = StoryType.COMIC_STORY
+
+            existing_seq = next(
+                (s for s in draft.sequences if s.sequence_number == seq_num),
+                None,
+            )
+            if existing_seq is None:
+                existing_seq = SequenceDraft(sequence_number=seq_num, story_type=story_type)
+                draft.sequences.append(existing_seq)
+                seq_idx = len(draft.sequences) - 1
+            else:
+                seq_idx = draft.sequences.index(existing_seq)
+
+            _merge_sequence_fields(existing_seq, seq_item)
+            for role in ("title", "feature", "script", "pencils", "inks", "colors", "letters", "editing"):
+                val = getattr(existing_seq, role)
+                if val:
+                    path = f"sequences[{seq_idx}].{role}"
+                    conf = _coerce_confidence(raw_conf_map, path)
+                    confidences.append(
+                        FieldConfidence(
+                            field_path=path,
+                            value=val,
+                            confidence=conf,
+                            source="vlm",
+                            needs_review=conf < REVIEW_THRESHOLD,
+                        )
+                    )
+    else:
+        # Handle flat top-level credit keys if VLM didn't nest them under sequences.
+        flat_credits = {
+            role: str(payload[role]).strip()
+            for role in ("script", "pencils", "inks", "colors", "letters")
+            if isinstance(payload.get(role), str) and str(payload.get(role)).strip()
+        }
+        if flat_credits:
+            story_idx = next(
+                (i for i, s in enumerate(draft.sequences) if s.story_type == StoryType.COMIC_STORY),
+                None,
+            )
+            if story_idx is None:
+                draft.sequences.append(
+                    SequenceDraft(sequence_number=1, story_type=StoryType.COMIC_STORY)
+                )
+                story_idx = len(draft.sequences) - 1
+            target_seq = draft.sequences[story_idx]
+            for role, val in flat_credits.items():
+                if not getattr(target_seq, role):
+                    setattr(target_seq, role, val)
+                    path = f"sequences[{story_idx}].{role}"
+                    conf = _coerce_confidence(raw_conf_map, path)
+                    confidences.append(
+                        FieldConfidence(
+                            field_path=path,
+                            value=val,
+                            confidence=conf,
+                            source="vlm",
+                            needs_review=conf < REVIEW_THRESHOLD,
+                        )
+                    )
+
+    raw_indicia = payload.get("raw_indicia_text")
+    detected_barcodes: list[str] = []
+    if isinstance(raw_indicia, str) and raw_indicia.strip():
+        raw_texts.append(raw_indicia.strip())
+        parsed_indicia = parse_indicia_and_credits(
+            raw_indicia,
+            base_draft=draft,
+            source="vlm",
+        )
+        draft = parsed_indicia.draft
+        existing_paths = {c.field_path for c in confidences}
+        for conf_item in parsed_indicia.confidences:
+            if conf_item.field_path not in existing_paths:
+                confidences.append(conf_item)
+                existing_paths.add(conf_item.field_path)
+        detected_barcodes.extend(parsed_indicia.detected_barcodes)
+
+    for code in (draft.barcode, draft.isbn):
+        if code and code not in detected_barcodes:
+            detected_barcodes.append(code)
+
+    return ProviderExtractionOutput(
+        provider=provider_type,
+        draft=draft,
+        confidences=confidences,
+        raw_texts=raw_texts,
+        detected_barcodes=detected_barcodes,
+        warnings=warnings,
+    )
+
+
+class NoOpProvider:
+    """No-op provider used when EXTRACTOR_PROVIDER=none."""
+
+    provider_type = ExtractorProvider.NONE
+
+    def extract(
+        self,
+        images: list[ValidatedImage],
+        base_draft: IssueDraft | None = None,
+    ) -> ProviderExtractionOutput:
+        draft = base_draft.model_copy(deep=True) if base_draft is not None else IssueDraft()
+        return ProviderExtractionOutput(
+            provider=self.provider_type,
+            draft=draft,
+            warnings=[
+                "Extraction provider is set to 'none'; remote VLM and local OCR were skipped."
+            ],
+        )
+
+
+class LocalOcrProvider:
+    """Local OCR provider using optional pytesseract or paddleocr + deterministic indicia parser."""
+
+    provider_type = ExtractorProvider.LOCAL_OCR
+
+    def extract(
+        self,
+        images: list[ValidatedImage],
+        base_draft: IssueDraft | None = None,
+    ) -> ProviderExtractionOutput:
+        draft = base_draft.model_copy(deep=True) if base_draft is not None else IssueDraft()
+        pil_image_mod = _optional_import("PIL.Image")
+        pytesseract_mod = _optional_import("pytesseract")
+        paddleocr_mod = _optional_import("paddleocr")
+
+        warnings: list[str] = []
+        raw_texts: list[str] = []
+
+        if pil_image_mod is None or (pytesseract_mod is None and paddleocr_mod is None):
+            missing: list[str] = []
+            if pytesseract_mod is None and paddleocr_mod is None:
+                missing.append("pytesseract/paddleocr")
+            if pil_image_mod is None:
+                missing.append("pillow")
+            warnings.append(
+                f"Optional local OCR libraries ({', '.join(missing)}) are not installed; "
+                "OCR text extraction was skipped."
+            )
+            return ProviderExtractionOutput(
+                provider=self.provider_type,
+                draft=draft,
+                warnings=warnings,
+            )
+
+        paddle_engine = None
+        if pytesseract_mod is None and paddleocr_mod is not None:
+            try:
+                paddle_engine = paddleocr_mod.PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
+            except Exception as exc:
+                warnings.append(f"Failed to initialize paddleocr: {exc}")
+
+        for image in images:
+            try:
+                pil_img = pil_image_mod.open(io.BytesIO(image.data))
+            except Exception as exc:
+                warnings.append(f"Could not decode image '{image.filename}' for OCR: {exc}")
+                continue
+
+            extracted_text = ""
+            if pytesseract_mod is not None:
+                try:
+                    extracted_text = str(pytesseract_mod.image_to_string(pil_img) or "").strip()
+                except Exception as exc:
+                    warnings.append(f"pytesseract failed on '{image.filename}': {exc}")
+
+            if not extracted_text and paddle_engine is not None:
+                try:
+                    np_mod = _optional_import("numpy")
+                    ocr_input = np_mod.array(pil_img) if np_mod is not None else image.data
+                    raw_res = paddle_engine.ocr(ocr_input, cls=True)
+                    lines: list[str] = []
+                    for block in raw_res or []:
+                        for entry in block or []:
+                            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                                text_part = entry[1][0] if isinstance(entry[1], (list, tuple)) else entry[1]
+                                if text_part:
+                                    lines.append(str(text_part))
+                    extracted_text = "\n".join(lines).strip()
+                except Exception as exc:
+                    warnings.append(f"paddleocr failed on '{image.filename}': {exc}")
+
+            if extracted_text:
+                raw_texts.append(extracted_text)
+
+        if not raw_texts:
+            warnings.append("Local OCR ran but did not detect readable text in the uploaded images.")
+            return ProviderExtractionOutput(
+                provider=self.provider_type,
+                draft=draft,
+                warnings=warnings,
+            )
+
+        parsed = parse_indicia_and_credits(
+            "\n\n".join(raw_texts),
+            base_draft=draft,
+            source="ocr",
+        )
+        warnings.extend(parsed.warnings)
+        return ProviderExtractionOutput(
+            provider=self.provider_type,
+            draft=parsed.draft,
+            confidences=parsed.confidences,
+            raw_texts=raw_texts,
+            detected_barcodes=parsed.detected_barcodes,
+            warnings=warnings,
+        )
+
+
+def _perform_json_post(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+    timeout_seconds: float = 30.0,
+    urlopen_fn: Callable[..., Any] | None = None,
+    secrets: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    encoded_body = json.dumps(payload).encode("utf-8")
+    req_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    request = urllib.request.Request(url, data=encoded_body, headers=req_headers, method="POST")
+    opener = urlopen_fn or urllib.request.urlopen
+
+    try:
+        with opener(request, timeout=timeout_seconds) as resp:
+            status = getattr(resp, "status", 200)
+            body_bytes = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+        except Exception:
+            err_body = ""
+        detail = redact_secret(f"HTTP {exc.code}: {exc.reason} {err_body}".strip(), *secrets)
+        if exc.code in (401, 403):
+            raise ProviderAuthError(f"Provider authentication failed ({detail}).") from exc
+        raise ProviderUnavailableError(f"Provider HTTP request failed ({detail}).") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = redact_secret(str(exc), *secrets)
+        raise ProviderUnavailableError(f"Provider connection failed: {reason}") from exc
+
+    if status >= 400:
+        if status in (401, 403):
+            raise ProviderAuthError(f"Provider authentication failed with HTTP {status}.")
+        raise ProviderUnavailableError(f"Provider returned HTTP {status}.")
+
+    try:
+        parsed = json.loads(body_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ExtractionParseError("Provider returned non-JSON HTTP response body.") from exc
+
+    if not isinstance(parsed, dict):
+        raise ExtractionParseError("Provider HTTP JSON response must be an object.")
+    return parsed
+
+
+class OllamaVisionProvider:
+    """Self-hosted Ollama vision extraction provider."""
+
+    provider_type = ExtractorProvider.OLLAMA
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_OLLAMA_BASE_URL,
+        model: str = DEFAULT_OLLAMA_VISION_MODEL,
+        *,
+        timeout_seconds: float = 30.0,
+        urlopen_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        self.base_url = validate_ollama_base_url(base_url)
+        self.model = model.strip() or DEFAULT_OLLAMA_VISION_MODEL
+        self.timeout_seconds = timeout_seconds
+        self._urlopen_fn = urlopen_fn
+
+    def extract(
+        self,
+        images: list[ValidatedImage],
+        base_draft: IssueDraft | None = None,
+    ) -> ProviderExtractionOutput:
+        endpoint = f"{self.base_url}/api/chat"
+        encoded_images = [base64.b64encode(img.data).decode("ascii") for img in images]
+        payload = {
+            "model": self.model,
+            "stream": False,
+            "format": "json",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": _VLM_EXTRACTION_PROMPT,
+                    "images": encoded_images,
+                }
+            ],
+        }
+        response_json = _perform_json_post(
+            endpoint,
+            payload,
+            timeout_seconds=self.timeout_seconds,
+            urlopen_fn=self._urlopen_fn,
+        )
+        message = response_json.get("message")
+        content = message.get("content") if isinstance(message, dict) else response_json.get("response")
+        if not isinstance(content, str) or not content.strip():
+            raise ExtractionParseError("Ollama response did not include message content.")
+
+        return _parse_vlm_json_payload(
+            content,
+            provider_type=self.provider_type,
+            base_draft=base_draft,
+        )
+
+
+class GeminiVisionProvider:
+    """Google Gemini multimodal extraction provider using x-goog-api-key header only."""
+
+    provider_type = ExtractorProvider.GEMINI
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_MODEL,
+        *,
+        timeout_seconds: float = 30.0,
+        urlopen_fn: Callable[..., Any] | None = None,
+    ) -> None:
+        self._api_key = (api_key or "").strip()
+        self.model = model.strip() or DEFAULT_GEMINI_MODEL
+        self.timeout_seconds = timeout_seconds
+        self._urlopen_fn = urlopen_fn
+
+    def __repr__(self) -> str:
+        masked = "[REDACTED]" if self._api_key else ""
+        return (
+            f"GeminiVisionProvider(api_key={masked!r}, model={self.model!r}, "
+            f"timeout_seconds={self.timeout_seconds!r})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def extract(
+        self,
+        images: list[ValidatedImage],
+        base_draft: IssueDraft | None = None,
+    ) -> ProviderExtractionOutput:
+        if not self._api_key:
+            raise ProviderAuthError(
+                "GEMINI_API_KEY is not configured; set it in the environment to use Gemini extraction."
+            )
+
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        parts: list[dict[str, Any]] = [{"text": _VLM_EXTRACTION_PROMPT}]
+        for img in images:
+            parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": img.mime_type,
+                        "data": base64.b64encode(img.data).decode("ascii"),
+                    }
+                }
+            )
+
+        payload = {
+            "contents": [{"parts": parts}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        }
+        response_json = _perform_json_post(
+            endpoint,
+            payload,
+            headers={"x-goog-api-key": self._api_key},
+            timeout_seconds=self.timeout_seconds,
+            urlopen_fn=self._urlopen_fn,
+            secrets=(self._api_key,),
+        )
+
+        candidates = response_json.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise ExtractionParseError("Gemini response contained no candidates.")
+        content_obj = candidates[0].get("content") if isinstance(candidates[0], dict) else None
+        resp_parts = content_obj.get("parts") if isinstance(content_obj, dict) else None
+        if not isinstance(resp_parts, list) or not resp_parts:
+            raise ExtractionParseError("Gemini candidate contained no content parts.")
+        text_chunks = [
+            part.get("text", "")
+            for part in resp_parts
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        ]
+        combined = "\n".join(chunk for chunk in text_chunks if chunk).strip()
+        if not combined:
+            raise ExtractionParseError("Gemini candidate text part was empty.")
+
+        try:
+            return _parse_vlm_json_payload(
+                combined,
+                provider_type=self.provider_type,
+                base_draft=base_draft,
+            )
+        except ExtractionParseError as exc:
+            raise ExtractionParseError(redact_secret(str(exc), self._api_key)) from exc
+
+
+def build_provider(
+    provider: ExtractorProvider | None = None,
+    config: ExtractorConfig | None = None,
+) -> BaseExtractorProvider:
+    """Instantiate the requested extraction provider from config."""
+    cfg = config or ExtractorConfig()
+    effective = provider if provider is not None else cfg.provider
+    if effective == ExtractorProvider.NONE:
+        return NoOpProvider()
+    if effective == ExtractorProvider.LOCAL_OCR:
+        return LocalOcrProvider()
+    if effective == ExtractorProvider.OLLAMA:
+        return OllamaVisionProvider(
+            base_url=cfg.ollama_base_url,
+            model=cfg.ollama_vision_model,
+            timeout_seconds=cfg.request_timeout_seconds,
+        )
+    if effective == ExtractorProvider.GEMINI:
+        return GeminiVisionProvider(
+            api_key=cfg.gemini_api_key,
+            model=cfg.gemini_model,
+            timeout_seconds=cfg.request_timeout_seconds,
+        )
+    raise ProviderUnavailableError(f"Unsupported extractor provider '{effective}'.")

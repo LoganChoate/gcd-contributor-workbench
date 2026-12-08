@@ -1,0 +1,1505 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { apiClient, ApiClientError } from "../api/client";
+import {
+  buildSampleExtractionResult,
+  createEmptySequence,
+  generateOfflineTsvBundle,
+  SAMPLE_ISSUE_DRAFT,
+  SAMPLE_SEARCH_RESULTS,
+  validateDraftOffline,
+} from "../data/sampleData";
+import type {
+  CreditRole,
+  ExtractorProvider,
+  FieldConfidence,
+  GcdSearchResult,
+  IssueDraft,
+  SequenceDraft,
+  StoryType,
+  TsvExportBundle,
+  UploadedScanImage,
+  ValidationReport,
+  WorkbenchLaunchPayload,
+} from "../types/gcd";
+
+interface WorkbenchViewProps {
+  initialPayload?: WorkbenchLaunchPayload | null;
+  offlinePreview: boolean;
+}
+
+const STORY_TYPES: StoryType[] = [
+  "cover",
+  "comic story",
+  "text story",
+  "text article",
+  "letters page",
+  "advertisement",
+  "pinup",
+  "cover reprint",
+  "cartoon",
+  "credits, title page",
+  "blank page(s)",
+  "promo (ad from the publisher)",
+  "statement of ownership",
+  "illustration",
+  "other",
+];
+
+const CREDIT_ROLES: CreditRole[] = [
+  "script",
+  "pencils",
+  "inks",
+  "colors",
+  "letters",
+  "editing",
+];
+
+function downloadUtf8File(filename: string, content: string): void {
+  const blob = new Blob([content], { type: "text/tab-separated-values;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function ConfidenceBadge({ conf }: { conf?: FieldConfidence }) {
+  if (!conf) return null;
+  const pct = Math.round(conf.confidence * 100);
+  const isHigh = !conf.needs_review && conf.confidence >= 0.85;
+  return (
+    <span
+      title={`Source: ${conf.source} (${pct}% confidence)`}
+      className={`ml-1.5 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
+        isHigh
+          ? "bg-emerald-100 text-emerald-800"
+          : "bg-amber-100 text-amber-800"
+      }`}
+    >
+      {pct}% {conf.source}
+    </span>
+  );
+}
+
+export function WorkbenchView({
+  initialPayload,
+  offlinePreview,
+}: WorkbenchViewProps) {
+  const [draft, setDraft] = useState<IssueDraft>(
+    () => initialPayload?.draft ?? structuredClone(SAMPLE_ISSUE_DRAFT),
+  );
+  const [images, setImages] = useState<UploadedScanImage[]>(
+    () => initialPayload?.images ?? [],
+  );
+  const [activeImageIdx, setActiveImageIdx] = useState(0);
+  const [confidences, setConfidences] = useState<FieldConfidence[]>(
+    () => initialPayload?.confidences ?? [],
+  );
+  const [detectedBarcodes, setDetectedBarcodes] = useState<string[]>(
+    () => initialPayload?.detectedBarcodes ?? [],
+  );
+  const [extractWarnings, setExtractWarnings] = useState<string[]>(
+    () => initialPayload?.warnings ?? [],
+  );
+
+  // Sync when launched from Dashboard or Capture
+  useEffect(() => {
+    if (!initialPayload) return;
+    setDraft(initialPayload.draft);
+    if (initialPayload.images) {
+      setImages(initialPayload.images);
+      setActiveImageIdx(0);
+    }
+    setConfidences(initialPayload.confidences ?? []);
+    setDetectedBarcodes(initialPayload.detectedBarcodes ?? []);
+    setExtractWarnings(initialPayload.warnings ?? []);
+  }, [initialPayload]);
+
+  // Mobile pane switcher
+  const [mobilePane, setMobilePane] = useState<"photo" | "editor" | "coach">(
+    "editor",
+  );
+  // Center editor tab
+  const [editorTab, setEditorTab] = useState<"issue" | "sequences">("issue");
+
+  // Left pane: viewer & extraction state
+  const [zoom, setZoom] = useState(1);
+  const [showOverlays, setShowOverlays] = useState(true);
+  const [provider, setProvider] = useState<ExtractorProvider>("local_ocr");
+  const [extracting, setExtracting] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+
+  // Search autocomplete state
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<GcdSearchResult[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+
+  // Validation & TSV state
+  const [validation, setValidation] = useState<ValidationReport>(() =>
+    validateDraftOffline(draft),
+  );
+  const [tsvBundle, setTsvBundle] = useState<TsvExportBundle>(() =>
+    generateOfflineTsvBundle(draft, validateDraftOffline(draft)),
+  );
+  const [tsvTab, setTsvTab] = useState<"issue" | "sequences">("issue");
+  const [validating, setValidating] = useState(false);
+  const [actionStatus, setActionStatus] = useState<string | null>(
+    initialPayload?.sourceLabel ?? null,
+  );
+
+  const tsvIssueInputRef = useRef<HTMLInputElement | null>(null);
+
+  const confidenceByPath = useMemo(() => {
+    const map = new Map<string, FieldConfidence>();
+    for (const c of confidences) {
+      map.set(c.field_path, c);
+    }
+    return map;
+  }, [confidences]);
+
+  const getIssueConfidence = useCallback(
+    (field: string): FieldConfidence | undefined =>
+      confidenceByPath.get(`issue.${field}`) ?? confidenceByPath.get(field),
+    [confidenceByPath],
+  );
+
+  const runValidationAndTsv = useCallback(
+    async (targetDraft: IssueDraft) => {
+      setValidating(true);
+      const offlineReport = validateDraftOffline(targetDraft);
+      if (offlinePreview) {
+        setValidation(offlineReport);
+        setTsvBundle(generateOfflineTsvBundle(targetDraft, offlineReport));
+        setValidating(false);
+        return;
+      }
+      try {
+        const [valRes, tsvRes] = await Promise.all([
+          apiClient.validateDraft(targetDraft),
+          apiClient.exportTsv(targetDraft),
+        ]);
+        setValidation(valRes);
+        setTsvBundle(tsvRes);
+      } catch {
+        setValidation(offlineReport);
+        setTsvBundle(generateOfflineTsvBundle(targetDraft, offlineReport));
+      } finally {
+        setValidating(false);
+      }
+    },
+    [offlinePreview],
+  );
+
+  // Debounced live validation + TSV preview
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void runValidationAndTsv(draft);
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [draft, runValidationAndTsv]);
+
+  // Debounced GCD search
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      setSearching(true);
+      try {
+        const res = await apiClient.searchGcd(q, "", 12);
+        setSearchResults(res);
+      } catch {
+        const filtered = SAMPLE_SEARCH_RESULTS.filter(
+          (r) =>
+            r.label.toLowerCase().includes(q.toLowerCase()) ||
+            r.subtitle.toLowerCase().includes(q.toLowerCase()),
+        );
+        setSearchResults(filtered);
+      } finally {
+        setSearching(false);
+        setSearchOpen(true);
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        void runValidationAndTsv(draft);
+      } else if (e.altKey && e.key === "1") {
+        e.preventDefault();
+        setEditorTab("issue");
+      } else if (e.altKey && e.key === "2") {
+        e.preventDefault();
+        setEditorTab("sequences");
+      } else if (e.altKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setEditorTab("sequences");
+        setDraft((prev) => ({
+          ...prev,
+          sequences: [
+            ...prev.sequences,
+            createEmptySequence(prev.sequences.length),
+          ],
+        }));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [draft, runValidationAndTsv]);
+
+  const addFilesToViewer = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const added: UploadedScanImage[] = Array.from(fileList).map((file, i) => ({
+      id: `${Date.now()}-${i}`,
+      name: file.name,
+      url: URL.createObjectURL(file),
+      file,
+    }));
+    setImages((prev) => {
+      const next = [...prev, ...added];
+      setActiveImageIdx(prev.length);
+      return next;
+    });
+  };
+
+  const handleExtractFromViewer = async () => {
+    const files = images
+      .map((img) => img.file)
+      .filter((f): f is File => Boolean(f));
+
+    if (files.length === 0) {
+      if (offlinePreview) {
+        const sample = buildSampleExtractionResult(provider, draft.gcd_issue_id);
+        setDraft(sample.draft);
+        setConfidences(sample.confidences);
+        setDetectedBarcodes(sample.detected_barcodes);
+        setExtractWarnings(sample.warnings);
+        setActionStatus("Populated sample OCR/barcode extraction preview.");
+      } else {
+        setActionStatus("Attach or drop at least one comic scan image first.");
+      }
+      return;
+    }
+
+    setExtracting(true);
+    try {
+      if (offlinePreview) {
+        const sample = buildSampleExtractionResult(provider, draft.gcd_issue_id);
+        setDraft(sample.draft);
+        setConfidences(sample.confidences);
+        setDetectedBarcodes(sample.detected_barcodes);
+        setExtractWarnings(sample.warnings);
+        setActionStatus("Populated sample OCR/barcode extraction preview.");
+        return;
+      }
+
+      const res = await apiClient.extractFromImages(files, {
+        gcdIssueId: draft.gcd_issue_id ?? null,
+        provider,
+      });
+      setDraft(res.draft);
+      setConfidences(res.confidences);
+      setDetectedBarcodes(res.detected_barcodes);
+      setExtractWarnings(res.warnings);
+      setActionStatus(`Extracted draft via ${res.provider}.`);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        const sample = buildSampleExtractionResult(provider, draft.gcd_issue_id);
+        setDraft(sample.draft);
+        setConfidences(sample.confidences);
+        setDetectedBarcodes(sample.detected_barcodes);
+        setExtractWarnings(sample.warnings);
+        setActionStatus("Backend unreachable — populated sample OCR/barcode preview.");
+      } else {
+        setActionStatus(
+          err instanceof Error
+            ? err.message
+            : "Extraction failed. Check image format and provider settings.",
+        );
+      }
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  const handleClonePrevious = async () => {
+    const id = draft.gcd_issue_id;
+    if (!id) {
+      setActionStatus("Enter or load a GCD Issue ID before cloning previous issue.");
+      return;
+    }
+    try {
+      if (offlinePreview) {
+        setDraft((prev) => ({
+          ...prev,
+          editing: prev.editing || "Stan Lee",
+          indicia_frequency: prev.indicia_frequency || "monthly",
+          notes: `${prev.notes ? prev.notes + " " : ""}[Cloned recurring series metadata in Offline Preview]`,
+        }));
+        setActionStatus("Applied Offline Preview clone from previous issue.");
+        return;
+      }
+      const cloned = await apiClient.clonePreviousIssue(id);
+      setDraft(cloned);
+      setActionStatus(`Cloned recurring credits from issue prior to #${id}.`);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        setDraft((prev) => ({
+          ...prev,
+          editing: prev.editing || "Stan Lee",
+          indicia_frequency: prev.indicia_frequency || "monthly",
+          notes: `${prev.notes ? prev.notes + " " : ""}[Cloned recurring series metadata in Offline Preview]`,
+        }));
+        setActionStatus("Backend unreachable — applied Offline Preview clone.");
+      } else {
+        setActionStatus(
+          err instanceof Error ? err.message : "Failed to clone previous issue.",
+        );
+      }
+    }
+  };
+
+  const handleSelectSearchResult = async (res: GcdSearchResult) => {
+    setSearchOpen(false);
+    setSearchQuery(res.label);
+    if (res.entity_type === "issue") {
+      try {
+        if (offlinePreview) {
+          setDraft((prev) => ({
+            ...prev,
+            gcd_issue_id: res.gcd_id,
+            series_name: res.label.split("#")[0].trim(),
+          }));
+          setActionStatus(`Selected ${res.label} (Offline Preview)`);
+          return;
+        }
+        const loaded = await apiClient.getIssueDraft(res.gcd_id);
+        setDraft(loaded);
+        setActionStatus(`Loaded GCD Issue #${res.gcd_id}: ${res.label}`);
+      } catch (err) {
+        if (err instanceof ApiClientError && err.isNetworkError) {
+          setDraft((prev) => ({
+            ...prev,
+            gcd_issue_id: res.gcd_id,
+            series_name: res.label.split("#")[0].trim(),
+          }));
+          setActionStatus(`Selected ${res.label} (Offline Preview)`);
+        } else {
+          setActionStatus(
+            err instanceof Error ? err.message : "Failed to load issue draft.",
+          );
+        }
+      }
+    } else if (res.entity_type === "indicia_publisher") {
+      setDraft((prev) => ({ ...prev, indicia_publisher: res.label }));
+    } else if (res.entity_type === "brand") {
+      setDraft((prev) => ({ ...prev, brand: res.label }));
+    } else if (res.entity_type === "series") {
+      setDraft((prev) => ({
+        ...prev,
+        gcd_series_id: res.gcd_id,
+        series_name: res.label,
+      }));
+    } else if (res.entity_type === "creator") {
+      try {
+        await navigator.clipboard.writeText(res.label);
+        setActionStatus(`Copied creator "${res.label}" to clipboard.`);
+      } catch {
+        setActionStatus(`Selected creator: ${res.label}`);
+      }
+    }
+  };
+
+  const handleImportTsvFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const imported = await apiClient.importTsv(file);
+      setDraft(imported);
+      setActionStatus(`Imported ${file.name} into Workbench.`);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        setActionStatus(
+          "TSV import requires the backend /api/import/tsv endpoint (backend unreachable).",
+        );
+      } else {
+        setActionStatus(
+          err instanceof Error ? err.message : `Failed to import ${file.name}.`,
+        );
+      }
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const updateSequence = (
+    idx: number,
+    patch: Partial<SequenceDraft>,
+  ) => {
+    setDraft((prev) => ({
+      ...prev,
+      sequences: prev.sequences.map((seq, i) =>
+        i === idx ? { ...seq, ...patch } : seq,
+      ),
+    }));
+  };
+
+  const moveSequence = (idx: number, delta: -1 | 1) => {
+    setDraft((prev) => {
+      const nextIdx = idx + delta;
+      if (nextIdx < 0 || nextIdx >= prev.sequences.length) return prev;
+      const copy = [...prev.sequences];
+      const [moved] = copy.splice(idx, 1);
+      copy.splice(nextIdx, 0, moved);
+      return {
+        ...prev,
+        sequences: copy.map((s, i) => ({ ...s, sequence_number: i })),
+      };
+    });
+  };
+
+  const removeSequence = (idx: number) => {
+    setDraft((prev) => ({
+      ...prev,
+      sequences: prev.sequences
+        .filter((_, i) => i !== idx)
+        .map((s, i) => ({ ...s, sequence_number: i })),
+    }));
+  };
+
+  const addSequence = () => {
+    setEditorTab("sequences");
+    setDraft((prev) => ({
+      ...prev,
+      sequences: [
+        ...prev.sequences,
+        createEmptySequence(prev.sequences.length),
+      ],
+    }));
+  };
+
+  const activeImage = images[activeImageIdx];
+  const activeSlotKey = activeImage?.slot ?? "cover";
+  const activeOverlays = confidences.filter(
+    (c) => c.bbox && (!activeImage?.slot || c.bbox.image_id === activeSlotKey),
+  );
+
+  return (
+    <div className="space-y-3">
+      {/* Mobile Pane Switcher */}
+      <div className="grid grid-cols-3 gap-1 rounded-xl border border-slate-200 bg-white p-1 lg:hidden">
+        {(
+          [
+            { id: "photo", label: "1. Photo" },
+            { id: "editor", label: "2. Editor" },
+            { id: "coach", label: "3. Coach & TSV" },
+          ] as const
+        ).map((pane) => (
+          <button
+            key={pane.id}
+            type="button"
+            onClick={() => setMobilePane(pane.id)}
+            className={`rounded-lg py-2 text-xs font-semibold ${
+              mobilePane === pane.id
+                ? "bg-slate-900 text-white"
+                : "text-slate-600"
+            }`}
+          >
+            {pane.label}
+          </button>
+        ))}
+      </div>
+
+      {/* 3-Pane Studio */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* LEFT PANE: Photo / Scan Viewer */}
+        <section
+          aria-label="Comic Photo Viewer"
+          className={`flex flex-col rounded-xl border border-slate-200 bg-white shadow-xs lg:col-span-3 lg:h-[calc(100vh-11rem)] ${
+            mobilePane === "photo" ? "block" : "hidden lg:flex"
+          }`}
+        >
+          <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2.5">
+            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+              Scan & Photo Viewer
+            </h2>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.max(0.5, z - 0.25))}
+                className="rounded border border-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                title="Zoom out"
+              >
+                -
+              </button>
+              <span className="w-10 text-center text-[11px] font-medium text-slate-600 tabular-nums">
+                {Math.round(zoom * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(3, z + 0.25))}
+                className="rounded border border-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                title="Zoom in"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setIsDragging(false);
+              addFilesToViewer(e.dataTransfer.files);
+            }}
+            className={`workbench-scroll relative flex-1 overflow-auto bg-slate-900/95 p-3 ${
+              isDragging ? "ring-2 ring-inset ring-amber-400" : ""
+            }`}
+          >
+            {activeImage ? (
+              <div className="flex min-h-full items-center justify-center">
+                <div
+                  className="relative inline-block origin-center transition-transform"
+                  style={{ transform: `scale(${zoom})` }}
+                >
+                  <img
+                    src={activeImage.url}
+                    alt={activeImage.name}
+                    className="max-h-[420px] rounded shadow-lg"
+                  />
+                  {showOverlays &&
+                    activeOverlays.map((conf) =>
+                      conf.bbox ? (
+                        <div
+                          key={conf.field_path}
+                          title={`${conf.field_path}: ${conf.value} (${Math.round(
+                            conf.confidence * 100,
+                          )}%)`}
+                          style={{
+                            left: `${conf.bbox.x * 100}%`,
+                            top: `${conf.bbox.y * 100}%`,
+                            width: `${conf.bbox.width * 100}%`,
+                            height: `${conf.bbox.height * 100}%`,
+                          }}
+                          className={`absolute rounded border-2 ${
+                            conf.needs_review
+                              ? "border-amber-400 bg-amber-400/15"
+                              : "border-emerald-400 bg-emerald-400/15"
+                          }`}
+                        />
+                      ) : null,
+                    )}
+                </div>
+              </div>
+            ) : (
+              <label className="flex h-64 cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-600 p-4 text-center text-slate-300 hover:border-amber-400">
+                <span className="text-xs font-semibold">
+                  Drop comic scans here or click to upload
+                </span>
+                <span className="mt-1 text-[11px] text-slate-400">
+                  Cover, barcode, indicia, or credits pages
+                </span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="sr-only"
+                  onChange={(e) => addFilesToViewer(e.target.files)}
+                />
+              </label>
+            )}
+          </div>
+
+          {images.length > 0 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto border-t border-slate-200 bg-slate-50 px-3 py-2">
+              {images.map((img, idx) => (
+                <button
+                  key={img.id}
+                  type="button"
+                  onClick={() => setActiveImageIdx(idx)}
+                  className={`h-10 w-10 shrink-0 overflow-hidden rounded border ${
+                    idx === activeImageIdx
+                      ? "border-amber-500 ring-2 ring-amber-400"
+                      : "border-slate-300 opacity-75 hover:opacity-100"
+                  }`}
+                >
+                  <img
+                    src={img.url}
+                    alt={img.name}
+                    className="h-full w-full object-cover"
+                  />
+                </button>
+              ))}
+              <label className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded border border-dashed border-slate-300 text-sm font-bold text-slate-500 hover:border-amber-500 hover:text-amber-700">
+                +
+                <input
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="sr-only"
+                  onChange={(e) => addFilesToViewer(e.target.files)}
+                />
+              </label>
+            </div>
+          )}
+
+          <div className="space-y-2.5 border-t border-slate-200 p-3">
+            <div className="flex items-center justify-between text-xs">
+              <label className="flex items-center gap-1.5 text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={showOverlays}
+                  onChange={(e) => setShowOverlays(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                Confidence overlays
+              </label>
+              {detectedBarcodes.length > 0 && (
+                <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
+                  UPC: {detectedBarcodes[0]}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <select
+                aria-label="Extraction provider"
+                value={provider}
+                onChange={(e) =>
+                  setProvider(e.target.value as ExtractorProvider)
+                }
+                className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+              >
+                <option value="local_ocr">Local OCR + Barcode</option>
+                <option value="ollama">Ollama Vision</option>
+                <option value="gemini">Gemini Vision</option>
+                <option value="none">Manual</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => void handleExtractFromViewer()}
+                disabled={extracting}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {extracting ? "Extracting..." : "Extract Draft"}
+              </button>
+            </div>
+
+            {extractWarnings.length > 0 && (
+              <p className="text-[11px] text-amber-700">
+                {extractWarnings[0]}
+              </p>
+            )}
+          </div>
+        </section>
+
+        {/* CENTER PANE: Keyboard-First Issue & Sequences Editor */}
+        <section
+          aria-label="Issue and Sequences Editor"
+          className={`flex flex-col rounded-xl border border-slate-200 bg-white shadow-xs lg:col-span-5 lg:h-[calc(100vh-11rem)] ${
+            mobilePane === "editor" ? "block" : "hidden lg:flex"
+          }`}
+        >
+          {/* Top toolbar: Search + Clone + Import */}
+          <div className="space-y-2.5 border-b border-slate-200 p-3.5">
+            <div className="relative">
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onFocus={() => searchResults.length > 0 && setSearchOpen(true)}
+                placeholder="Search GCD FTS5 (series, issue, creator, indicia, brand)..."
+                aria-label="Search GCD entities"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:bg-white focus:outline-none"
+              />
+              {searching && (
+                <span className="absolute right-3 top-2 text-[11px] text-slate-400">
+                  Searching...
+                </span>
+              )}
+              {searchOpen && searchResults.length > 0 && (
+                <div className="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-xl border border-slate-200 bg-white shadow-lg">
+                  {searchResults.map((res) => (
+                    <button
+                      key={`${res.entity_type}-${res.gcd_id}`}
+                      type="button"
+                      onClick={() => void handleSelectSearchResult(res)}
+                      className="flex w-full items-center justify-between border-b border-slate-100 px-3 py-2 text-left text-xs last:border-b-0 hover:bg-amber-50"
+                    >
+                      <div>
+                        <div className="font-semibold text-slate-900">
+                          {res.label}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {res.subtitle}
+                        </div>
+                      </div>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-600">
+                        {res.entity_type}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setEditorTab("issue")}
+                  className={`rounded-md px-3 py-1 text-xs font-semibold transition ${
+                    editorTab === "issue"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Issue Metadata
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditorTab("sequences")}
+                  className={`rounded-md px-3 py-1 text-xs font-semibold transition ${
+                    editorTab === "sequences"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Sequences ({draft.sequences.length})
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleClonePrevious()}
+                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Clone Previous
+                </button>
+                <button
+                  type="button"
+                  onClick={() => tsvIssueInputRef.current?.click()}
+                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Import TSV
+                </button>
+                <input
+                  ref={tsvIssueInputRef}
+                  type="file"
+                  accept=".tsv,.txt"
+                  className="sr-only"
+                  onChange={(e) => void handleImportTsvFile(e)}
+                />
+              </div>
+            </div>
+
+            {actionStatus && (
+              <div className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] font-medium text-slate-700">
+                {actionStatus}
+              </div>
+            )}
+          </div>
+
+          {/* Scrollable Editor Body */}
+          <div className="workbench-scroll flex-1 overflow-y-auto p-4">
+            {editorTab === "issue" ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Series Name
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.series_name}
+                    onChange={(e) =>
+                      setDraft({ ...draft, series_name: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Publisher
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.publisher_name}
+                    onChange={(e) =>
+                      setDraft({ ...draft, publisher_name: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Issue Number
+                    <ConfidenceBadge conf={getIssueConfidence("number")} />
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.number}
+                    onChange={(e) =>
+                      setDraft({ ...draft, number: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Volume
+                  </label>
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="text"
+                      disabled={draft.no_volume}
+                      value={draft.volume}
+                      onChange={(e) =>
+                        setDraft({ ...draft, volume: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm disabled:bg-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    <label className="flex shrink-0 items-center gap-1 text-[11px] text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={draft.no_volume}
+                        onChange={(e) =>
+                          setDraft({ ...draft, no_volume: e.target.checked })
+                        }
+                      />
+                      None
+                    </label>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Price (with currency)
+                    <ConfidenceBadge conf={getIssueConfidence("price")} />
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.price}
+                    placeholder="0.12 USD"
+                    onChange={(e) =>
+                      setDraft({ ...draft, price: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Publication Date
+                    <ConfidenceBadge
+                      conf={getIssueConfidence("publication_date")}
+                    />
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.publication_date}
+                    placeholder="April 1965"
+                    onChange={(e) =>
+                      setDraft({ ...draft, publication_date: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Key Date (YYYY-MM-DD)
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.key_date}
+                    placeholder="1965-04-00"
+                    onChange={(e) =>
+                      setDraft({ ...draft, key_date: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Indicia Publisher
+                    <ConfidenceBadge
+                      conf={getIssueConfidence("indicia_publisher")}
+                    />
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.indicia_publisher}
+                    onChange={(e) =>
+                      setDraft({ ...draft, indicia_publisher: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Brand Emblem
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.brand}
+                    onChange={(e) =>
+                      setDraft({ ...draft, brand: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Page Count
+                  </label>
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="number"
+                      value={draft.page_count ?? ""}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          page_count: e.target.value
+                            ? Number.parseFloat(e.target.value)
+                            : null,
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                    />
+                    <label className="flex shrink-0 items-center gap-1 text-[11px] text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={draft.page_count_uncertain}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            page_count_uncertain: e.target.checked,
+                          })
+                        }
+                      />
+                      Uncertain
+                    </label>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Issue Editing
+                  </label>
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="text"
+                      disabled={draft.no_editing}
+                      value={draft.editing}
+                      onChange={(e) =>
+                        setDraft({ ...draft, editing: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm disabled:bg-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    <label className="flex shrink-0 items-center gap-1 text-[11px] text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={draft.no_editing}
+                        onChange={(e) =>
+                          setDraft({ ...draft, no_editing: e.target.checked })
+                        }
+                      />
+                      None
+                    </label>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Barcode (UPC / EAN)
+                  </label>
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="text"
+                      disabled={draft.no_barcode}
+                      value={draft.barcode}
+                      onChange={(e) =>
+                        setDraft({ ...draft, barcode: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm disabled:bg-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    <label className="flex shrink-0 items-center gap-1 text-[11px] text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={draft.no_barcode}
+                        onChange={(e) =>
+                          setDraft({ ...draft, no_barcode: e.target.checked })
+                        }
+                      />
+                      None
+                    </label>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    ISBN
+                  </label>
+                  <div className="mt-1 flex items-center gap-2">
+                    <input
+                      type="text"
+                      disabled={draft.no_isbn}
+                      value={draft.isbn}
+                      onChange={(e) =>
+                        setDraft({ ...draft, isbn: e.target.value })
+                      }
+                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm disabled:bg-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    <label className="flex shrink-0 items-center gap-1 text-[11px] text-slate-600">
+                      <input
+                        type="checkbox"
+                        checked={draft.no_isbn}
+                        onChange={(e) =>
+                          setDraft({ ...draft, no_isbn: e.target.checked })
+                        }
+                      />
+                      None
+                    </label>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Indicia Frequency
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.indicia_frequency}
+                    onChange={(e) =>
+                      setDraft({ ...draft, indicia_frequency: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700">
+                    On-Sale Date
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.on_sale_date}
+                    placeholder="YYYY-MM-DD"
+                    onChange={(e) =>
+                      setDraft({ ...draft, on_sale_date: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Issue Notes
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={draft.notes}
+                    onChange={(e) =>
+                      setDraft({ ...draft, notes: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-1.5 text-sm focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-slate-500">
+                    Shortcut: <kbd className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px]">Alt+N</kbd> to add sequence
+                  </span>
+                  <button
+                    type="button"
+                    onClick={addSequence}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    + Add Sequence
+                  </button>
+                </div>
+
+                {draft.sequences.map((seq, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5"
+                  >
+                    <div className="mb-3 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-slate-900 px-2 py-0.5 text-xs font-bold text-amber-300 tabular-nums">
+                          Seq #{seq.sequence_number}
+                        </span>
+                        <select
+                          aria-label={`Sequence ${seq.sequence_number} type`}
+                          value={seq.story_type}
+                          onChange={(e) =>
+                            updateSequence(idx, {
+                              story_type: e.target.value as StoryType,
+                            })
+                          }
+                          className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-800"
+                        >
+                          {STORY_TYPES.map((st) => (
+                            <option key={st} value={st}>
+                              {st}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => moveSequence(idx, -1)}
+                          className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                          title="Move up"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === draft.sequences.length - 1}
+                          onClick={() => moveSequence(idx, 1)}
+                          className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                          title="Move down"
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeSequence(idx)}
+                          className="rounded border border-rose-200 bg-white px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          Title
+                        </label>
+                        <div className="mt-1 flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={seq.title}
+                            onChange={(e) =>
+                              updateSequence(idx, { title: e.target.value })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs focus:border-amber-500 focus:outline-none"
+                          />
+                          <label className="flex shrink-0 items-center gap-1 text-[11px] text-slate-600">
+                            <input
+                              type="checkbox"
+                              checked={seq.title_inferred}
+                              onChange={(e) =>
+                                updateSequence(idx, {
+                                  title_inferred: e.target.checked,
+                                })
+                              }
+                            />
+                            Inferred
+                          </label>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          Feature / Pages
+                        </label>
+                        <div className="mt-1 flex items-center gap-2">
+                          <input
+                            type="text"
+                            placeholder="Feature"
+                            value={seq.feature}
+                            onChange={(e) =>
+                              updateSequence(idx, { feature: e.target.value })
+                            }
+                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs focus:border-amber-500 focus:outline-none"
+                          />
+                          <input
+                            type="number"
+                            placeholder="Pg"
+                            value={seq.page_count ?? ""}
+                            onChange={(e) =>
+                              updateSequence(idx, {
+                                page_count: e.target.value
+                                  ? Number.parseFloat(e.target.value)
+                                  : null,
+                              })
+                            }
+                            className="w-16 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs focus:border-amber-500 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      {CREDIT_ROLES.map((role) => {
+                        const noKey = `no_${role}` as keyof SequenceDraft;
+                        const isNone = Boolean(seq[noKey]);
+                        return (
+                          <div key={role}>
+                            <label className="block text-[11px] font-semibold capitalize text-slate-700">
+                              {role}
+                              <ConfidenceBadge
+                                conf={confidenceByPath.get(
+                                  `sequences[${idx}].${role}`,
+                                )}
+                              />
+                            </label>
+                            <div className="mt-1 flex items-center gap-2">
+                              <input
+                                type="text"
+                                disabled={isNone}
+                                value={seq[role]}
+                                placeholder={isNone ? "none" : "?"}
+                                onChange={(e) =>
+                                  updateSequence(idx, {
+                                    [role]: e.target.value,
+                                  } as Partial<SequenceDraft>)
+                                }
+                                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs disabled:bg-slate-100 focus:border-amber-500 focus:outline-none"
+                              />
+                              <label className="flex shrink-0 items-center gap-1 text-[10px] text-slate-600">
+                                <input
+                                  type="checkbox"
+                                  checked={isNone}
+                                  onChange={(e) =>
+                                    updateSequence(idx, {
+                                      [noKey]: e.target.checked,
+                                    } as Partial<SequenceDraft>)
+                                  }
+                                />
+                                none
+                              </label>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          Genre
+                        </label>
+                        <input
+                          type="text"
+                          value={seq.genre}
+                          onChange={(e) =>
+                            updateSequence(idx, { genre: e.target.value })
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs focus:border-amber-500 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          Characters
+                        </label>
+                        <input
+                          type="text"
+                          value={seq.characters}
+                          onChange={(e) =>
+                            updateSequence(idx, { characters: e.target.value })
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs focus:border-amber-500 focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-semibold text-slate-700">
+                          Synopsis
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={seq.synopsis}
+                          onChange={(e) =>
+                            updateSequence(idx, { synopsis: e.target.value })
+                          }
+                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs focus:border-amber-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* RIGHT PANE: GCD Rule Coach + Real-time UTF-8 TSV Preview */}
+        <section
+          aria-label="GCD Rule Coach and TSV Preview"
+          className={`flex flex-col rounded-xl border border-slate-200 bg-white shadow-xs lg:col-span-4 lg:h-[calc(100vh-11rem)] ${
+            mobilePane === "coach" ? "block" : "hidden lg:flex"
+          }`}
+        >
+          <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2.5">
+            <div>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                GCD Rule Coach
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                <span className="font-semibold text-rose-600">
+                  {validation.error_count} errors
+                </span>{" "}
+                ·{" "}
+                <span className="font-semibold text-amber-600">
+                  {validation.warning_count} warnings
+                </span>{" "}
+                ·{" "}
+                <span className="text-slate-600">
+                  {validation.info_count} tips
+                </span>
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void runValidationAndTsv(draft)}
+              disabled={validating}
+              className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {validating ? "Checking..." : "Re-check"}
+            </button>
+          </div>
+
+          <div className="workbench-scroll flex-1 space-y-2.5 overflow-y-auto p-3.5">
+            {validation.issues.map((issue, idx) => {
+              const badgeStyles =
+                issue.severity === "error"
+                  ? "border-rose-200 bg-rose-50 text-rose-900"
+                  : issue.severity === "warning"
+                    ? "border-amber-200 bg-amber-50 text-amber-900"
+                    : "border-emerald-200 bg-emerald-50 text-emerald-900";
+
+              return (
+                <div
+                  key={`${issue.rule_id}-${idx}`}
+                  className={`rounded-xl border p-3 text-xs ${badgeStyles}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-bold">
+                      {issue.rule_id} · {issue.field_path}
+                    </span>
+                    <span className="uppercase text-[10px] font-bold">
+                      {issue.severity}
+                    </span>
+                  </div>
+                  <p className="mt-1 font-medium">{issue.message}</p>
+                  {issue.coach_tip && (
+                    <p className="mt-1 text-[11px] opacity-90">
+                      Tip: {issue.coach_tip}
+                    </p>
+                  )}
+                  {issue.example_fix && (
+                    <div className="mt-1.5 rounded bg-white/75 px-2 py-1 font-mono text-[11px]">
+                      Example: {issue.example_fix}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* UTF-8 TSV Preview & Download */}
+          <div className="border-t border-slate-200 bg-slate-50 p-3.5">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="inline-flex rounded-lg bg-slate-200/70 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setTsvTab("issue")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                    tsvTab === "issue"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600"
+                  }`}
+                >
+                  issue.tsv
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTsvTab("sequences")}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-semibold ${
+                    tsvTab === "sequences"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600"
+                  }`}
+                >
+                  sequences.tsv
+                </button>
+              </div>
+
+              <span className="text-[10px] font-medium uppercase text-slate-500">
+                UTF-8 (no BOM)
+              </span>
+            </div>
+
+            <pre className="workbench-scroll max-h-32 overflow-auto rounded-lg border border-slate-200 bg-slate-900 p-2.5 font-mono text-[10px] leading-relaxed text-slate-100">
+              {tsvTab === "issue"
+                ? tsvBundle.issue_tsv_content
+                : tsvBundle.sequences_tsv_content}
+            </pre>
+
+            <div className="mt-2.5 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadUtf8File(
+                    tsvBundle.issue_tsv_filename,
+                    tsvBundle.issue_tsv_content,
+                  )
+                }
+                className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Download issue.tsv
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadUtf8File(
+                    tsvBundle.sequences_tsv_filename,
+                    tsvBundle.sequences_tsv_content,
+                  )
+                }
+                className="rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
+              >
+                Download sequences.tsv
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

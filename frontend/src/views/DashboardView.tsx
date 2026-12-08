@@ -1,0 +1,708 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { apiClient, ApiClientError } from "../api/client";
+import {
+  CompletenessDonutChart,
+  MissingFieldBarChart,
+  SnapshotTrendChart,
+} from "../components/Charts";
+import { ForumVerificationModal } from "../components/ForumVerificationModal";
+import {
+  buildSampleDraftForTarget,
+  buildSampleForumRequest,
+  SAMPLE_AUDIT_SUMMARY,
+  SAMPLE_DUMP_STATUS,
+  SAMPLE_HISTORY,
+  SAMPLE_IMPACT_TARGETS,
+} from "../data/sampleData";
+import type {
+  AuditSnapshotHistoryPoint,
+  AuditSnapshotSummary,
+  DimensionBreakdown,
+  DumpStatusResponse,
+  EffortTier,
+  ForumVerificationRequest,
+  GapCategory,
+  ImpactTarget,
+  IssueDraft,
+} from "../types/gcd";
+
+interface DashboardViewProps {
+  offlinePreview: boolean;
+  onOpenWorkbench: (draft: IssueDraft, sourceLabel?: string) => void;
+  onBackendReachable?: () => void;
+}
+
+type DrilldownTab = "publisher" | "decade" | "country";
+
+const EFFORT_LABELS: Record<EffortTier, { label: string; className: string }> = {
+  quick_win: {
+    label: "Quick Win",
+    className: "bg-emerald-100 text-emerald-800 border-emerald-200",
+  },
+  standard: {
+    label: "Standard",
+    className: "bg-amber-100 text-amber-800 border-amber-200",
+  },
+  deep_index: {
+    label: "Deep Index",
+    className: "bg-slate-100 text-slate-800 border-slate-200",
+  },
+};
+
+export function DashboardView({
+  offlinePreview,
+  onOpenWorkbench,
+  onBackendReachable,
+}: DashboardViewProps) {
+  const [summary, setSummary] = useState<AuditSnapshotSummary>(SAMPLE_AUDIT_SUMMARY);
+  const [history, setHistory] = useState<AuditSnapshotHistoryPoint[]>(SAMPLE_HISTORY);
+  const [targets, setTargets] = useState<ImpactTarget[]>(SAMPLE_IMPACT_TARGETS);
+  const [dumpStatus, setDumpStatus] = useState<DumpStatusResponse>(SAMPLE_DUMP_STATUS);
+
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Filters
+  const [drilldownTab, setDrilldownTab] = useState<DrilldownTab>("publisher");
+  const [publisherFilter, setPublisherFilter] = useState("");
+  const [decadeFilter, setDecadeFilter] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<GapCategory | "">("");
+  const [effortFilter, setEffortFilter] = useState<EffortTier | "">("");
+
+  // Dump ingest controls
+  const [dumpPathInput, setDumpPathInput] = useState("");
+  const [ingesting, setIngesting] = useState(false);
+  const [ingestFeedback, setIngestFeedback] = useState<string | null>(null);
+
+  // Forum modal
+  const [forumModalReq, setForumModalReq] =
+    useState<ForumVerificationRequest | null>(null);
+  const [forumLoading, setForumLoading] = useState(false);
+
+  // Opening workbench loading state
+  const [openingIssueId, setOpeningIssueId] = useState<number | null>(null);
+
+  const loadDashboard = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [latestRes, historyRes, statusRes] = await Promise.all([
+        apiClient.getAuditLatest(),
+        apiClient.getAuditHistory(),
+        apiClient.getDumpStatus(),
+      ]);
+      setSummary(latestRes);
+      setHistory(historyRes);
+      setDumpStatus(statusRes);
+      onBackendReachable?.();
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        setSummary(SAMPLE_AUDIT_SUMMARY);
+        setHistory(SAMPLE_HISTORY);
+        setDumpStatus(SAMPLE_DUMP_STATUS);
+      } else {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Failed to load audit dashboard data.",
+        );
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [onBackendReachable]);
+
+  const loadTargets = useCallback(async () => {
+    if (offlinePreview) {
+      return;
+    }
+    try {
+      const res = await apiClient.getAuditTargets({
+        publisher: publisherFilter || undefined,
+        decade: decadeFilter || undefined,
+        category: categoryFilter || undefined,
+        effort: effortFilter || undefined,
+        limit: 50,
+        offset: 0,
+      });
+      setTargets(res);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        setTargets(SAMPLE_IMPACT_TARGETS);
+      }
+    }
+  }, [offlinePreview, publisherFilter, decadeFilter, categoryFilter, effortFilter]);
+
+  useEffect(() => {
+    void loadDashboard();
+  }, [loadDashboard]);
+
+  useEffect(() => {
+    void loadTargets();
+  }, [loadTargets]);
+
+  const filteredTargets = useMemo(() => {
+    const source = offlinePreview ? SAMPLE_IMPACT_TARGETS : targets;
+    return source.filter((t) => {
+      if (
+        publisherFilter &&
+        t.publisher_name.toLowerCase() !== publisherFilter.toLowerCase()
+      ) {
+        return false;
+      }
+      if (decadeFilter) {
+        const decadeNum = Number.parseInt(decadeFilter, 10);
+        if (!Number.isNaN(decadeNum) && t.year) {
+          const tDecade = Math.floor(t.year / 10) * 10;
+          if (tDecade !== decadeNum) return false;
+        }
+      }
+      if (categoryFilter && !t.missing_categories.includes(categoryFilter)) {
+        return false;
+      }
+      if (effortFilter && t.effort_tier !== effortFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    offlinePreview,
+    targets,
+    publisherFilter,
+    decadeFilter,
+    categoryFilter,
+    effortFilter,
+  ]);
+
+  const activeDimensions: DimensionBreakdown[] = useMemo(() => {
+    if (drilldownTab === "publisher") return summary.by_publisher;
+    if (drilldownTab === "decade") return summary.by_decade;
+    return summary.by_country;
+  }, [drilldownTab, summary]);
+
+  const handleDimensionClick = (item: DimensionBreakdown) => {
+    if (item.dimension === "publisher") {
+      setPublisherFilter((prev) => (prev === item.key ? "" : item.key));
+    } else if (item.dimension === "decade") {
+      setDecadeFilter((prev) => (prev === item.key ? "" : item.key));
+    }
+  };
+
+  const handleIndexNow = async (target: ImpactTarget) => {
+    setOpeningIssueId(target.gcd_issue_id);
+    try {
+      const draft = await apiClient.getIssueDraft(target.gcd_issue_id);
+      onOpenWorkbench(
+        draft,
+        `${target.series_name} #${target.issue_number}`,
+      );
+    } catch {
+      const fallback = buildSampleDraftForTarget(target);
+      onOpenWorkbench(
+        fallback,
+        `${target.series_name} #${target.issue_number} (Offline Preview)`,
+      );
+    } finally {
+      setOpeningIssueId(null);
+    }
+  };
+
+  const handleRequestVerification = async (target: ImpactTarget) => {
+    setForumLoading(true);
+    setForumModalReq(null);
+    try {
+      const res = await apiClient.createForumVerificationRequest(
+        target.gcd_issue_id,
+      );
+      setForumModalReq(res);
+    } catch {
+      setForumModalReq(buildSampleForumRequest(target));
+    } finally {
+      setForumLoading(false);
+    }
+  };
+
+  const handleIngestDump = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dumpPathInput.trim()) return;
+    setIngesting(true);
+    setIngestFeedback(null);
+    try {
+      const res = await apiClient.ingestDump({ dump_path: dumpPathInput.trim() });
+      setDumpStatus(res);
+      setIngestFeedback(res.message || "Dump ingestion started.");
+      void loadDashboard();
+    } catch (err) {
+      setIngestFeedback(
+        err instanceof Error ? err.message : "Unable to ingest dump.",
+      );
+    } finally {
+      setIngesting(false);
+    }
+  };
+
+  const clearFilters = () => {
+    setPublisherFilter("");
+    setDecadeFilter("");
+    setCategoryFilter("");
+    setEffortFilter("");
+  };
+
+  const hasActiveFilters = Boolean(
+    publisherFilter || decadeFilter || categoryFilter || effortFilter,
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* Top KPI Cards */}
+      <section aria-label="Completeness Overview">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500">
+              Overall Completeness
+            </div>
+            <div className="mt-1 text-2xl font-bold text-slate-900 tabular-nums">
+              {summary.overall_completeness_pct.toFixed(1)}%
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              {summary.complete_issues.toLocaleString()} complete
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500">
+              Total Issues
+            </div>
+            <div className="mt-1 text-2xl font-bold text-slate-900 tabular-nums">
+              {summary.total_issues.toLocaleString()}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              {summary.total_series.toLocaleString()} series
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500">
+              Partial Issues
+            </div>
+            <div className="mt-1 text-2xl font-bold text-amber-600 tabular-nums">
+              {summary.partial_issues.toLocaleString()}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              Missing high-precision fields
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
+            <div className="text-xs font-medium text-slate-500">
+              Skeleton / Unindexed
+            </div>
+            <div className="mt-1 text-2xl font-bold text-rose-600 tabular-nums">
+              {summary.skeleton_issues.toLocaleString()}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              0 sequences or unindexed
+            </div>
+          </div>
+
+          <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:col-span-1">
+            <div className="text-xs font-medium text-slate-500">
+              Publishers & Stories
+            </div>
+            <div className="mt-1 text-2xl font-bold text-slate-900 tabular-nums">
+              {summary.total_publishers.toLocaleString()}
+            </div>
+            <div className="mt-1 text-[11px] text-slate-500">
+              {summary.total_stories.toLocaleString()} story sequences
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {errorMsg && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+        >
+          {errorMsg}
+        </div>
+      )}
+
+      {/* Charts Grid */}
+      <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5">
+          <div className="mb-4 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Issue Completeness Breakdown
+            </h2>
+            <span className="text-xs text-slate-500">
+              {summary.dump_date ?? "Latest snapshot"}
+            </span>
+          </div>
+          <CompletenessDonutChart
+            complete={summary.complete_issues}
+            partial={summary.partial_issues}
+            skeleton={summary.skeleton_issues}
+            overallPct={summary.overall_completeness_pct}
+          />
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-7">
+          <div className="mb-4 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-900">
+              Completeness Trend Across Dump Snapshots
+            </h2>
+            <button
+              type="button"
+              onClick={() => void loadDashboard()}
+              disabled={loading}
+              className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {loading ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
+          <SnapshotTrendChart history={history} />
+        </div>
+      </section>
+
+      {/* Missing-Field Breakdown + Dimension Drilldown */}
+      <section className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-5">
+          <div className="mb-3 flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Missing-Field Breakdown
+              </h2>
+              <p className="text-xs text-slate-500">
+                Click a bar to filter the Impact Queue
+              </p>
+            </div>
+            {categoryFilter && (
+              <button
+                type="button"
+                onClick={() => setCategoryFilter("")}
+                className="text-xs font-medium text-amber-700 hover:underline"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <MissingFieldBarChart
+            gaps={summary.field_gaps}
+            selectedCategory={categoryFilter}
+            onSelectCategory={setCategoryFilter}
+          />
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-7">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Dimension Drilldown
+              </h2>
+              <p className="text-xs text-slate-500">
+                Select a publisher or decade to filter targets
+              </p>
+            </div>
+            <div className="inline-flex rounded-lg bg-slate-100 p-1">
+              {(["publisher", "decade", "country"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setDrilldownTab(tab)}
+                  className={`rounded-md px-3 py-1 text-xs font-semibold capitalize transition ${
+                    drilldownTab === tab
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {activeDimensions.map((dim) => {
+              const isSelected =
+                (dim.dimension === "publisher" && publisherFilter === dim.key) ||
+                (dim.dimension === "decade" && decadeFilter === dim.key);
+
+              return (
+                <button
+                  key={`${dim.dimension}-${dim.key}`}
+                  type="button"
+                  onClick={() => handleDimensionClick(dim)}
+                  className={`rounded-xl border p-3.5 text-left transition ${
+                    isSelected
+                      ? "border-amber-500 bg-amber-50/70 ring-1 ring-amber-400"
+                      : "border-slate-200 bg-slate-50/50 hover:border-slate-300 hover:bg-slate-50"
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-semibold text-slate-900">
+                      {dim.label}
+                    </span>
+                    <span className="text-sm font-bold text-slate-900 tabular-nums">
+                      {dim.completeness_pct.toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className="h-full rounded-full bg-emerald-600"
+                      style={{ width: `${dim.completeness_pct}%` }}
+                    />
+                  </div>
+                  <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+                    <span>{dim.total_issues.toLocaleString()} issues</span>
+                    <span>
+                      {dim.skeleton_issues.toLocaleString()} skeleton
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Highest-Value Contribution Impact Queue */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Highest-Value Contribution Impact Queue
+            </h2>
+            <p className="text-xs text-slate-500">
+              Ranked by series completion leverage, collector demand, and effort tier
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filter by publisher"
+              value={publisherFilter}
+              onChange={(e) => setPublisherFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+            >
+              <option value="">All Publishers</option>
+              {summary.by_publisher.map((p) => (
+                <option key={p.key} value={p.key}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filter by decade"
+              value={decadeFilter}
+              onChange={(e) => setDecadeFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+            >
+              <option value="">All Decades</option>
+              {summary.by_decade.map((d) => (
+                <option key={d.key} value={d.key}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filter by effort tier"
+              value={effortFilter}
+              onChange={(e) =>
+                setEffortFilter(e.target.value as EffortTier | "")
+              }
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+            >
+              <option value="">All Effort Tiers</option>
+              <option value="quick_win">Quick Win</option>
+              <option value="standard">Standard</option>
+              <option value="deep_index">Deep Index</option>
+            </select>
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100"
+              >
+                Reset Filters
+              </button>
+            )}
+          </div>
+        </div>
+
+        {filteredTargets.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 py-10 text-center text-sm text-slate-500">
+            No impact targets match the selected filters.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {filteredTargets.map((target) => {
+              const effort = EFFORT_LABELS[target.effort_tier];
+              return (
+                <div
+                  key={target.gcd_issue_id}
+                  className="flex flex-col justify-between gap-4 rounded-xl border border-slate-200 bg-slate-50/40 p-4 transition hover:border-slate-300 hover:bg-white lg:flex-row lg:items-center"
+                >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center rounded-md bg-slate-900 px-2 py-0.5 text-xs font-bold text-amber-300 tabular-nums">
+                        Impact {target.impact_score.toFixed(1)}
+                      </span>
+                      <span
+                        className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${effort.className}`}
+                      >
+                        {effort.label}
+                      </span>
+                      <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-700">
+                        {target.completeness_status}
+                      </span>
+                      <a
+                        href={target.comics_org_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs font-medium text-amber-700 hover:underline"
+                      >
+                        comics.org #{target.gcd_issue_id} ↗
+                      </a>
+                    </div>
+
+                    <div className="text-sm font-semibold text-slate-900">
+                      {target.series_name} #{target.issue_number}{" "}
+                      <span className="font-normal text-slate-500">
+                        · {target.publisher_name} · {target.publication_date}
+                      </span>
+                    </div>
+
+                    <p className="text-xs text-slate-600">{target.rationale}</p>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      {target.missing_categories.map((cat) => (
+                        <span
+                          key={cat}
+                          className="rounded bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700"
+                        >
+                          {cat.replace(/_/g, " ")}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center lg:shrink-0">
+                    <div className="w-40">
+                      <div className="flex items-center justify-between text-[11px] text-slate-600">
+                        <span>Series completion</span>
+                        <span className="font-semibold text-slate-900 tabular-nums">
+                          {target.series_completeness_pct.toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                        <div
+                          className="h-full rounded-full bg-emerald-600"
+                          style={{
+                            width: `${Math.min(100, target.series_completeness_pct)}%`,
+                          }}
+                        />
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-slate-400">
+                        {target.series_total_issues} total issues
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleRequestVerification(target)}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        Request Verification
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleIndexNow(target)}
+                        disabled={openingIssueId === target.gcd_issue_id}
+                        className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        {openingIssueId === target.gcd_issue_id
+                          ? "Loading..."
+                          : "Index Now"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Dump Status & Re-Audit Controls */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+        <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              SQLite Dump Status & Re-Audit Controls
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600">
+              Active dump:{" "}
+              <span className="font-mono font-medium text-slate-800">
+                {dumpStatus.dump_filename ?? "None loaded"}
+              </span>{" "}
+              · Job:{" "}
+              <span className="font-semibold capitalize">
+                {dumpStatus.job_status}
+              </span>{" "}
+              ({dumpStatus.progress_pct}%)
+            </p>
+            <p className="mt-0.5 text-xs text-slate-500">{dumpStatus.message}</p>
+          </div>
+
+          <form
+            onSubmit={(e) => void handleIngestDump(e)}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <input
+              type="text"
+              value={dumpPathInput}
+              onChange={(e) => setDumpPathInput(e.target.value)}
+              placeholder="/path/to/gcd_dump.db"
+              aria-label="Local GCD SQLite dump path"
+              className="w-64 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={ingesting || !dumpPathInput.trim()}
+              className="rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+            >
+              {ingesting ? "Ingesting..." : "Ingest & Audit"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadDashboard()}
+              className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Re-check Status
+            </button>
+          </form>
+        </div>
+
+        {ingestFeedback && (
+          <p className="mt-2 text-xs font-medium text-slate-700">
+            {ingestFeedback}
+          </p>
+        )}
+      </section>
+
+      <ForumVerificationModal
+        request={forumModalReq}
+        loading={forumLoading}
+        onClose={() => {
+          setForumModalReq(null);
+          setForumLoading(false);
+        }}
+      />
+    </div>
+  );
+}

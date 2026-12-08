@@ -1,0 +1,469 @@
+"""Unit & integration tests for core security, error handling, all 14 API endpoints, and backup scripts."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from fastapi import BackgroundTasks, FastAPI, Request
+
+from backend.api import main as api_main
+from backend.api.main import (
+    SecurityHeadersMiddleware,
+    app,
+    audit_forum_request,
+    audit_history,
+    audit_latest,
+    audit_targets,
+    create_app,
+    dump_status,
+    export_tsv,
+    extract_draft,
+    gcd_clone_previous,
+    gcd_issue_draft,
+    gcd_search,
+    health,
+    import_tsv,
+    ingest_dump,
+    validate_draft,
+)
+from backend.auditor.engine import run_audit_snapshot
+from backend.core.config import REDACTED_VALUE, Settings, resolve_safe_path
+from backend.core.errors import (
+    PathTraversalError,
+    ServiceUnavailableError,
+    WorkbenchError,
+    map_domain_exception,
+)
+from backend.extractor.errors import ProviderAuthError, ProviderUnavailableError
+from backend.gcd_db.exceptions import DumpNotFoundError
+from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
+from backend.validator.exceptions import ValidationEngineError
+from shared.schemas.models import ExtractorProvider, IssueDraft
+
+
+def _run_coro(coro: Any) -> Any:
+    """Drive a pure-Python coroutine without creating an asyncio event loop socketpair."""
+    try:
+        coro.send(None)
+    except StopIteration as exc:
+        return exc.value
+    raise RuntimeError("Coroutine yielded unexpectedly")
+
+
+class _FakeRequest:
+    def __init__(self, headers: dict[str, str] | None = None, body: bytes = b"") -> None:
+        self.headers = headers or {}
+        self._body = body
+
+    async def json(self) -> Any:
+        return json.loads(self._body.decode("utf-8"))
+
+
+class _FakeUploadFile:
+    def __init__(self, filename: str, data: bytes) -> None:
+        self.filename = filename
+        self._data = data
+
+    async def read(self) -> bytes:
+        return self._data
+
+
+class SettingsSecurityTests(unittest.TestCase):
+    def test_secret_redaction_in_repr_str_and_safe_dict(self) -> None:
+        secret = "AIzaSyDummySecretKeyValue1234567890"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_file = Path(tmpdir) / ".env"
+            env_file.write_text(
+                f"GEMINI_API_KEY={secret}\nALLOWED_ORIGINS=https://gcd.example.com\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GEMINI_API_KEY", None)
+                settings = Settings.from_env(env_file=env_file)
+
+        self.assertEqual(settings.gemini_api_key, secret)
+        safe = settings.to_safe_dict()
+        self.assertEqual(safe["gemini_api_key"], REDACTED_VALUE)
+        self.assertNotIn(secret, repr(settings))
+        self.assertNotIn(secret, str(settings))
+        self.assertIn(REDACTED_VALUE, repr(settings))
+        self.assertEqual(settings.allowed_origins, ("https://gcd.example.com",))
+
+    def test_path_traversal_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir) / "data"
+            dumps = base / "dumps"
+            uploads = base / "uploads"
+            dumps.mkdir(parents=True)
+            uploads.mkdir(parents=True)
+
+            settings = Settings(
+                data_dir=base,
+                gcd_sqlite_path=base / "gcd.db",
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=dumps,
+                user_uploads_dir=uploads,
+            )
+
+            valid = settings.validate_dump_path(str(dumps / "gcd_2026.db"))
+            self.assertEqual(valid, (dumps / "gcd_2026.db").resolve())
+
+            with self.assertRaises(PathTraversalError):
+                settings.validate_dump_path(str(dumps / ".." / ".." / "etc" / "passwd"))
+
+            with self.assertRaises(PathTraversalError):
+                settings.validate_upload_path(str(dumps / "gcd_2026.db"))
+
+            with self.assertRaises(PathTraversalError):
+                resolve_safe_path("bad\x00path.db", [dumps])
+
+    def test_dump_watch_dir_fallback_selects_newest_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir) / "data"
+            dumps = base / "dumps"
+            uploads = base / "uploads"
+            dumps.mkdir(parents=True)
+            uploads.mkdir(parents=True)
+
+            older = dumps / "2026-11-01.db"
+            newer = dumps / "2026-12-01.db"
+            older.write_bytes(b"old")
+            newer.write_bytes(b"new")
+            os.utime(older, (1000, 1000))
+            os.utime(newer, (2000, 2000))
+
+            settings = Settings(
+                data_dir=base,
+                gcd_sqlite_path=base / "gcd.db",
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=dumps,
+                user_uploads_dir=uploads,
+            )
+            resolved = settings.resolve_effective_dump_path()
+            self.assertEqual(resolved, newer.resolve())
+
+            test_app = create_app(settings)
+            with patch.object(api_main, "app", test_app), patch.dict(
+                os.environ, {"GCD_SQLITE_PATH": str(base / "gcd.db")}, clear=False
+            ):
+                h = health()
+                self.assertTrue(h["gcd_dump_loaded"])
+                self.assertEqual(h["dump_filename"], "2026-12-01.db")
+
+
+class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
+    def test_structured_error_handlers_and_domain_mapping(self) -> None:
+        test_app = create_app()
+        fake_req = Request({"type": "http", "headers": []})
+
+        wb_handler = test_app.exception_handlers[WorkbenchError]
+        resp = _run_coro(
+            wb_handler(
+                fake_req,
+                WorkbenchError(
+                    status_code=418,
+                    code="TEAPOT",
+                    message="Short and stout.",
+                    details={"hint": "use coffee"},
+                ),
+            )
+        )
+        self.assertEqual(resp.status_code, 418)
+        payload = json.loads(resp.body)
+        self.assertEqual(payload["error"]["code"], "TEAPOT")
+
+        exc_handler = test_app.exception_handlers[Exception]
+        unhandled = _run_coro(
+            exc_handler(fake_req, RuntimeError("SECRET_DB_PATH=/var/private/secret.db"))
+        )
+        self.assertEqual(unhandled.status_code, 500)
+        unhandled_payload = json.loads(unhandled.body)
+        self.assertEqual(unhandled_payload["error"]["code"], "INTERNAL_ERROR")
+        self.assertNotIn("SECRET_DB_PATH", unhandled.body.decode("utf-8"))
+
+        # Verify sibling domain exception mappings
+        self.assertEqual(
+            map_domain_exception(DumpNotFoundError("missing.db")).status_code,  # type: ignore[union-attr]
+            404,
+        )
+        auth_mapped = map_domain_exception(ProviderAuthError("bad key AIza123"))
+        self.assertIsNotNone(auth_mapped)
+        self.assertEqual(auth_mapped.status_code, 401)  # type: ignore[union-attr]
+        self.assertNotIn("AIza123", auth_mapped.message)  # type: ignore[union-attr]
+        self.assertEqual(
+            map_domain_exception(ProviderUnavailableError("offline")).status_code,  # type: ignore[union-attr]
+            503,
+        )
+        self.assertEqual(
+            map_domain_exception(ValidationEngineError("bad rule")).status_code,  # type: ignore[union-attr]
+            400,
+        )
+
+    def test_security_headers_middleware(self) -> None:
+        captured: list[dict[str, Any]] = []
+
+        async def dummy_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        async def fake_send(msg: dict[str, Any]) -> None:
+            captured.append(msg)
+
+        mw = SecurityHeadersMiddleware(dummy_app)
+        _run_coro(mw({"type": "http"}, None, fake_send))  # type: ignore[arg-type]
+        headers = {k.decode(): v.decode() for k, v in captured[0]["headers"]}
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        self.assertEqual(headers["x-frame-options"], "DENY")
+        self.assertEqual(headers["permissions-policy"], "camera=(self)")
+
+    def test_all_contract_routes_registered(self) -> None:
+        paths = {getattr(route, "path", "") for route in app.routes}
+        expected = {
+            "/api/health",
+            "/api/dumps/ingest",
+            "/api/dumps/status",
+            "/api/audit/latest",
+            "/api/audit/history",
+            "/api/audit/targets",
+            "/api/audit/targets/{gcd_issue_id}/forum-request",
+            "/api/gcd/search",
+            "/api/gcd/issues/{gcd_issue_id}/draft",
+            "/api/gcd/issues/{gcd_issue_id}/clone-previous",
+            "/api/validate",
+            "/api/extract",
+            "/api/export/tsv",
+            "/api/import/tsv",
+        }
+        self.assertTrue(expected.issubset(paths), f"Missing routes: {expected - paths}")
+
+    def test_missing_sibling_module_returns_503(self) -> None:
+        with patch(
+            "backend.api.main._load_symbol",
+            side_effect=ServiceUnavailableError(
+                "Module 'backend.validator' is not available yet.",
+                code="MODULE_UNAVAILABLE",
+            ),
+        ):
+            with self.assertRaises(ServiceUnavailableError) as ctx:
+                validate_draft(IssueDraft())
+        self.assertEqual(ctx.exception.status_code, 503)
+
+
+class EndToEndApiWiringTests(unittest.TestCase):
+    def test_all_14_endpoints_against_sample_gcd_sqlite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+            workbench_db = base / "workbench.db"
+            dumps_dir = base / "dumps"
+            uploads_dir = base / "uploads"
+            dumps_dir.mkdir()
+            uploads_dir.mkdir()
+
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dump_path,
+                workbench_db_path=workbench_db,
+                gcd_dump_watch_dir=dumps_dir,
+                user_uploads_dir=uploads_dir,
+                extractor_provider="none",
+            )
+            test_app = create_app(cfg)
+
+            with patch.object(api_main, "app", test_app), patch.dict(
+                os.environ, {"GCD_SQLITE_PATH": str(dump_path)}, clear=False
+            ):
+                # 1. GET /api/health
+                h = health()
+                self.assertEqual(h["status"], "ok")
+                self.assertTrue(h["gcd_dump_loaded"])
+
+                # 2. POST /api/dumps/ingest
+                bg = BackgroundTasks()
+                ingest_resp = _run_coro(
+                    ingest_dump(
+                        background_tasks=bg,
+                        request=_FakeRequest(
+                            headers={"content-type": "application/json"},
+                            body=json.dumps({"dump_path": str(dump_path)}).encode("utf-8"),
+                        ),
+                        file=None,
+                        dump_path=None,
+                    )
+                )
+                self.assertTrue(ingest_resp["dump_loaded"])
+                self.assertTrue(ingest_resp["fts_ready"])
+
+                # Execute background audit synchronously for deterministic testing
+                run_audit_snapshot(dump_path, workbench_db)
+
+                # 3. GET /api/dumps/status
+                status_resp = dump_status()
+                self.assertTrue(status_resp["dump_loaded"])
+                self.assertEqual(status_resp["dump_filename"], "gcd.db")
+
+                # 4. GET /api/audit/latest
+                latest = audit_latest()
+                self.assertGreater(latest.total_issues, 0)
+
+                # 5. GET /api/audit/history
+                history = audit_history()
+                self.assertGreaterEqual(len(history), 1)
+
+                # 6. GET /api/audit/targets (with string decade filter!)
+                targets = audit_targets(decade="1980s", limit=10, offset=0)
+                self.assertIsInstance(targets, list)
+                self.assertGreater(len(targets), 0)
+                target_issue_id = targets[0].gcd_issue_id
+
+                # 7. POST /api/audit/targets/{gcd_issue_id}/forum-request
+                forum_req = audit_forum_request(target_issue_id)
+                self.assertEqual(forum_req.gcd_issue_id, target_issue_id)
+                self.assertTrue(forum_req.markdown_post)
+
+                # 8. GET /api/gcd/search
+                search_results = gcd_search(q="Cosmic", entity_type=None, limit=10)
+                self.assertGreater(len(search_results), 0)
+
+                # 9. GET /api/gcd/issues/{gcd_issue_id}/draft
+                draft = gcd_issue_draft(10001)
+                self.assertEqual(draft.gcd_issue_id, 10001)
+
+                # 10. GET /api/gcd/issues/{gcd_issue_id}/clone-previous
+                cloned = gcd_clone_previous(10002)
+                self.assertEqual(cloned.gcd_issue_id, 10002)
+
+                # 11. POST /api/validate
+                report = validate_draft(draft)
+                self.assertIsNotNone(report.is_valid)
+
+                # 12. POST /api/extract
+                fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                upload_img = _FakeUploadFile("cover.png", fake_png)
+                extracted = _run_coro(
+                    extract_draft(
+                        images=[upload_img],  # type: ignore[list-item]
+                        gcd_issue_id=10001,
+                        provider=ExtractorProvider.NONE,
+                    )
+                )
+                self.assertEqual(extracted.provider, ExtractorProvider.NONE)
+                self.assertEqual(extracted.draft.gcd_issue_id, 10001)
+
+                # 13. POST /api/export/tsv
+                bundle = export_tsv(draft)
+                self.assertIn("\t", bundle.issue_tsv_content)
+
+                # 14. POST /api/import/tsv
+                issue_up = _FakeUploadFile(
+                    "issue.tsv",
+                    bundle.issue_tsv_content.encode("utf-8"),
+                )
+                seq_up = _FakeUploadFile(
+                    "sequences.tsv",
+                    bundle.sequences_tsv_content.encode("utf-8"),
+                )
+                imported = _run_coro(
+                    import_tsv(
+                        issue_tsv=issue_up,  # type: ignore[arg-type]
+                        sequences_tsv=seq_up,  # type: ignore[arg-type]
+                    )
+                )
+                self.assertEqual(imported.number, draft.number)
+
+
+class BackupScriptSafetyTests(unittest.TestCase):
+    def test_powershell_backup_script_rejects_forbidden_files_and_allows_safe_dry_run(
+        self,
+    ) -> None:
+        script_path = (
+            Path(__file__).resolve().parents[2] / "scripts" / "backup_to_github.ps1"
+        )
+        self.assertTrue(script_path.is_file())
+
+        if sys.platform != "win32":
+            self.skipTest("PowerShell script execution test runs on Windows.")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "config", "user.email", "test@example.com"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Test User"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+
+            safe_file = repo / "README.md"
+            safe_file.write_text("# Safe\n", encoding="utf-8")
+
+            dry_run = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-DryRun",
+                ],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
+            self.assertIn("[DRY RUN]", dry_run.stdout)
+
+            (repo / ".env").write_text("GEMINI_API_KEY=dummy\n", encoding="utf-8")
+            blocked_env = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-DryRun",
+                ],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(blocked_env.returncode, 0)
+
+            (repo / ".env").unlink()
+            (repo / "leak.db").write_bytes(b"sqlite")
+            blocked_db = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-DryRun",
+                ],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(blocked_db.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
