@@ -19,6 +19,7 @@ from backend.collection.exceptions import (
 from shared.schemas.models import CollectionSourceFormat
 
 MAX_COLLECTION_BYTES = 50 * 1024 * 1024  # 50 MB hard limit (covers 15-30 MB CLZ XMLs)
+MAX_COLLECTION_ITEMS = 100_000
 MAX_TXT_RANGE_ISSUES = 500
 SUPPORTED_EXTENSIONS = frozenset({".csv", ".tsv", ".xml", ".txt"})
 
@@ -52,6 +53,9 @@ class RawCollectionRow:
     storage_box: str = ""
     grade: str = ""
     volume: str = ""
+    source_item_key: str = ""
+    source_series_id: str = ""
+    story_title: str = ""
 
 
 def sanitize_csv_cell(value: object) -> str:
@@ -118,6 +122,9 @@ def _map_row_dict(raw_dict: dict[str, str], row_number: int) -> RawCollectionRow
         storage_box=mapped.get("storage_box", ""),
         grade=mapped.get("grade", ""),
         volume=mapped.get("volume", ""),
+        source_item_key=mapped.get("source_item_key", ""),
+        source_series_id=mapped.get("source_series_id", ""),
+        story_title=mapped.get("story_title", ""),
     )
 
 
@@ -222,74 +229,111 @@ def _xml_added_date(elem: ET.Element) -> str:
     return ""
 
 
+def _extract_xml_comic_row(node: ET.Element, row_number: int) -> RawCollectionRow | None:
+    series = _xml_text(node, "mainsection/series", "series", "seriesname", "title")
+    issue_num = _xml_text(node, "issuenr", "issue", "number")
+    issue_ext = _xml_text(node, "issueext")
+    if issue_ext:
+        if not issue_num:
+            issue_num = issue_ext
+        elif not issue_num.lower().endswith(issue_ext.lower()):
+            issue_num = f"{issue_num}{issue_ext}"
+
+    variant = _xml_text(node, "variantdescription", "edition", "variant", "cover")
+    publisher = _xml_text(node, "publisher", "publishername")
+    cover_date = _xml_date(node, "coverdate")
+    release_date = _xml_date(node, "releasedate", "publicationdate")
+    fmt = _xml_text(node, "format", "binding")
+    added_date = _xml_added_date(node)
+    barcode = _xml_text(node, "barcode", "upc", "ean")
+    isbn = _xml_text(node, "isbn")
+    country = _xml_text(node, "country")
+    language = _xml_text(node, "language")
+    imprint = _xml_text(node, "imprint")
+    cover_price = _xml_text(node, "coverprice", "price")
+    quantity = _parse_quantity(_xml_text(node, "quantity") or "1")
+    box = _xml_text(node, "storagebox", "box")
+    grade = _xml_text(node, "grade", "mygrade")
+
+    item_hash = _xml_text(node, "hash")
+    bp_comic_id = _xml_text(node, "bpcomicid")
+    source_item_key = item_hash or (f"bp:{bp_comic_id}" if bp_comic_id else "")
+    source_series_id = _xml_text(node, "mainsection/series/bpseriesid", "series/bpseriesid", "bpseriesid")
+    story_title = _xml_text(node, "mainsection/title", "storytitle", "issuetitle")
+
+    if not series and not barcode and not isbn:
+        return None
+    return RawCollectionRow(
+        row_number=row_number,
+        series=series,
+        issue=issue_num,
+        variant_description=variant,
+        publisher=publisher,
+        cover_date=cover_date,
+        release_date=release_date,
+        format=fmt,
+        added_date=added_date,
+        barcode=barcode,
+        isbn=isbn,
+        country=country,
+        language=language,
+        imprint=imprint,
+        cover_price=cover_price,
+        quantity=quantity,
+        storage_box=box,
+        grade=grade,
+        source_item_key=source_item_key,
+        source_series_id=source_series_id,
+        story_title=story_title,
+    )
+
+
 def _parse_clz_xml(text: str) -> tuple[CollectionSourceFormat, list[RawCollectionRow], list[str]]:
     if _DTD_OR_ENTITY_RE.search(text):
         raise CollectionParseError(
             "XML DTD/DOCTYPE and ENTITY declarations are rejected for security."
         )
 
+    comic_rows: list[RawCollectionRow] = []
+    fallback_rows: list[RawCollectionRow] = []
+    saw_comic_tag = False
+    comic_idx = 0
+    issue_idx = 0
+
     try:
-        root = ET.fromstring(text)
+        stream = io.BytesIO(text.encode("utf-8"))
+        for _event, elem in ET.iterparse(stream, events=("end",)):
+            tag = elem.tag.rsplit("}", 1)[-1].lower()
+            if tag == "comic":
+                saw_comic_tag = True
+                comic_idx += 1
+                if comic_idx > MAX_COLLECTION_ITEMS:
+                    elem.clear()
+                    raise CollectionTooLargeError(
+                        f"XML collection exceeds {MAX_COLLECTION_ITEMS:,} comic item limit."
+                    )
+                row = _extract_xml_comic_row(elem, comic_idx)
+                if row is not None:
+                    comic_rows.append(row)
+                elem.clear()
+            elif tag == "issue" and not saw_comic_tag and len(elem) > 0:
+                issue_idx += 1
+                if issue_idx > MAX_COLLECTION_ITEMS:
+                    elem.clear()
+                    raise CollectionTooLargeError(
+                        f"XML collection exceeds {MAX_COLLECTION_ITEMS:,} comic item limit."
+                    )
+                row = _extract_xml_comic_row(elem, issue_idx)
+                if row is not None:
+                    fallback_rows.append(row)
+                elem.clear()
     except ET.ParseError as exc:
         raise CollectionParseError(f"Malformed XML collection: {exc}") from exc
 
-    comic_nodes = root.findall(".//comic")
-    if not comic_nodes:
-        comic_nodes = root.findall(".//issue")
-    if not comic_nodes:
+    if not saw_comic_tag and not fallback_rows:
         raise CollectionParseError("No <comic> entries found in XML collection.")
 
-    rows: list[RawCollectionRow] = []
-    for idx, node in enumerate(comic_nodes, start=1):
-        series = _xml_text(node, "mainsection/series", "series", "seriesname", "title")
-        issue_num = _xml_text(node, "issuenr", "issue", "number")
-        issue_ext = _xml_text(node, "issueext")
-        if issue_ext:
-            if not issue_num:
-                issue_num = issue_ext
-            elif not issue_num.lower().endswith(issue_ext.lower()):
-                issue_num = f"{issue_num}{issue_ext}"
-
-        variant = _xml_text(node, "variantdescription", "edition", "variant", "cover")
-        publisher = _xml_text(node, "publisher", "publishername")
-        cover_date = _xml_date(node, "coverdate")
-        release_date = _xml_date(node, "releasedate", "publicationdate")
-        fmt = _xml_text(node, "format", "binding")
-        added_date = _xml_added_date(node)
-        barcode = _xml_text(node, "barcode", "upc", "ean")
-        isbn = _xml_text(node, "isbn")
-        country = _xml_text(node, "country")
-        language = _xml_text(node, "language")
-        imprint = _xml_text(node, "imprint")
-        cover_price = _xml_text(node, "coverprice", "price")
-        quantity = _parse_quantity(_xml_text(node, "quantity") or "1")
-        box = _xml_text(node, "storagebox", "box")
-        grade = _xml_text(node, "grade", "mygrade")
-        if not series and not barcode and not isbn:
-            continue
-        rows.append(
-            RawCollectionRow(
-                row_number=idx,
-                series=series,
-                issue=issue_num,
-                variant_description=variant,
-                publisher=publisher,
-                cover_date=cover_date,
-                release_date=release_date,
-                format=fmt,
-                added_date=added_date,
-                barcode=barcode,
-                isbn=isbn,
-                country=country,
-                language=language,
-                imprint=imprint,
-                cover_price=cover_price,
-                quantity=quantity,
-                storage_box=box,
-                grade=grade,
-            )
-        )
-
+    rows = comic_rows if saw_comic_tag else fallback_rows
     if not rows:
         raise CollectionParseError("XML collection contained zero valid comic entries.")
     return CollectionSourceFormat.CLZ_XML, rows, []

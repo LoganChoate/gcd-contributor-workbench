@@ -42,6 +42,7 @@ from backend.api.main import (
     import_collection,
     import_tsv,
     ingest_dump,
+    sync_collection,
     validate_draft,
 )
 from backend.auditor.engine import run_audit_snapshot
@@ -66,6 +67,7 @@ from shared.schemas.models import (
     CollectionItemsPage,
     CollectionSourceFormat,
     CollectionSummary,
+    CollectionSyncResult,
     ExtractorProvider,
     IssueDraft,
     MatchStatus,
@@ -271,6 +273,7 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/collections",
             "/api/collections/{collection_id}",
             "/api/collections/{collection_id}/items",
+            "/api/collections/{collection_id}/sync",
             "/api/collections/{collection_id}/items/{item_id}/confirm",
             "/api/collections/{collection_id}/series/confirm",
             "/api/collections/{collection_id}/export",
@@ -565,13 +568,38 @@ class CollectionApiTests(unittest.TestCase):
 
             def fake_loader(module_path: str, symbol_name: str) -> Any:
                 if module_path == "backend.collection":
+                    def fake_query_items(
+                        _wb: Path, _cid: str, **kwargs: Any
+                    ) -> CollectionItemsPage:
+                        if kwargs.get("barcode_ready") is True:
+                            self.assertTrue(kwargs["barcode_ready"])
+                        return sample_page
+
+                    def fake_sync(
+                        _content: bytes,
+                        _filename: str,
+                        _dump_path: Path,
+                        _wb: Path,
+                        collection_id: str,
+                    ) -> CollectionSyncResult:
+                        if collection_id == "missing-col":
+                            raise CollectionNotFoundError("Collection not found")
+                        return CollectionSyncResult(
+                            summary=sample_summary,
+                            added_count=2,
+                            removed_count=1,
+                            unchanged_count=10,
+                            preserved_overrides_count=3,
+                        )
+
                     mapping = {
                         "import_collection_bytes": lambda *_a, **_kw: sample_summary,
                         "list_collections": lambda *_a, **_kw: [sample_summary],
                         "get_collection_summary": lambda *_a, **_kw: sample_summary,
-                        "query_collection_items": lambda *_a, **_kw: sample_page,
+                        "query_collection_items": fake_query_items,
                         "confirm_collection_item_match": lambda *_a, **_kw: sample_item,
                         "confirm_series_matches": fake_confirm_series,
+                        "sync_collection_bytes": fake_sync,
                         "export_collection_action_plan": lambda *_a, **_kw: (
                             "action_plan.csv",
                             "text/csv; charset=utf-8",
@@ -602,8 +630,40 @@ class CollectionApiTests(unittest.TestCase):
                 fetched = get_collection("col-123")
                 self.assertEqual(fetched.name, "My CLZ")
 
-                page = get_collection_items("col-123", match_status="exact", limit=50, offset=0)
+                page = get_collection_items(
+                    "col-123", match_status="exact", barcode_ready=True, limit=50, offset=0
+                )
                 self.assertEqual(page.total, 1)
+
+                sync_xml = _FakeUploadFile("clz.xml", b"<comicinfo/>")
+                synced = _run_coro(
+                    sync_collection("col-123", file=sync_xml)  # type: ignore[arg-type]
+                )
+                self.assertEqual(synced.added_count, 2)
+                self.assertEqual(synced.removed_count, 1)
+                self.assertEqual(synced.unchanged_count, 10)
+                self.assertEqual(synced.preserved_overrides_count, 3)
+
+                with self.assertRaises(NotFoundError) as sync_nf:
+                    _run_coro(
+                        sync_collection("missing-col", file=sync_xml)  # type: ignore[arg-type]
+                    )
+                self.assertEqual(sync_nf.exception.status_code, 404)
+
+                bad_sync_ext = _FakeUploadFile("bad.exe", b"MZ")
+                with self.assertRaises(BadRequestError) as sync_ext_err:
+                    _run_coro(
+                        sync_collection("col-123", file=bad_sync_ext)  # type: ignore[arg-type]
+                    )
+                self.assertEqual(sync_ext_err.exception.status_code, 400)
+
+                with patch.object(api_main, "_MAX_COLLECTION_BYTES", 64):
+                    big_sync = _FakeUploadFile("big.xml", b"x" * 65)
+                    with self.assertRaises(WorkbenchError) as sync_big_err:
+                        _run_coro(
+                            sync_collection("col-123", file=big_sync)  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(sync_big_err.exception.status_code, 413)
 
                 confirmed = confirm_collection_item(
                     "col-123",

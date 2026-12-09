@@ -10,6 +10,7 @@ export type {
   CollectionMatchBreakdown,
   CollectionSourceFormat,
   CollectionSummary,
+  CollectionSyncResult,
   CompletenessStatus,
   CreditEntry,
   CreditRole,
@@ -78,6 +79,7 @@ export interface CollectionItemsQuery {
   discrepancy_field?: string;
   publisher?: string;
   q?: string;
+  barcode_ready?: boolean;
   limit?: number;
   offset?: number;
 }

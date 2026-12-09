@@ -8,6 +8,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from unittest import mock
+
 from backend.auditor import run_audit_snapshot
 from backend.collection import (
     MAX_COLLECTION_BYTES,
@@ -24,6 +26,7 @@ from backend.collection import (
     list_collections,
     query_collection_items,
     sanitize_csv_cell,
+    sync_collection_bytes,
 )
 from backend.collection.aliases import resolve_publisher_candidates
 from backend.collection.normalizer import (
@@ -32,7 +35,7 @@ from backend.collection.normalizer import (
     normalize_series_title,
 )
 from backend.collection.parsers import parse_collection_bytes
-from backend.gcd_db import build_fts_sidecar
+from backend.gcd_db import build_fts_sidecar, load_issue_draft
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
 from shared.schemas.models import CollectionSourceFormat, MatchStatus, MatchTier
 
@@ -563,6 +566,240 @@ class CollectionMatchingAndStorageTests(unittest.TestCase):
             ).items[0]
             self.assertEqual(after_uxm.match_status, MatchStatus.EXACT)
             self.assertEqual(after_uxm.match_tier, MatchTier.MANUAL_OVERRIDE)
+
+    def test_streaming_xml_item_limit_and_clz_metadata_extraction(self) -> None:
+        xml_bytes = (
+            "<collectorz><comiclist>"
+            "<comic><hash>h-101</hash><bpcomicid>551</bpcomicid>"
+            "<mainsection><title>First Flight</title>"
+            "<series><bpseriesid>9910</bpseriesid><displayname>Nova</displayname></series></mainsection>"
+            "<issuenr>1</issuenr><publisher><displayname>Marvel</displayname></publisher></comic>"
+            "<comic><bpcomicid>552</bpcomicid>"
+            "<mainsection><title>Second Act</title>"
+            "<series><bpseriesid>9910</bpseriesid><displayname>Nova</displayname></series></mainsection>"
+            "<issuenr>2</issuenr><publisher><displayname>Marvel</displayname></publisher></comic>"
+            "<comic><hash>h-103</hash>"
+            "<mainsection><series><bpseriesid>9910</bpseriesid><displayname>Nova</displayname></series></mainsection>"
+            "<issuenr>3</issuenr><publisher><displayname>Marvel</displayname></publisher></comic>"
+            "</comiclist></collectorz>"
+        ).encode("utf-8")
+
+        fmt, rows, _ = parse_collection_bytes(xml_bytes, "meta.xml")
+        self.assertEqual(fmt, CollectionSourceFormat.CLZ_XML)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0].source_item_key, "h-101")
+        self.assertEqual(rows[0].source_series_id, "9910")
+        self.assertEqual(rows[0].story_title, "First Flight")
+        self.assertEqual(rows[1].source_item_key, "bp:552")
+
+        with mock.patch("backend.collection.parsers.MAX_COLLECTION_ITEMS", 2):
+            with self.assertRaises(CollectionTooLargeError):
+                parse_collection_bytes(xml_bytes, "too_many.xml")
+
+    def test_series_cohesion_cover_price_story_title_and_barcode_quick_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = _build_collection_test_gcd(tmp / "gcd.db")
+            conn = sqlite3.connect(dump_path)
+            # Ensure gcd_story_type and two competing series for cover price & story title tests
+            conn.executemany(
+                """INSERT INTO gcd_series
+                   (id, name, sort_name, year_began, year_ended, publisher_id, country_id, language_id, is_current, issue_count, deleted)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 5, 0)""",
+                [
+                    (8100, "Shadowrun", "Shadowrun", 1986, 1988, 30, 1, 1),
+                    (8101, "Shadowrun", "Shadowrun", 2018, 2020, 30, 1, 1),
+                    (8200, "Mystery Tales", "Mystery Tales", 1990, 1992, 30, 1, 1),
+                    (8201, "Mystery Tales", "Mystery Tales", 1990, 1992, 30, 1, 1),
+                    (8300, "Cosmic Guard", "Cosmic Guard", 1994, 1996, 30, 1, 1),
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO gcd_issue
+                   (id, series_id, number, publication_date, key_date, price, page_count, barcode, is_indexed, deleted)
+                   VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0, 0)""",
+                [
+                    # Price-disambiguated pair (both missing dates? keep distinct years or omitted dates)
+                    (81001, 8100, "1", "", "", "0.75 USD", ""),
+                    (81011, 8101, "1", "", "", "3.99 USD", ""),
+                    # Story-title corroborated tie pair (identical title, issue, pub, no date/price)
+                    (82001, 8200, "4", "", "", "1.50 USD", ""),
+                    (82011, 8201, "4", "", "", "1.50 USD", ""),
+                    # Series cohesion pair: #1 matched by exact 17-digit barcode, #2 matched via bpseriesid even with garbled title
+                    (83001, 8300, "1", "May 1994", "1994-05-00", "1.95 USD", "75960609999900111"),
+                    (83002, 8300, "2", "Jun 1994", "1994-06-00", "1.95 USD", ""),
+                    (83003, 8300, "3", "Jul 1994", "1994-07-00", "1.95 USD", ""),
+                ],
+            )
+            # Clear barcode on 83002? It's already "". Mark 83002 missing barcode in audit + supply barcode in CLZ -> barcode_quick_win!
+            # Also add story rows: cover story (type_id=6) on wrong issue 82001 vs interior comic story (type_id=19) on 82011!
+            conn.execute(
+                "INSERT OR IGNORE INTO gcd_story_type (id, name) VALUES (6, 'cover'), (19, 'comic story')"
+            )
+            conn.executemany(
+                "INSERT INTO gcd_story (id, issue_id, title, sequence_number, type_id, deleted) VALUES (?, ?, ?, 0, ?, 0)",
+                [
+                    (89001, 82001, "Night of the Owl", 6),  # cover story -> must be excluded
+                    (89002, 82001, "Completely Different Story", 19),
+                    (89003, 82011, "Night of the Owl", 19),  # comic story -> must corroborate 82011
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            wb_path = tmp / "workbench.db"
+            build_fts_sidecar(dump_path, wb_path)
+            run_audit_snapshot(dump_path, wb_path)
+
+            xml_bytes = (
+                "<collectorz><comiclist>"
+                # 1. Cover price selects 81001 ($0.75) over 81011 ($3.99)
+                "<comic><hash>k-price</hash><mainsection><series><displayname>Shadowrun</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Marvel</displayname></publisher><coverprice>$0.75</coverprice></comic>"
+                # 2. Story title corroborates 82011 over 82001
+                "<comic><hash>k-story</hash><mainsection><title>Night of the Owl</title>"
+                "<series><displayname>Mystery Tales</displayname></series></mainsection>"
+                "<issuenr>4</issuenr><publisher><displayname>Marvel</displayname></publisher><coverprice>1.50</coverprice></comic>"
+                # 3. Cohesion anchor (50% rule in 2-item group): barcode matches 83001 under bpseriesid 777001
+                "<comic><hash>k-anchor</hash><mainsection><series><bpseriesid>777001</bpseriesid>"
+                "<displayname>Cosmic Guard</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<coverdate><displaydate>May 1994</displaydate></coverdate><barcode>75960609999900111</barcode></comic>"
+                # 4. Cohesion beneficiary: garbled title + unrecognized barcode -> rescued by bpseriesid 777001 (1/2 = 50% + barcode_isbn anchor)!
+                # Also has CLZ barcode while GCD 83002 lacks barcode -> becomes barcode_quick_win=True!
+                "<comic><hash>k-rescued</hash><mainsection><series><bpseriesid>777001</bpseriesid>"
+                "<displayname>Kozmic Gard Unlisted Title</displayname></series></mainsection>"
+                "<issuenr>2</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<coverdate><displaydate>Jun 1994</displaydate></coverdate><barcode>75960609999900211</barcode></comic>"
+                # 5. Cohesion date-divergence guard (>=2 votes in bpseriesid 777002, yet 2022 is >= 3 yrs off 1994 -> must NOT promote)
+                "<comic><hash>k-anchor2a</hash><mainsection><series><bpseriesid>777002</bpseriesid>"
+                "<displayname>Cosmic Guard</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<edition><displayname>Newsstand</displayname></edition>"
+                "<coverdate><displaydate>May 1994</displaydate></coverdate></comic>"
+                "<comic><hash>k-anchor2b</hash><mainsection><series><bpseriesid>777002</bpseriesid>"
+                "<displayname>Cosmic Guard</displayname></series></mainsection>"
+                "<issuenr>2</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<coverdate><displaydate>Jun 1994</displaydate></coverdate></comic>"
+                "<comic><hash>k-diverged</hash><mainsection><series><bpseriesid>777002</bpseriesid>"
+                "<displayname>Kozmic Gard Unlisted Title</displayname></series></mainsection>"
+                "<issuenr>3</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<coverdate><displaydate>Jul 2022</displaydate></coverdate></comic>"
+                "</comiclist></collectorz>"
+            ).encode("utf-8")
+
+            summary = import_collection_bytes(xml_bytes, "enrichment.xml", dump_path, wb_path)
+            items = {
+                it.source_item_key: it
+                for it in query_collection_items(wb_path, summary.collection_id, limit=50).items
+            }
+
+            price_item = items["k-price"]
+            self.assertEqual(price_item.gcd_issue_id, 81001)
+            self.assertIn("cover price matched", price_item.match_reasons)
+
+            story_item = items["k-story"]
+            self.assertEqual(story_item.gcd_issue_id, 82011)
+            self.assertEqual(story_item.story_title_raw, "Night of the Owl")
+            self.assertIn("story title corroborated", story_item.match_reasons)
+
+            rescued = items["k-rescued"]
+            self.assertEqual(rescued.gcd_issue_id, 83002)
+            self.assertEqual(rescued.match_status, MatchStatus.EXACT)
+            self.assertGreaterEqual(rescued.match_confidence, 0.92)
+            self.assertIn("series cohesion consensus (bpseriesid)", rescued.match_reasons)
+            self.assertTrue(rescued.barcode_quick_win)
+
+            diverged_item = items["k-diverged"]
+            self.assertNotEqual(diverged_item.match_status, MatchStatus.EXACT)
+
+            # Verify barcode_quick_win_count and barcode_ready=True filter
+            self.assertGreaterEqual(summary.gap_breakdown.barcode_quick_win_count, 1)
+            qw_page = query_collection_items(
+                wb_path, summary.collection_id, barcode_ready=True, limit=50
+            )
+            self.assertIn("k-rescued", {it.source_item_key for it in qw_page.items})
+            self.assertTrue(all(it.barcode_quick_win for it in qw_page.items))
+
+            # Comic-in-hand compliance: load_issue_draft never copies CLZ barcode or story title
+            draft = load_issue_draft(dump_path, 83002)
+            self.assertEqual(draft.barcode, "")
+            self.assertNotIn("75960609999900211", draft.model_dump_json())
+
+    def test_sync_collection_preserves_manual_overrides_and_computes_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = _build_collection_test_gcd(tmp / "gcd.db")
+            wb_path = tmp / "workbench.db"
+            build_fts_sidecar(dump_path, wb_path)
+            run_audit_snapshot(dump_path, wb_path)
+
+            initial_xml = (
+                "<collectorz><comiclist>"
+                "<comic><hash>h-stay</hash><mainsection><series><displayname>Avengers</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<coverdate><displaydate>Sep 1963</displaydate></coverdate></comic>"
+                "<comic><hash>h-override</hash><mainsection><series><displayname>Totally Unknown Alias</displayname></series></mainsection>"
+                "<issuenr>51</issuenr><publisher><displayname>Marvel</displayname></publisher></comic>"
+                "<comic><hash>h-remove</hash><mainsection><series><displayname>Death's Head II</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<coverdate><displaydate>Dec 1992</displaydate></coverdate></comic>"
+                "</comiclist></collectorz>"
+            ).encode("utf-8")
+
+            summary = import_collection_bytes(
+                initial_xml, "v1.xml", dump_path, wb_path, name="Sync Box"
+            )
+            items_v1 = {
+                it.source_item_key: it
+                for it in query_collection_items(wb_path, summary.collection_id, limit=50).items
+            }
+            ov_target = items_v1["h-override"]
+            self.assertEqual(ov_target.match_status, MatchStatus.UNMATCHED)
+            confirm_collection_item_match(
+                wb_path, dump_path, summary.collection_id, ov_target.item_id, 30012
+            )
+
+            updated_xml = (
+                "<collectorz><comiclist>"
+                "<comic><hash>h-stay</hash><mainsection><series><displayname>Avengers</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<coverdate><displaydate>Sep 1963</displaydate></coverdate></comic>"
+                "<comic><hash>h-override</hash><mainsection><series><displayname>Totally Unknown Alias</displayname></series></mainsection>"
+                "<issuenr>51</issuenr><publisher><displayname>Marvel</displayname></publisher></comic>"
+                "<comic><hash>h-added</hash><mainsection><series><displayname>X-Force Annual</displayname></series></mainsection>"
+                "<issuenr>1997</issuenr><publisher><displayname>Marvel</displayname></publisher>"
+                "<coverdate><displaydate>1997</displaydate></coverdate></comic>"
+                "</comiclist></collectorz>"
+            ).encode("utf-8")
+
+            sync_res = sync_collection_bytes(
+                updated_xml, "v2.xml", dump_path, wb_path, summary.collection_id
+            )
+            self.assertEqual(sync_res.summary.collection_id, summary.collection_id)
+            self.assertEqual(sync_res.summary.name, "Sync Box")
+            self.assertEqual(sync_res.summary.filename, "v2.xml")
+            self.assertEqual(sync_res.unchanged_count, 2)
+            self.assertEqual(sync_res.added_count, 1)
+            self.assertEqual(sync_res.removed_count, 1)
+            self.assertEqual(sync_res.preserved_overrides_count, 1)
+
+            items_v2 = {
+                it.source_item_key: it
+                for it in query_collection_items(wb_path, summary.collection_id, limit=50).items
+            }
+            restored = items_v2["h-override"]
+            self.assertEqual(restored.match_status, MatchStatus.EXACT)
+            self.assertEqual(restored.match_tier, MatchTier.MANUAL_OVERRIDE)
+            self.assertEqual(restored.match_confidence, 1.0)
+            self.assertEqual(restored.gcd_issue_id, 30012)
+            self.assertNotIn("h-remove", items_v2)
+            self.assertEqual(items_v2["h-added"].gcd_issue_id, 40001)
+
+            with self.assertRaises(CollectionNotFoundError):
+                sync_collection_bytes(
+                    updated_xml, "v2.xml", dump_path, wb_path, "missing-col-id"
+                )
 
 
 if __name__ == "__main__":

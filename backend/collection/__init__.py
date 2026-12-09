@@ -17,6 +17,7 @@ from backend.collection.storage import (
     import_collection_bytes,
     list_collections,
     query_collection_items,
+    sync_collection_bytes,
 )
 
 __all__ = [
@@ -28,6 +29,7 @@ __all__ = [
     "MAX_COLLECTION_BYTES",
     "sanitize_csv_cell",
     "import_collection_bytes",
+    "sync_collection_bytes",
     "list_collections",
     "get_collection_summary",
     "query_collection_items",

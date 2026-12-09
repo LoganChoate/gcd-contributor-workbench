@@ -9,6 +9,7 @@ import type {
   CollectionItemsPage,
   CollectionItemsQuery,
   CollectionSummary,
+  CollectionSyncResult,
   DumpStatusResponse,
   ExtractionResult,
   ExtractorProvider,
@@ -269,6 +270,22 @@ export const apiClient = {
     });
   },
 
+  syncCollection(
+    collectionId: string,
+    file: File,
+  ): Promise<CollectionSyncResult> {
+    const form = new FormData();
+    form.append("file", file);
+    return requestJson<CollectionSyncResult>(
+      `/collections/${encodeURIComponent(collectionId)}/sync`,
+      {
+        method: "POST",
+        body: form,
+        timeoutMs: 120000,
+      },
+    );
+  },
+
   listCollections(): Promise<CollectionSummary[]> {
     return requestJson<CollectionSummary[]>("/collections");
   },
@@ -292,6 +309,9 @@ export const apiClient = {
     }
     if (params.publisher) query.set("publisher", params.publisher);
     if (params.q) query.set("q", params.q);
+    if (params.barcode_ready !== undefined) {
+      query.set("barcode_ready", params.barcode_ready ? "true" : "false");
+    }
     query.set("limit", String(params.limit ?? 50));
     query.set("offset", String(params.offset ?? 0));
     return requestJson<CollectionItemsPage>(

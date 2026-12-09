@@ -39,6 +39,7 @@ from shared.schemas.models import (
     CollectionItemRecord,
     CollectionItemsPage,
     CollectionSummary,
+    CollectionSyncResult,
     ExtractionResult,
     ExtractorProvider,
     ForumVerificationRequest,
@@ -638,13 +639,11 @@ def _call_collection(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         raise
 
 
-@app.post("/api/collections/import", response_model=CollectionSummary)
-async def import_collection(
-    file: UploadFile = File(...),
-    name: Annotated[str | None, Form()] = None,
-    ephemeral: Annotated[bool, Form()] = False,
-) -> CollectionSummary:
-    cfg = _active_settings()
+async def _validate_and_read_collection_upload(
+    file: UploadFile,
+    cfg: Settings,
+) -> tuple[str, bytes, Path]:
+    """Validate extension, loaded GCD dump, and 50 MB bounded payload for collection uploads."""
     safe_name = Path(file.filename or "").name
     ext = Path(safe_name).suffix.lower()
     if not safe_name or ext not in _ALLOWED_COLLECTION_EXTENSIONS:
@@ -668,7 +667,19 @@ async def import_collection(
             code="COLLECTION_TOO_LARGE",
             message="Collection file exceeds the 50 MB upload limit.",
         )
+    return safe_name, content, dump_path
 
+
+@app.post("/api/collections/import", response_model=CollectionSummary)
+async def import_collection(
+    file: UploadFile = File(...),
+    name: Annotated[str | None, Form()] = None,
+    ephemeral: Annotated[bool, Form()] = False,
+) -> CollectionSummary:
+    cfg = _active_settings()
+    safe_name, content, dump_path = await _validate_and_read_collection_upload(
+        file, cfg
+    )
     import_fn = _load_symbol("backend.collection", "import_collection_bytes")
     return _call_collection(
         import_fn,
@@ -678,6 +689,26 @@ async def import_collection(
         cfg.workbench_db_path,
         name=name or None,
         ephemeral=ephemeral,
+    )
+
+
+@app.post("/api/collections/{collection_id}/sync", response_model=CollectionSyncResult)
+async def sync_collection(
+    collection_id: str,
+    file: UploadFile = File(...),
+) -> CollectionSyncResult:
+    cfg = _active_settings()
+    safe_name, content, dump_path = await _validate_and_read_collection_upload(
+        file, cfg
+    )
+    sync_fn = _load_symbol("backend.collection", "sync_collection_bytes")
+    return _call_collection(
+        sync_fn,
+        content,
+        safe_name,
+        dump_path,
+        cfg.workbench_db_path,
+        collection_id,
     )
 
 
@@ -703,24 +734,34 @@ def get_collection_items(
     effort: Annotated[str | None, Query()] = None,
     discrepancy_field: Annotated[str | None, Query()] = None,
     publisher: Annotated[str | None, Query()] = None,
+    barcode_ready: Annotated[bool | None, Query()] = None,
     q: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> CollectionItemsPage:
     cfg = _active_settings()
     query_fn = _load_symbol("backend.collection", "query_collection_items")
+    kwargs: dict[str, Any] = {
+        "match_status": match_status or None,
+        "priority_mode": priority_mode or None,
+        "effort": effort or None,
+        "discrepancy_field": discrepancy_field or None,
+        "publisher": publisher or None,
+        "q": q or None,
+        "limit": limit,
+        "offset": offset,
+    }
+    sig = inspect.signature(query_fn)
+    if "barcode_ready" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        kwargs["barcode_ready"] = barcode_ready
+
     return _call_collection(
         query_fn,
         cfg.workbench_db_path,
         collection_id,
-        match_status=match_status or None,
-        priority_mode=priority_mode or None,
-        effort=effort or None,
-        discrepancy_field=discrepancy_field or None,
-        publisher=publisher or None,
-        q=q or None,
-        limit=limit,
-        offset=offset,
+        **kwargs,
     )
 
 

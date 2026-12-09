@@ -436,6 +436,7 @@ class NormalizedCollectionItem:
     barcode_prefix: str = ""
     barcode_variants: list[str] = field(default_factory=list)
     isbn_clean: str = ""
+    source_item_key: str = ""
 
 
 def normalize_and_deduplicate_rows(
@@ -493,6 +494,11 @@ def normalize_and_deduplicate_rows(
         if qty > 1:
             duplicate_copies += qty - 1
 
+        norm_source_key = (
+            r.source_item_key.strip()
+            or f"norm:{s_info.folded_key}|{r.issue.strip().lower()}|{r.variant_description.strip().lower()}|{norm_pub.lower()}|{date_key}"
+        )
+
         item = NormalizedCollectionItem(
             item_id=str(uuid.uuid4()),
             source_rows=[r.row_number],
@@ -510,6 +516,7 @@ def normalize_and_deduplicate_rows(
             barcode_prefix=bc_prefix,
             barcode_variants=bc_variants,
             isbn_clean=isbn_clean,
+            source_item_key=norm_source_key,
         )
         by_key[dedup_key] = item
         ordered.append(item)

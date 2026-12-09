@@ -427,6 +427,9 @@ class CollectionItemRecord(BaseModel):
     copy_count: int = Field(default=1, ge=1)
 
     # Raw imported fields
+    source_item_key: str = ""
+    source_series_id: str = ""
+    story_title_raw: str = ""
     series_raw: str = ""
     issue_raw: str = ""
     variant_description: str = ""
@@ -482,6 +485,7 @@ class CollectionItemRecord(BaseModel):
     series_total_issues: int | None = Field(default=None, ge=0)
     rationale: str = ""
     comics_org_url: str = ""
+    barcode_quick_win: bool = False
 
 
 class CollectionMatchBreakdown(BaseModel):
@@ -506,6 +510,7 @@ class CollectionGapBreakdown(BaseModel):
     backlog_actionable: int = Field(default=0, ge=0)
     precision_actionable: int = Field(default=0, ge=0)
     quick_win_count: int = Field(default=0, ge=0)
+    barcode_quick_win_count: int = Field(default=0, ge=0)
     missing_barcode_count: int = Field(default=0, ge=0)
     unlinked_creators_count: int = Field(default=0, ge=0)
     missing_page_count: int = Field(default=0, ge=0)
@@ -549,6 +554,14 @@ class CollectionConfirmSeriesResponse(BaseModel):
     collection_id: str
     series_raw: str
     confirmed_count: int = Field(default=0, ge=0)
+
+
+class CollectionSyncResult(BaseModel):
+    summary: CollectionSummary
+    added_count: int = Field(default=0, ge=0)
+    removed_count: int = Field(default=0, ge=0)
+    unchanged_count: int = Field(default=0, ge=0)
+    preserved_overrides_count: int = Field(default=0, ge=0)
 
 
 class CollectionItemsPage(BaseModel):

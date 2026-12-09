@@ -16,7 +16,11 @@ from backend.collection.exceptions import (
     CollectionNotFoundError,
     UnsupportedFormatError,
 )
-from backend.collection.matcher import build_manual_override_record, match_collection_items
+from backend.collection.matcher import (
+    build_manual_override_record,
+    build_manual_override_records_batch,
+    match_collection_items,
+)
 from backend.collection.normalizer import normalize_and_deduplicate_rows
 from backend.collection.parsers import parse_collection_bytes, sanitize_csv_cell
 from backend.gcd_db.connection import list_tables, open_workbench_db, validate_safe_path
@@ -28,6 +32,7 @@ from shared.schemas.models import (
     CollectionMatchBreakdown,
     CollectionSourceFormat,
     CollectionSummary,
+    CollectionSyncResult,
     CompletenessStatus,
     EffortTier,
     GapCategory,
@@ -60,6 +65,7 @@ CREATE TABLE IF NOT EXISTS collection_items (
     search_text TEXT NOT NULL,
     discrepancy_fields_json TEXT NOT NULL,
     record_json TEXT NOT NULL,
+    barcode_quick_win INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (collection_id, item_id)
 );
 
@@ -74,6 +80,17 @@ CREATE INDEX IF NOT EXISTS idx_col_items_mode
 
 def _ensure_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA_SQL)
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(collection_items)").fetchall()}
+    if "barcode_quick_win" not in cols:
+        conn.execute(
+            "ALTER TABLE collection_items ADD COLUMN barcode_quick_win INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_col_items_barcode_qw
+            ON collection_items (collection_id, barcode_quick_win, impact_score DESC)
+        """
+    )
 
 
 def purge_expired_collections(wb_conn: sqlite3.Connection) -> int:
@@ -158,6 +175,7 @@ def _compute_summary(
         missing_page_count=sum(
             1 for r in matched_recs if GapCategory.MISSING_PAGE_COUNT in r.missing_categories
         ),
+        barcode_quick_win_count=sum(1 for r in matched_recs if r.barcode_quick_win),
     )
 
     disc_counts: Counter[str] = Counter()
@@ -232,6 +250,7 @@ def _item_row_tuple(r: CollectionItemRecord) -> tuple[object, ...]:
         search_blob,
         disc_fields,
         r.model_dump_json(),
+        1 if r.barcode_quick_win else 0,
     )
 
 
@@ -307,15 +326,214 @@ def import_collection_bytes(
                 INSERT INTO collection_items (
                     item_id, collection_id, gcd_issue_id, match_status,
                     match_tier, priority_mode, effort_tier, impact_score,
-                    publisher_name, search_text, discrepancy_fields_json, record_json
+                    publisher_name, search_text, discrepancy_fields_json, record_json,
+                    barcode_quick_win
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [_item_row_tuple(r) for r in records],
             )
         return summary
     except sqlite3.Error as exc:
         raise CollectionError(f"Failed to save collection: {exc}") from exc
+    finally:
+        wb_conn.close()
+
+
+def _record_fallback_tuple(r: CollectionItemRecord) -> tuple[str, str, str, str, str]:
+    return (
+        r.series_raw.strip().lower(),
+        r.issue_raw.strip().lower(),
+        r.variant_description.strip().lower(),
+        r.publisher_raw.strip().lower(),
+        (r.cover_date_raw or r.release_date_raw).strip().lower(),
+    )
+
+
+def _record_override_tuple(r: CollectionItemRecord) -> tuple[str, str, str, str]:
+    return (
+        r.series_raw.strip().lower(),
+        r.issue_raw.strip().lower(),
+        r.variant_description.strip().lower(),
+        r.publisher_raw.strip().lower(),
+    )
+
+
+def sync_collection_bytes(
+    content: bytes,
+    filename: str,
+    dump_path: Path | str,
+    workbench_db_path: Path | str,
+    collection_id: str,
+    *,
+    base_dir: Path | str | None = None,
+) -> CollectionSyncResult:
+    """Re-import an updated collection file under an existing collection_id, preserving MANUAL_OVERRIDE items."""
+    resolved_dump = validate_safe_path(dump_path, base_dir=base_dir, must_exist=True)
+    resolved_wb = validate_safe_path(workbench_db_path, base_dir=base_dir, must_exist=False)
+    if not resolved_wb.is_file():
+        raise CollectionNotFoundError(f"Collection '{collection_id}' not found.")
+
+    wb_conn = open_workbench_db(resolved_wb, base_dir=base_dir, create_parents=False)
+    try:
+        tables = list_tables(wb_conn)
+        if "collections" not in tables or "collection_items" not in tables:
+            raise CollectionNotFoundError(f"Collection '{collection_id}' not found.")
+        with wb_conn:
+            purge_expired_collections(wb_conn)
+        col_row = wb_conn.execute(
+            "SELECT ephemeral, summary_json FROM collections WHERE collection_id = ?",
+            (collection_id,),
+        ).fetchone()
+        if col_row is None:
+            raise CollectionNotFoundError(f"Collection '{collection_id}' not found.")
+        old_summary = CollectionSummary.model_validate_json(str(col_row["summary_json"]))
+        ephemeral_flag = bool(col_row["ephemeral"])
+        old_item_rows = wb_conn.execute(
+            "SELECT record_json FROM collection_items WHERE collection_id = ? ORDER BY rowid ASC",
+            (collection_id,),
+        ).fetchall()
+        old_records = [
+            CollectionItemRecord.model_validate_json(str(r["record_json"]))
+            for r in old_item_rows
+        ]
+    except sqlite3.Error as exc:
+        raise CollectionError(f"Failed to load existing collection '{collection_id}': {exc}") from exc
+    finally:
+        wb_conn.close()
+
+    override_by_source_key: dict[str, int] = {}
+    override_by_fallback: dict[tuple[str, str, str, str], int] = {}
+    old_by_source_key: dict[str, list[int]] = {}
+    old_by_fallback: dict[tuple[str, str, str, str, str], list[int]] = {}
+
+    for old_idx, rec in enumerate(old_records):
+        if rec.source_item_key:
+            old_by_source_key.setdefault(rec.source_item_key, []).append(old_idx)
+        old_by_fallback.setdefault(_record_fallback_tuple(rec), []).append(old_idx)
+        if rec.match_tier == MatchTier.MANUAL_OVERRIDE and rec.gcd_issue_id is not None:
+            if rec.source_item_key:
+                override_by_source_key[rec.source_item_key] = rec.gcd_issue_id
+            override_by_fallback[_record_override_tuple(rec)] = rec.gcd_issue_id
+
+    source_fmt, raw_rows, warnings = parse_collection_bytes(content, filename)
+    normalized_items, duplicate_copies = normalize_and_deduplicate_rows(raw_rows)
+    new_records = match_collection_items(
+        normalized_items,
+        collection_id=collection_id,
+        dump_path=resolved_dump,
+        workbench_db_path=resolved_wb if resolved_wb.is_file() else None,
+    )
+
+    # Restore MANUAL_OVERRIDE mappings from prior snapshot
+    overrides_to_apply: list[tuple[int, CollectionItemRecord, int]] = []
+    for pos, rec in enumerate(new_records):
+        target_gid = override_by_source_key.get(rec.source_item_key)
+        if target_gid is None:
+            target_gid = override_by_fallback.get(_record_override_tuple(rec))
+        if target_gid is not None:
+            overrides_to_apply.append((pos, rec, target_gid))
+
+    preserved_overrides_count = 0
+    if overrides_to_apply:
+        applied_map = build_manual_override_records_batch(
+            overrides_to_apply,
+            resolved_dump,
+            resolved_wb if resolved_wb.is_file() else None,
+        )
+        for pos, restored_rec in applied_map.items():
+            new_records[pos] = restored_rec
+            preserved_overrides_count += 1
+
+    # Compute stable 1-to-1 diff counts across old vs new snapshot
+    matched_old_indices: set[int] = set()
+    matched_new_indices: set[int] = set()
+    for pos, rec in enumerate(new_records):
+        if not rec.source_item_key:
+            continue
+        candidates = old_by_source_key.get(rec.source_item_key, [])
+        for old_idx in candidates:
+            if old_idx not in matched_old_indices:
+                matched_old_indices.add(old_idx)
+                matched_new_indices.add(pos)
+                break
+
+    for pos, rec in enumerate(new_records):
+        if pos in matched_new_indices:
+            continue
+        fb_cands = old_by_fallback.get(_record_fallback_tuple(rec), [])
+        for old_idx in fb_cands:
+            if old_idx not in matched_old_indices:
+                matched_old_indices.add(old_idx)
+                matched_new_indices.add(pos)
+                break
+
+    unchanged_count = len(matched_new_indices)
+    added_count = len(new_records) - unchanged_count
+    removed_count = len(old_records) - unchanged_count
+
+    new_summary = _compute_summary(
+        collection_id=collection_id,
+        name=old_summary.name,
+        filename=Path(filename).name,
+        source_format=source_fmt,
+        ephemeral=ephemeral_flag,
+        created_at=old_summary.created_at,
+        expires_at=old_summary.expires_at,
+        total_rows=len(raw_rows),
+        duplicate_copies=duplicate_copies,
+        warnings=warnings,
+        records=new_records,
+    )
+
+    wb_conn = open_workbench_db(resolved_wb, base_dir=base_dir, create_parents=False)
+    try:
+        with wb_conn:
+            _ensure_tables(wb_conn)
+            exists_row = wb_conn.execute(
+                "SELECT 1 FROM collections WHERE collection_id = ?",
+                (collection_id,),
+            ).fetchone()
+            if exists_row is None:
+                raise CollectionNotFoundError(f"Collection '{collection_id}' not found.")
+            wb_conn.execute(
+                "DELETE FROM collection_items WHERE collection_id = ?",
+                (collection_id,),
+            )
+            wb_conn.executemany(
+                """
+                INSERT INTO collection_items (
+                    item_id, collection_id, gcd_issue_id, match_status,
+                    match_tier, priority_mode, effort_tier, impact_score,
+                    publisher_name, search_text, discrepancy_fields_json, record_json,
+                    barcode_quick_win
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [_item_row_tuple(r) for r in new_records],
+            )
+            wb_conn.execute(
+                """
+                UPDATE collections
+                SET filename = ?, source_format = ?, summary_json = ?
+                WHERE collection_id = ?
+                """,
+                (
+                    Path(filename).name,
+                    source_fmt.value,
+                    new_summary.model_dump_json(),
+                    collection_id,
+                ),
+            )
+        return CollectionSyncResult(
+            summary=new_summary,
+            added_count=added_count,
+            removed_count=removed_count,
+            unchanged_count=unchanged_count,
+            preserved_overrides_count=preserved_overrides_count,
+        )
+    except sqlite3.Error as exc:
+        raise CollectionError(f"Failed to sync collection '{collection_id}': {exc}") from exc
     finally:
         wb_conn.close()
 
@@ -385,6 +603,7 @@ def query_collection_items(
     effort: str | None = None,
     discrepancy_field: str | None = None,
     publisher: str | None = None,
+    barcode_ready: bool | None = None,
     q: str | None = None,
     limit: int = 50,
     offset: int = 0,
@@ -445,12 +664,42 @@ def query_collection_items(
             where_clauses.append("LOWER(publisher_name) LIKE ? ESCAPE '\\'")
             params.append(f"%{esc}%")
 
+        has_barcode_qw_col = "barcode_quick_win" in {
+            str(r[1]) for r in wb_conn.execute("PRAGMA table_info(collection_items)").fetchall()
+        }
+        if barcode_ready is not None and has_barcode_qw_col:
+            where_clauses.append("barcode_quick_win = ?")
+            params.append(1 if barcode_ready else 0)
+
         if q and q.strip():
             esc_q = q.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where_clauses.append("search_text LIKE ? ESCAPE '\\'")
             params.append(f"%{esc_q}%")
 
         where_sql = " AND ".join(where_clauses)
+        if barcode_ready is not None and not has_barcode_qw_col:
+            all_rows = wb_conn.execute(
+                f"""
+                SELECT record_json
+                FROM collection_items
+                WHERE {where_sql}
+                ORDER BY COALESCE(impact_score, -1.0) DESC, rowid ASC
+                """,
+                params,
+            ).fetchall()
+            filtered = [
+                rec
+                for rec in (CollectionItemRecord.model_validate_json(str(r["record_json"])) for r in all_rows)
+                if rec.barcode_quick_win == barcode_ready
+            ]
+            return CollectionItemsPage(
+                collection_id=collection_id,
+                total=len(filtered),
+                limit=clamped_limit,
+                offset=offset,
+                items=filtered[offset : offset + clamped_limit],
+            )
+
         total = int(
             wb_conn.execute(
                 f"SELECT COUNT(*) FROM collection_items WHERE {where_sql}",
@@ -538,7 +787,8 @@ def confirm_collection_item_match(
                 SET gcd_issue_id = ?, match_status = ?, match_tier = ?,
                     priority_mode = ?, effort_tier = ?, impact_score = ?,
                     publisher_name = ?, search_text = ?,
-                    discrepancy_fields_json = ?, record_json = ?
+                    discrepancy_fields_json = ?, record_json = ?,
+                    barcode_quick_win = ?
                 WHERE collection_id = ? AND item_id = ?
                 """,
                 (
@@ -552,6 +802,7 @@ def confirm_collection_item_match(
                     row_tup[9],
                     row_tup[10],
                     row_tup[11],
+                    row_tup[12],
                     collection_id,
                     item_id,
                 ),

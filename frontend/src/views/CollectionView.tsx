@@ -76,9 +76,11 @@ export function CollectionView({
   const [customName, setCustomName] = useState("");
   const [ephemeral, setEphemeral] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const syncInputRef = useRef<HTMLInputElement | null>(null);
 
   // Filters & pagination
   const [matchStatusFilter, setMatchStatusFilter] = useState("");
@@ -86,6 +88,7 @@ export function CollectionView({
   const [effortFilter, setEffortFilter] = useState("");
   const [discrepancyFilter, setDiscrepancyFilter] = useState("");
   const [publisherFilter, setPublisherFilter] = useState("");
+  const [barcodeReadyFilter, setBarcodeReadyFilter] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [pageOffset, setPageOffset] = useState(0);
   const pageLimit = 50;
@@ -181,6 +184,9 @@ export function CollectionView({
           const hay = `${item.series_raw} ${item.issue_raw} ${item.gcd_series_name} ${item.gcd_publisher_name} ${item.storage_box}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
+        if (barcodeReadyFilter && !item.barcode_quick_win) {
+          return false;
+        }
         return true;
       });
       setTotalItems(filtered.length);
@@ -197,6 +203,7 @@ export function CollectionView({
         discrepancy_field: discrepancyFilter || undefined,
         publisher: publisherFilter || undefined,
         q: searchQuery.trim() || undefined,
+        barcode_ready: barcodeReadyFilter ? true : undefined,
         limit: pageLimit,
         offset: pageOffset,
       });
@@ -217,6 +224,7 @@ export function CollectionView({
     effortFilter,
     discrepancyFilter,
     publisherFilter,
+    barcodeReadyFilter,
     searchQuery,
     pageOffset,
   ]);
@@ -251,6 +259,42 @@ export function CollectionView({
       setUploading(false);
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
+      }
+    }
+  };
+
+  const handleSyncFile = async (file: File | undefined) => {
+    if (!file || !activeCollection) return;
+    if (offlinePreview) {
+      setActionBanner("Sync / Update is disabled in Offline Preview mode.");
+      return;
+    }
+    setUploadError(null);
+    setActionBanner(null);
+    setSyncing(true);
+    try {
+      const res = await apiClient.syncCollection(
+        activeCollection.collection_id,
+        file,
+      );
+      setPageOffset(0);
+      await Promise.all([
+        loadCollectionsList(res.summary.collection_id),
+        loadItems(),
+      ]);
+      setActionBanner(
+        `Synced "${res.summary.name}": +${res.added_count} added, -${res.removed_count} removed, ${res.unchanged_count} unchanged, ${res.preserved_overrides_count} manual overrides preserved.`,
+      );
+    } catch (err) {
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : "Collection sync failed. Verify file format and size (max 50 MB).",
+      );
+    } finally {
+      setSyncing(false);
+      if (syncInputRef.current) {
+        syncInputRef.current.value = "";
       }
     }
   };
@@ -366,6 +410,7 @@ export function CollectionView({
     setEffortFilter("");
     setDiscrepancyFilter("");
     setPublisherFilter("");
+    setBarcodeReadyFilter(false);
     setSearchQuery("");
     setPageOffset(0);
   };
@@ -376,6 +421,7 @@ export function CollectionView({
       effortFilter ||
       discrepancyFilter ||
       publisherFilter ||
+      barcodeReadyFilter ||
       searchQuery.trim(),
   );
 
@@ -426,6 +472,21 @@ export function CollectionView({
 
               {activeCollection && !offlinePreview && (
                 <>
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => syncInputRef.current?.click()}
+                    className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    {syncing ? "Syncing..." : "Sync / Update File"}
+                  </button>
+                  <input
+                    ref={syncInputRef}
+                    type="file"
+                    accept=".xml,.csv,.tsv,.txt"
+                    className="sr-only"
+                    onChange={(e) => void handleSyncFile(e.target.files?.[0])}
+                  />
                   <a
                     href={apiClient.getCollectionExportUrl(
                       activeCollection.collection_id,
@@ -549,7 +610,7 @@ export function CollectionView({
           {/* Shelf-vs-GCD Scorecard */}
           <section
             aria-label="Collection Parity Scorecard"
-            className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+            className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6"
           >
             <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
               <div className="text-xs font-medium text-slate-500">
@@ -603,7 +664,7 @@ export function CollectionView({
               </div>
             </div>
 
-            <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:col-span-1">
+            <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
               <div className="text-xs font-medium text-slate-500">
                 Quick Wins (&lt;2 min)
               </div>
@@ -614,7 +675,49 @@ export function CollectionView({
                 {activeCollection.gap_breakdown.missing_page_count.toLocaleString()} missing pages
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setBarcodeReadyFilter((prev) => !prev);
+                setPageOffset(0);
+              }}
+              className={`rounded-xl border p-4 text-left shadow-xs transition ${
+                barcodeReadyFilter
+                  ? "border-amber-500 bg-amber-50 ring-2 ring-amber-400"
+                  : "border-slate-200 bg-white hover:border-amber-300 hover:bg-amber-50/40"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-xs font-medium text-slate-600">
+                <span>Barcode-Ready (In-Hand)</span>
+                {barcodeReadyFilter && (
+                  <span className="rounded bg-slate-900 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                    Active
+                  </span>
+                )}
+              </div>
+              <div className="mt-1 text-2xl font-bold text-amber-700 tabular-nums">
+                {(
+                  activeCollection.gap_breakdown.barcode_quick_win_count ?? 0
+                ).toLocaleString()}
+              </div>
+              <div className="mt-1 text-[11px] text-slate-500">
+                Click to filter missing GCD UPC/ISBN
+              </div>
+            </button>
           </section>
+
+          {barcodeReadyFilter && (
+            <div
+              role="note"
+              className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+            >
+              <strong>GCD Comic-in-Hand Policy Reminder:</strong> Pull your
+              physical comic to verify the printed UPC/ISBN before submitting to
+              GCD — third-party CLZ metadata is never auto-copied into GCD TSV
+              exports.
+            </div>
+          )}
 
           {/* Parity & Discrepancy Summary Strip */}
           {discrepancyEntries.length > 0 && (
@@ -809,6 +912,12 @@ export function CollectionView({
                               </span>
                             )}
 
+                            {item.barcode_quick_win && (
+                              <span className="rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                                Barcode-Ready Quick Win
+                              </span>
+                            )}
+
                             {item.copy_count > 1 && (
                               <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-800">
                                 {item.copy_count} copies
@@ -895,7 +1004,9 @@ export function CollectionView({
                             item.country_raw ||
                             item.imprint_raw ||
                             item.cover_price_raw ||
-                            item.grade) && (
+                            item.grade ||
+                            item.story_title_raw ||
+                            item.source_series_id) && (
                             <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-[11px]">
                               <span className="font-semibold text-slate-600 mr-1">
                                 Source Metadata:
@@ -930,6 +1041,22 @@ export function CollectionView({
                                   Grade: {item.grade}
                                 </span>
                               )}
+                              {item.story_title_raw && (
+                                <span className="rounded bg-white px-2 py-0.5 text-slate-800 border border-slate-200">
+                                  Story: {item.story_title_raw}
+                                </span>
+                              )}
+                              {item.source_series_id && (
+                                <span className="rounded bg-white px-2 py-0.5 font-mono text-slate-700 border border-slate-200">
+                                  CLZ Series #{item.source_series_id}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {item.barcode_quick_win && !barcodeReadyFilter && (
+                            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                              <strong>Comic-in-Hand Reminder:</strong> Pull your physical comic to verify the printed UPC/ISBN before submitting to GCD — third-party CLZ metadata is never auto-copied into GCD TSV exports.
                             </div>
                           )}
 

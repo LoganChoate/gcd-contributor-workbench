@@ -338,6 +338,9 @@ export interface CollectionItemRecord {
   collection_id: string;
   source_rows: number[];
   copy_count: number;
+  source_item_key?: string;
+  source_series_id?: string;
+  story_title_raw?: string;
   series_raw: string;
   issue_raw: string;
   variant_description: string;
@@ -387,6 +390,7 @@ export interface CollectionItemRecord {
   series_total_issues?: number | null;
   rationale: string;
   comics_org_url: string;
+  barcode_quick_win?: boolean;
 }
 
 export interface CollectionMatchBreakdown {
@@ -411,6 +415,7 @@ export interface CollectionGapBreakdown {
   backlog_actionable: number;
   precision_actionable: number;
   quick_win_count: number;
+  barcode_quick_win_count?: number;
   missing_barcode_count: number;
   unlinked_creators_count: number;
   missing_page_count: number;
@@ -450,6 +455,14 @@ export interface CollectionConfirmSeriesResponse {
   collection_id: string;
   series_raw: string;
   confirmed_count: number;
+}
+
+export interface CollectionSyncResult {
+  summary: CollectionSummary;
+  added_count: number;
+  removed_count: number;
+  unchanged_count: number;
+  preserved_overrides_count: number;
 }
 
 export interface CollectionItemsPage {
