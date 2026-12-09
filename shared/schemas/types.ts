@@ -276,3 +276,171 @@ export interface TsvExportBundle {
   encoding: "utf-8";
   validation_report: ValidationReport;
 }
+
+export type CollectionSourceFormat =
+  | "clz_csv"
+  | "clz_xml"
+  | "locg_csv"
+  | "generic_csv"
+  | "tsv"
+  | "txt";
+
+export type MatchStatus = "exact" | "likely_verify" | "ambiguous" | "unmatched";
+
+export type MatchTier =
+  | "barcode_isbn"
+  | "structured_exact"
+  | "variant_matched"
+  | "fuzzy_fts"
+  | "manual_override"
+  | "unmatched";
+
+export type DiscrepancySeverity = "info" | "warning" | "action_needed";
+
+export type ParityDiscrepancyField =
+  | "publisher"
+  | "series"
+  | "volume"
+  | "issue_number"
+  | "variant"
+  | "publication_date"
+  | "format"
+  | "barcode_isbn"
+  | "duplicate";
+
+export interface ParityDiscrepancy {
+  field: ParityDiscrepancyField;
+  collection_value: string;
+  gcd_value: string;
+  severity: DiscrepancySeverity;
+  explanation: string;
+}
+
+export interface MatchCandidate {
+  gcd_issue_id: number;
+  gcd_series_id: number;
+  publisher_name: string;
+  country_code: string;
+  series_name: string;
+  series_year_began?: number | null;
+  issue_number: string;
+  variant_name: string;
+  publication_date: string;
+  gcd_is_indexed: number;
+  confidence: number;
+  match_reasons: string[];
+  discrepancies: ParityDiscrepancy[];
+  comics_org_url: string;
+}
+
+export interface CollectionItemRecord {
+  item_id: string;
+  collection_id: string;
+  source_rows: number[];
+  copy_count: number;
+  series_raw: string;
+  issue_raw: string;
+  variant_description: string;
+  publisher_raw: string;
+  release_date_raw: string;
+  format_raw: string;
+  added_date_raw: string;
+  barcode_raw: string;
+  isbn_raw: string;
+  storage_box: string;
+  grade: string;
+  base_series: string;
+  volume_hint?: number | null;
+  year_range_hint: string;
+  base_issue_number: string;
+  variant_code: string;
+  legacy_number: string;
+  parsed_year?: number | null;
+  normalized_publisher: string;
+  match_status: MatchStatus;
+  match_tier: MatchTier;
+  match_confidence: number;
+  match_reasons: string[];
+  discrepancies: ParityDiscrepancy[];
+  candidate_matches: MatchCandidate[];
+  gcd_issue_id?: number | null;
+  gcd_series_id?: number | null;
+  gcd_publisher_name: string;
+  gcd_country_code: string;
+  gcd_series_name: string;
+  gcd_series_year_began?: number | null;
+  gcd_issue_number: string;
+  gcd_variant_name: string;
+  gcd_publication_date: string;
+  gcd_is_indexed?: number | null;
+  completeness_status?: CompletenessStatus | null;
+  priority_mode?: PriorityMode | null;
+  missing_categories: GapCategory[];
+  impact_score?: number | null;
+  effort_tier?: EffortTier | null;
+  series_completeness_pct?: number | null;
+  series_total_issues?: number | null;
+  rationale: string;
+  comics_org_url: string;
+}
+
+export interface CollectionMatchBreakdown {
+  exact_count: number;
+  likely_verify_count: number;
+  ambiguous_count: number;
+  unmatched_count: number;
+  barcode_isbn_count: number;
+  structured_exact_count: number;
+  variant_matched_count: number;
+  fuzzy_fts_count: number;
+  manual_override_count: number;
+}
+
+export interface CollectionGapBreakdown {
+  gcd_full_index_10: number;
+  gcd_partial_1_2_3: number;
+  gcd_skeleton_0: number;
+  workbench_complete: number;
+  workbench_partial: number;
+  workbench_skeleton: number;
+  backlog_actionable: number;
+  precision_actionable: number;
+  quick_win_count: number;
+  missing_barcode_count: number;
+  unlinked_creators_count: number;
+  missing_page_count: number;
+}
+
+export interface CollectionSummary {
+  collection_id: string;
+  name: string;
+  filename: string;
+  source_format: CollectionSourceFormat;
+  ephemeral: boolean;
+  created_at: string;
+  expires_at?: string | null;
+  total_rows: number;
+  unique_items: number;
+  duplicate_copies: number;
+  matched_items: number;
+  match_rate_pct: number;
+  match_breakdown: CollectionMatchBreakdown;
+  gap_breakdown: CollectionGapBreakdown;
+  discrepancy_counts: Record<string, number>;
+  publisher_counts: Record<string, number>;
+  format_counts: Record<string, number>;
+  warnings: string[];
+  top_actionable_items: CollectionItemRecord[];
+}
+
+export interface CollectionConfirmMatchRequest {
+  gcd_issue_id: number;
+}
+
+export interface CollectionItemsPage {
+  collection_id: string;
+  total: number;
+  limit: number;
+  offset: number;
+  items: CollectionItemRecord[];
+}

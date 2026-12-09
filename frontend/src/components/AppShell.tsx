@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { HealthResponse } from "../types/gcd";
 
-export type AppRoute = "dashboard" | "workbench" | "capture";
+export type AppRoute = "dashboard" | "collection" | "workbench" | "capture";
 
 interface AppShellProps {
   activeRoute: AppRoute;
@@ -15,6 +15,7 @@ interface AppShellProps {
 
 const NAV_ITEMS: Array<{ id: AppRoute; label: string; shortLabel: string }> = [
   { id: "dashboard", label: "Analytics & Queue", shortLabel: "Dashboard" },
+  { id: "collection", label: "My Collection", shortLabel: "Collection" },
   { id: "workbench", label: "Indexing Studio", shortLabel: "Workbench" },
   { id: "capture", label: "Mobile Capture", shortLabel: "Capture" },
 ];
@@ -114,7 +115,7 @@ export function AppShell({
 
       {/* Mobile bottom navigation bar */}
       <nav
-        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-3 border-t border-slate-200 bg-white md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-slate-200 bg-white md:hidden"
         aria-label="Mobile Navigation"
       >
         {NAV_ITEMS.map((item) => {

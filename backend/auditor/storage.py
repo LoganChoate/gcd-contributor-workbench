@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 from backend.auditor.exceptions import AuditError
 from backend.auditor.rules import normalize_decade_filter
@@ -175,11 +176,90 @@ def save_audit_snapshot(
                     summary.model_dump_json(),
                 ),
             )
+            _prune_targets_in_conn(wb_conn, keep_latest=1)
             return summary
     except sqlite3.Error as exc:
         raise AuditError(f"Failed to persist audit snapshot: {exc}") from exc
     finally:
         wb_conn.close()
+
+
+def _prune_targets_in_conn(
+    wb_conn: sqlite3.Connection,
+    *,
+    keep_latest: int = 1,
+) -> tuple[int, list[str]]:
+    """Delete audit_impact_targets rows for superseded snapshots while keeping audit_snapshots."""
+    tables = list_tables(wb_conn)
+    if "audit_snapshots" not in tables or "audit_impact_targets" not in tables:
+        return 0, []
+
+    if keep_latest > 0:
+        kept_rows = wb_conn.execute(
+            """
+            SELECT snapshot_id
+            FROM audit_snapshots
+            ORDER BY analyzed_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            (keep_latest,),
+        ).fetchall()
+        kept_ids = [str(r["snapshot_id"]) for r in kept_rows]
+    else:
+        kept_ids = []
+
+    if kept_ids:
+        placeholders = ", ".join("?" for _ in kept_ids)
+        cur = wb_conn.execute(
+            f"DELETE FROM audit_impact_targets WHERE snapshot_id NOT IN ({placeholders})",
+            kept_ids,
+        )
+    else:
+        cur = wb_conn.execute("DELETE FROM audit_impact_targets")
+
+    return max(0, int(cur.rowcount)), kept_ids
+
+
+def prune_old_snapshot_targets(
+    workbench_db_path: Path | str,
+    keep_latest: int = 1,
+    vacuum: bool = True,
+    base_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Prune old audit_impact_targets rows while preserving all audit_snapshots history."""
+    if keep_latest < 0:
+        raise AuditError("keep_latest must be non-negative.")
+
+    resolved = validate_safe_path(workbench_db_path, base_dir=base_dir, must_exist=False)
+    if not resolved.is_file():
+        return {
+            "deleted_rows": 0,
+            "kept_snapshot_ids": [],
+            "size_before_bytes": 0,
+            "size_after_bytes": 0,
+        }
+
+    size_before_bytes = resolved.stat().st_size
+    wb_conn = open_workbench_db(resolved, base_dir=base_dir, create_parents=False)
+    try:
+        with wb_conn:
+            deleted_rows, kept_ids = _prune_targets_in_conn(wb_conn, keep_latest=keep_latest)
+        if vacuum:
+            wb_conn.isolation_level = None
+            wb_conn.execute("VACUUM")
+            wb_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    except sqlite3.Error as exc:
+        raise AuditError(f"Failed to prune snapshot targets: {exc}") from exc
+    finally:
+        wb_conn.close()
+
+    size_after_bytes = resolved.stat().st_size
+    return {
+        "deleted_rows": deleted_rows,
+        "kept_snapshot_ids": kept_ids,
+        "size_before_bytes": size_before_bytes,
+        "size_after_bytes": size_after_bytes,
+    }
 
 
 def get_latest_snapshot(
@@ -261,6 +341,7 @@ def query_impact_targets(
     effort: str | None = None,
     mode: str | None = None,
     country: str | None = None,
+    collection_id: str | None = None,
     limit: int = 50,
     offset: int = 0,
     *,
@@ -352,6 +433,29 @@ def query_impact_targets(
             c_clean = country.strip()
             where_clauses.append("(LOWER(country_code) = LOWER(?) OR LOWER(country_name) = LOWER(?))")
             params.extend([c_clean, c_clean])
+
+        if collection_id is not None and collection_id.strip():
+            cid_clean = collection_id.strip()
+            if "collection_items" not in tables:
+                return []
+            if "collections" in tables:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                col_row = wb_conn.execute(
+                    "SELECT expires_at FROM collections WHERE collection_id = ?",
+                    (cid_clean,),
+                ).fetchone()
+                if col_row is None:
+                    return []
+                exp = col_row["expires_at"]
+                if exp is not None and str(exp) <= now_iso:
+                    return []
+            where_clauses.append(
+                "gcd_issue_id IN ("
+                "SELECT DISTINCT gcd_issue_id FROM collection_items "
+                "WHERE collection_id = ? AND gcd_issue_id IS NOT NULL"
+                ")"
+            )
+            params.append(cid_clean)
 
         params.extend([clamped_limit, offset])
         sql = f"""

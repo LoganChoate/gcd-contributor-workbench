@@ -1,0 +1,386 @@
+"""Comprehensive unit tests for backend/collection (parsers, normalizer, 4-tier matcher, storage)."""
+
+from __future__ import annotations
+
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from backend.auditor import run_audit_snapshot
+from backend.collection import (
+    MAX_COLLECTION_BYTES,
+    CollectionNotFoundError,
+    CollectionParseError,
+    CollectionTooLargeError,
+    UnsupportedFormatError,
+    confirm_collection_item_match,
+    delete_collection,
+    export_collection_action_plan,
+    get_collection_summary,
+    import_collection_bytes,
+    list_collections,
+    query_collection_items,
+    sanitize_csv_cell,
+)
+from backend.collection.aliases import resolve_publisher_candidates
+from backend.collection.normalizer import (
+    fold_series_key,
+    normalize_issue_number,
+    normalize_series_title,
+)
+from backend.collection.parsers import parse_collection_bytes
+from backend.gcd_db import build_fts_sidecar
+from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
+from shared.schemas.models import CollectionSourceFormat, MatchStatus, MatchTier
+
+
+def _build_collection_test_gcd(db_path: Path) -> Path:
+    """Create a synthetic GCD SQLite dump with variants, aliases, and multi-volume series."""
+    build_sample_gcd_sqlite(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        ALTER TABLE gcd_issue ADD COLUMN variant_of_id INTEGER;
+        ALTER TABLE gcd_issue ADD COLUMN variant_name TEXT DEFAULT '';
+        ALTER TABLE gcd_issue ADD COLUMN valid_isbn TEXT DEFAULT '';
+        ALTER TABLE gcd_series ADD COLUMN binding TEXT DEFAULT '';
+        ALTER TABLE gcd_series ADD COLUMN publication_type_id INTEGER;
+        """
+    )
+    conn.executemany(
+        "INSERT INTO gcd_publisher (id, name, country_id, year_began, deleted) VALUES (?, ?, ?, ?, 0)",
+        [
+            (30, "Marvel", 1, 1961),
+            (40, "Viz", 1, 1986),
+            (50, "白泉社 [Hakusensha]", 2, 1973),
+        ],
+    )
+    conn.executemany(
+        """INSERT INTO gcd_series
+           (id, name, sort_name, year_began, year_ended, publisher_id, country_id, language_id, is_current, issue_count, deleted)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 5, 0)""",
+        [
+            (3000, "Avengers", "Avengers", 1963, 1996, 30, 1, 1),
+            (3001, "Avengers", "Avengers", 1998, 2004, 30, 1, 1),
+            (3002, "Death's Head II", "Death's Head II", 1992, 1994, 30, 1, 1),
+            (4000, "X-Force Annual", "X-Force Annual", 1995, 1999, 30, 1, 1),
+            (5000, "Berserk Official Guidebook", "Berserk Official Guidebook", 2018, 2018, 50, 2, 2),
+        ],
+    )
+    conn.executemany(
+        """INSERT INTO gcd_issue
+           (id, series_id, number, publication_date, key_date, price, page_count, barcode, valid_isbn, variant_of_id, variant_name, is_indexed, deleted)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+        [
+            (30001, 3000, "1", "September 1963", "1963-09-00", "0.12 USD", 28.0, "", "", None, "", 10),
+            (30011, 3001, "41", "June 2001", "2001-06-00", "2.25 USD", 36.0, "", "", None, "", 10),
+            (30012, 3001, "51", "April 2002", "2002-04-00", "2.25 USD", 36.0, "", "", None, "Direct", 2),
+            (30013, 3001, "51", "April 2002", "2002-04-00", "2.25 USD", 36.0, "", "", 30012, "Cover B", 2),
+            (30021, 3002, "1", "December 1992", "1992-12-00", "1.75 USD", 36.0, "", "", None, "", 10),
+            (40001, 4000, "1997", "1997", "1997-00-00", "2.99 USD", 48.0, "", "", None, "", 0),
+            (50001, 5000, "[nn]", "2018", "2018-00-00", "14.99 USD", 192.0, "", "9781506707068", None, "", 10),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+class CollectionNormalizerAndParserTests(unittest.TestCase):
+    def test_publisher_aliases_and_copublisher_splitting(self) -> None:
+        canon, cands, imp = resolve_publisher_candidates("Marvel Comics")
+        self.assertEqual(canon, "Marvel")
+        self.assertFalse(imp)
+
+        canon_sj, cands_sj, imp_sj = resolve_publisher_candidates("Shonen Jump")
+        self.assertEqual(canon_sj, "Viz")
+        self.assertTrue(imp_sj)
+
+        canon_jets, cands_jets, imp_jets = resolve_publisher_candidates("Jets Comics")
+        self.assertIn("Hakusensha", " ".join(cands_jets))
+        self.assertTrue(imp_jets)
+
+        _, cands_co, _ = resolve_publisher_candidates("Marvel Comics and Image Comics")
+        self.assertEqual(cands_co[:4], ["Marvel; Image", "Image; Marvel", "Marvel / Image", "Image / Marvel"])
+        self.assertIn("Marvel", cands_co)
+        self.assertIn("Image", cands_co)
+
+    def test_series_and_issue_normalization_nuances(self) -> None:
+        s1 = normalize_series_title("Avengers, Vol. 3 (1998-2004) (Marvel)")
+        self.assertEqual(s1.base_series, "Avengers")
+        self.assertEqual(s1.volume_hint, 3)
+        self.assertEqual(s1.hint_start_year, 1998)
+        self.assertEqual(s1.paren_publisher_hint, "Marvel")
+
+        self.assertEqual(fold_series_key("deaths head 2"), fold_series_key("Death's Head II"))
+
+        s_tp = normalize_series_title("Berserk Official Guidebook TP")
+        self.assertEqual(s_tp.base_series, "Berserk Official Guidebook")
+        self.assertEqual(s_tp.format_hint, "TP")
+
+        s_ann = normalize_series_title("X-Force Annuals")
+        self.assertTrue(s_ann.is_annual)
+        self.assertIn("X-Force Annual", s_ann.base_series)
+
+        i_dual = normalize_issue_number("51/466 B", "", 2002, "Comic", False)
+        self.assertEqual(i_dual.base_issue_number, "51")
+        self.assertEqual(i_dual.legacy_number, "466")
+        self.assertEqual(i_dual.variant_code, "B")
+
+        i_half = normalize_issue_number("½-B", "", 1999, "Comic", False)
+        self.assertEqual(i_half.base_issue_number, "1/2")
+        self.assertEqual(i_half.variant_code, "B")
+
+        i_blank = normalize_issue_number("", "1997", 1997, "Comic", True)
+        self.assertEqual(i_blank.base_issue_number, "1997")
+
+        i_ynn = normalize_issue_number("1995NN", "", 1995, "Comic", False)
+        self.assertEqual(i_ynn.base_issue_number, "1995")
+        self.assertIn("[nn]", i_ynn.candidate_numbers)
+
+    def test_parsers_security_limits_xxe_and_formats(self) -> None:
+        # >15 MB cap
+        with self.assertRaises(CollectionTooLargeError):
+            parse_collection_bytes(b"a" * (MAX_COLLECTION_BYTES + 1), "huge.csv")
+
+        # Unsupported extension
+        with self.assertRaises(UnsupportedFormatError):
+            parse_collection_bytes(b"hello", "bad.exe")
+
+        # XXE / DOCTYPE rejection
+        xxe_xml = b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><comicinfo><comiclist><comic><series>&xxe;</series></comic></comiclist></comicinfo>'
+        with self.assertRaises(CollectionParseError):
+            parse_collection_bytes(xxe_xml, "evil.xml")
+
+        # Valid CLZ XML
+        valid_xml = (
+            b"<comicinfo><comiclist><comic>"
+            b"<mainsection><series><displayname>Cosmic Rangers</displayname></series></mainsection>"
+            b"<issue>2</issue><publisher><displayname>Starlight Comics</displayname></publisher>"
+            b"</comic></comiclist></comicinfo>"
+        )
+        fmt, rows, _ = parse_collection_bytes(valid_xml, "clz.xml")
+        self.assertEqual(fmt, CollectionSourceFormat.CLZ_XML)
+        self.assertEqual((rows[0].series, rows[0].issue), ("Cosmic Rangers", "2"))
+
+        # TSV & Latin-1 fallback + TXT shelf-list range expansion + cap
+        tsv_bytes = "Title\tIssue #\tPublisher\nCosmic Rangers\t1\tStarlight Comics\n".encode("latin-1")
+        fmt_tsv, rows_tsv, _ = parse_collection_bytes(tsv_bytes, "list.tsv")
+        self.assertEqual(fmt_tsv, CollectionSourceFormat.TSV)
+        self.assertEqual(rows_tsv[0].series, "Cosmic Rangers")
+
+        txt_bytes = b"Cosmic Rangers #1-3 (Starlight Comics)\n"
+        fmt_txt, rows_txt, _ = parse_collection_bytes(txt_bytes, "shelf.txt")
+        self.assertEqual(fmt_txt, CollectionSourceFormat.TXT)
+        self.assertEqual([r.issue for r in rows_txt], ["1", "2", "3"])
+
+        with self.assertRaises(CollectionParseError):
+            parse_collection_bytes(b"X-Men #1-999\n", "huge_range.txt")
+
+        # Formula injection neutralization
+        self.assertEqual(sanitize_csv_cell("=CMD()"), "'=CMD()")
+        self.assertEqual(sanitize_csv_cell("+123"), "'+123")
+        self.assertEqual(sanitize_csv_cell("-1"), "'-1")
+        self.assertEqual(sanitize_csv_cell("@SUM"), "'@SUM")
+        self.assertEqual(sanitize_csv_cell("Normal Text"), "Normal Text")
+
+
+class CollectionMatchingAndStorageTests(unittest.TestCase):
+    def test_end_to_end_matching_discrepancies_confirm_export_and_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = _build_collection_test_gcd(tmp / "gcd.db")
+            wb_path = tmp / "workbench.db"
+            build_fts_sidecar(dump_path, wb_path)
+            run_audit_snapshot(dump_path, wb_path)
+
+            csv_content = (
+                "Series,Issue,Variant Description,Publisher,Release Date,Format,Barcode,ISBN\n"
+                'Cosmic Rangers,2,,Starlight Comics,"Jun 01, 1985",Comic,,\n'
+                'Cosmic Rangers,2,,Starlight Comics,"Jun 01, 1985",Comic,,\n'
+                '"Avengers, Vol. 3",41/456,Direct Edition,Marvel Comics,"Jun 2001",Comic,,\n'
+                '"Avengers, Vol. 3",51/466 B,Cover B Variant,Marvel Comics,"Apr 2002",Comic,,\n'
+                'deaths head 2,1,,Marvel Comics,"Dec 1992",Comic,,\n'
+                'X-Force Annuals,,,Marvel Comics,"1997",Comic,,\n'
+                'Berserk Official Guidebook TP,,,Jets Comics,"2018",Trade Paperback,,978-1-50670-706-8\n'
+                '=Injected Title,1,,Unknown Pub,"2020",Comic,,\n'
+            ).encode("utf-8-sig")
+
+            summary = import_collection_bytes(
+                csv_content,
+                "my_clz.csv",
+                dump_path,
+                wb_path,
+                name="My Test Shelf",
+                ephemeral=False,
+            )
+            self.assertEqual(summary.total_rows, 8)
+            self.assertEqual(summary.unique_items, 7)
+            self.assertEqual(summary.duplicate_copies, 1)
+            self.assertGreaterEqual(summary.matched_items, 6)
+
+            page = query_collection_items(wb_path, summary.collection_id, limit=50)
+            by_series = {it.series_raw: it for it in page.items}
+
+            # Cosmic Rangers #2: duplicate consolidated + joined live precision target!
+            cr2 = by_series["Cosmic Rangers"]
+            self.assertEqual(cr2.copy_count, 2)
+            self.assertEqual(cr2.gcd_issue_id, 10002)
+            self.assertEqual(cr2.priority_mode, "precision")
+            self.assertTrue(any(d.field == "duplicate" for d in cr2.discrepancies))
+
+            # Avengers 41/456 -> Vol. 3 #41
+            av41 = by_series["Avengers, Vol. 3"]
+            # Look up specific items for 41/456 and 51/466 B
+            av_items = [it for it in page.items if it.series_raw == "Avengers, Vol. 3"]
+            av_by_iss = {it.issue_raw: it for it in av_items}
+            self.assertEqual(av_by_iss["41/456"].gcd_issue_id, 30011)
+            self.assertEqual(av_by_iss["41/456"].match_status, MatchStatus.EXACT)
+            self.assertTrue(any(d.field == "issue_number" for d in av_by_iss["41/456"].discrepancies))
+            self.assertEqual(av_by_iss["51/466 B"].gcd_issue_id, 30013)
+            self.assertEqual(av_by_iss["51/466 B"].match_tier, MatchTier.VARIANT_MATCHED)
+
+            # deaths head 2 -> Death's Head II #1
+            dh = by_series["deaths head 2"]
+            self.assertEqual(dh.gcd_issue_id, 30021)
+
+            # X-Force Annuals blank issue -> 1997 backlog skeleton
+            xf = by_series["X-Force Annuals"]
+            self.assertEqual(xf.gcd_issue_id, 40001)
+            self.assertEqual(xf.priority_mode, "backlog")
+
+            # Berserk via ISBN Tier 1 + Jets Comics imprint
+            bz = by_series["Berserk Official Guidebook TP"]
+            self.assertEqual(bz.gcd_issue_id, 50001)
+            self.assertEqual(bz.match_tier, MatchTier.BARCODE_ISBN)
+
+            # Unmatched formula-prefixed title -> safe CSV export neutralization
+            inj = by_series["=Injected Title"]
+            self.assertEqual(inj.match_status, MatchStatus.UNMATCHED)
+
+            fname, media, csv_out = export_collection_action_plan(
+                wb_path, summary.collection_id, fmt="csv", only_actionable=False
+            )
+            self.assertTrue(fname.endswith(".csv"))
+            self.assertIn("text/csv", media)
+            self.assertIn("'=Injected Title", csv_out)
+
+            # Confirm manual override on unmatched item
+            confirmed = confirm_collection_item_match(
+                wb_path, dump_path, summary.collection_id, inj.item_id, 20001
+            )
+            self.assertEqual(confirmed.match_tier, MatchTier.MANUAL_OVERRIDE)
+            self.assertEqual(confirmed.gcd_issue_id, 20001)
+            self.assertEqual(confirmed.priority_mode, "backlog")
+
+            refreshed = get_collection_summary(wb_path, summary.collection_id)
+            self.assertEqual(refreshed.match_breakdown.manual_override_count, 1)
+
+            # Ephemeral TTL auto-purge
+            eph = import_collection_bytes(
+                b"Series,Issue,Publisher\nCosmic Rangers,1,Starlight Comics\n",
+                "eph.csv",
+                dump_path,
+                wb_path,
+                ephemeral=True,
+            )
+            self.assertEqual(len(list_collections(wb_path)), 2)
+
+            conn = sqlite3.connect(wb_path)
+            past = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+            conn.execute(
+                "UPDATE collections SET expires_at = ? WHERE collection_id = ?",
+                (past, eph.collection_id),
+            )
+            conn.commit()
+            conn.close()
+
+            remaining = list_collections(wb_path)
+            self.assertEqual([c.collection_id for c in remaining], [summary.collection_id])
+            with self.assertRaises(CollectionNotFoundError):
+                get_collection_summary(wb_path, eph.collection_id)
+
+            self.assertTrue(delete_collection(wb_path, summary.collection_id))
+            self.assertEqual(list_collections(wb_path), [])
+
+    def test_foreign_reprint_rejection_versus_folding_and_continuity_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = _build_collection_test_gcd(tmp / "gcd.db")
+            conn = sqlite3.connect(dump_path)
+            conn.execute("INSERT INTO stddata_country (id, code, name) VALUES (3, 'fr', 'France'), (4, 'gb', 'United Kingdom')")
+            conn.execute("INSERT INTO gcd_publisher (id, name, country_id, year_began, deleted) VALUES (60, 'Panini France', 3, 1997, 0), (61, 'Marvel UK', 4, 1972, 0)")
+            conn.executemany(
+                """INSERT INTO gcd_series
+                   (id, name, sort_name, year_began, year_ended, publisher_id, country_id, language_id, is_current, issue_count, deleted)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 5, 0)""",
+                [
+                    (6000, "Foreign Only Title", "Foreign Only Title", 2000, 2005, 60, 3),
+                    (6001, "Fantastic Four vs. X-Men", "Fantastic Four vs. X-Men", 1987, 1987, 30, 1),
+                    (6002, "Avengers West Coast", "Avengers West Coast", 1989, 1994, 30, 1),
+                    (6003, "Avengers '99", "Avengers '99", 1999, 1999, 30, 1),
+                    (6004, "UK Exclusive", "UK Exclusive", 1992, 1993, 61, 4),
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO gcd_issue
+                   (id, series_id, number, publication_date, key_date, price, page_count, is_indexed, deleted)
+                   VALUES (?, ?, ?, ?, ?, '1.99 USD', 32.0, 10, 0)""",
+                [
+                    (60001, 6000, "1", "Jan 2000", "2000-01-00"),
+                    (60011, 6001, "1", "Feb 1987", "1987-02-00"),
+                    (60021, 6002, "66", "Jan 1991", "1991-01-00"),
+                    (60031, 6003, "[nn]", "1999", "1999-00-00"),
+                    (60041, 6004, "1", "May 1992", "1992-05-00"),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            wb_path = tmp / "workbench.db"
+            build_fts_sidecar(dump_path, wb_path)
+            run_audit_snapshot(dump_path, wb_path)
+
+            csv_bytes = (
+                "Series,Issue,Variant Description,Publisher,Release Date\n"
+                'Foreign Only Title,1,,Marvel Comics,"Jan 2000"\n'
+                'Fantastic Four Versus the X-Men,1,,Marvel Comics,"Feb 1987"\n'
+                '"The West Coast Avengers, Vol. 2",66,,Marvel Comics,"Jan 1991"\n'
+                'The Avengers Annual,1999,,Marvel Comics,"Jul 1999"\n'
+                'UK Exclusive,1,,Marvel Comics,"May 1992"\n'
+            ).encode("utf-8")
+
+            summary = import_collection_bytes(csv_bytes, "tighten.csv", dump_path, wb_path)
+            items = {it.series_raw: it for it in query_collection_items(wb_path, summary.collection_id, limit=50).items}
+
+            # Foreign reprint (Panini France) must NOT match Marvel Comics item
+            foreign = items["Foreign Only Title"]
+            self.assertEqual(foreign.match_status, MatchStatus.UNMATCHED)
+            self.assertIsNone(foreign.gcd_issue_id)
+
+            # Versus -> vs. folding
+            ff_vs = items["Fantastic Four Versus the X-Men"]
+            self.assertEqual(ff_vs.gcd_issue_id, 60011)
+            self.assertEqual(ff_vs.match_status, MatchStatus.EXACT)
+
+            # Continuity alias + series discrepancy
+            wca = items["The West Coast Avengers, Vol. 2"]
+            self.assertEqual(wca.gcd_issue_id, 60021)
+            self.assertEqual(wca.match_status, MatchStatus.EXACT)
+            self.assertTrue(
+                any(d.field == "series" and "continuity rename" in d.explanation.lower() for d in wca.discrepancies)
+            )
+
+            # Late-90s annual '99 [nn]
+            ann99 = items["The Avengers Annual"]
+            self.assertEqual(ann99.gcd_issue_id, 60031)
+
+            # Marvel UK stays matched as legitimate Marvel imprint
+            uk = items["UK Exclusive"]
+            self.assertEqual(uk.gcd_issue_id, 60041)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,10 +1,18 @@
 export type {
   AuditSnapshotHistoryPoint,
   AuditSnapshotSummary,
+  CollectionConfirmMatchRequest,
+  CollectionGapBreakdown,
+  CollectionItemRecord,
+  CollectionItemsPage,
+  CollectionMatchBreakdown,
+  CollectionSourceFormat,
+  CollectionSummary,
   CompletenessStatus,
   CreditEntry,
   CreditRole,
   DimensionBreakdown,
+  DiscrepancySeverity,
   EffortTier,
   ExtractedBoundingBox,
   ExtractionResult,
@@ -17,6 +25,11 @@ export type {
   GcdSearchResult,
   ImpactTarget,
   IssueDraft,
+  MatchCandidate,
+  MatchStatus,
+  MatchTier,
+  ParityDiscrepancy,
+  ParityDiscrepancyField,
   PriorityMode,
   SequenceDraft,
   StoryType,
@@ -51,6 +64,18 @@ export interface AuditTargetsQuery {
   category?: string;
   effort?: string;
   mode?: "all" | import("@shared/schemas/types").PriorityMode;
+  collection_id?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CollectionItemsQuery {
+  match_status?: string;
+  priority_mode?: string;
+  effort?: string;
+  discrepancy_field?: string;
+  publisher?: string;
+  q?: string;
   limit?: number;
   offset?: number;
 }

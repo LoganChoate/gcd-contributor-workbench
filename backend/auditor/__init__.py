@@ -6,6 +6,7 @@ from backend.auditor.forum import generate_forum_verification_request
 from backend.auditor.storage import (
     get_latest_snapshot,
     get_snapshot_history,
+    prune_old_snapshot_targets,
     query_impact_targets,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "get_latest_snapshot",
     "get_snapshot_history",
     "query_impact_targets",
+    "prune_old_snapshot_targets",
     "generate_forum_verification_request",
 ]

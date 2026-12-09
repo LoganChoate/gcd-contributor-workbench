@@ -10,6 +10,8 @@ import {
   buildSampleDraftForTarget,
   buildSampleForumRequest,
   SAMPLE_AUDIT_SUMMARY,
+  SAMPLE_COLLECTION_ITEMS,
+  SAMPLE_COLLECTION_SUMMARY,
   SAMPLE_DUMP_STATUS,
   SAMPLE_HISTORY,
   SAMPLE_IMPACT_TARGETS,
@@ -17,6 +19,7 @@ import {
 import type {
   AuditSnapshotHistoryPoint,
   AuditSnapshotSummary,
+  CollectionSummary,
   DimensionBreakdown,
   DumpStatusResponse,
   EffortTier,
@@ -111,6 +114,11 @@ export function DashboardView({
   const [categoryFilter, setCategoryFilter] = useState<GapCategory | "">("");
   const [effortFilter, setEffortFilter] = useState<EffortTier | "">("");
 
+  // Collection ownership filter
+  const [collections, setCollections] = useState<CollectionSummary[]>([]);
+  const [onlyOwned, setOnlyOwned] = useState(false);
+  const [selectedCollectionId, setSelectedCollectionId] = useState("");
+
   // Dump ingest controls
   const [dumpPathInput, setDumpPathInput] = useState("");
   const [ingesting, setIngesting] = useState(false);
@@ -128,20 +136,31 @@ export function DashboardView({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [latestRes, historyRes, statusRes] = await Promise.all([
+      const [latestRes, historyRes, statusRes, collectionsRes] = await Promise.all([
         apiClient.getAuditLatest(),
         apiClient.getAuditHistory(),
         apiClient.getDumpStatus(),
+        apiClient.listCollections().catch(() => [] as CollectionSummary[]),
       ]);
       setSummary(latestRes);
       setHistory(historyRes);
       setDumpStatus(statusRes);
+      setCollections(collectionsRes);
+      if (collectionsRes.length > 0) {
+        setSelectedCollectionId((prev) =>
+          prev && collectionsRes.some((c) => c.collection_id === prev)
+            ? prev
+            : collectionsRes[0].collection_id,
+        );
+      }
       onBackendReachable?.();
     } catch (err) {
       if (err instanceof ApiClientError && err.isNetworkError) {
         setSummary(SAMPLE_AUDIT_SUMMARY);
         setHistory(SAMPLE_HISTORY);
         setDumpStatus(SAMPLE_DUMP_STATUS);
+        setCollections([SAMPLE_COLLECTION_SUMMARY]);
+        setSelectedCollectionId(SAMPLE_COLLECTION_SUMMARY.collection_id);
       } else {
         setErrorMsg(
           err instanceof Error
@@ -166,6 +185,8 @@ export function DashboardView({
         category: categoryFilter || undefined,
         effort: effortFilter || undefined,
         mode: queueMode,
+        collection_id:
+          onlyOwned && selectedCollectionId ? selectedCollectionId : undefined,
         limit: 50,
         offset: 0,
       });
@@ -183,6 +204,8 @@ export function DashboardView({
     categoryFilter,
     effortFilter,
     queueMode,
+    onlyOwned,
+    selectedCollectionId,
   ]);
 
   useEffect(() => {
@@ -199,7 +222,8 @@ export function DashboardView({
         decadeFilter ||
         countryFilter ||
         categoryFilter ||
-        effortFilter,
+        effortFilter ||
+        (onlyOwned && selectedCollectionId),
     );
 
     let source: ImpactTarget[];
@@ -270,6 +294,14 @@ export function DashboardView({
       if (categoryFilter && !t.missing_categories.includes(categoryFilter)) {
         return false;
       }
+      if (onlyOwned && selectedCollectionId) {
+        const ownedIds = new Set(
+          SAMPLE_COLLECTION_ITEMS.map((item) => item.gcd_issue_id).filter(
+            (id): id is number => Boolean(id),
+          ),
+        );
+        if (!ownedIds.has(t.gcd_issue_id)) return false;
+      }
       if (effortFilter && t.effort_tier !== effortFilter) {
         return false;
       }
@@ -287,6 +319,8 @@ export function DashboardView({
     countryFilter,
     categoryFilter,
     effortFilter,
+    onlyOwned,
+    selectedCollectionId,
   ]);
 
   const activeDimensions: DimensionBreakdown[] = useMemo(() => {
@@ -384,6 +418,7 @@ export function DashboardView({
     setCountryFilter("");
     setCategoryFilter("");
     setEffortFilter("");
+    setOnlyOwned(false);
   };
 
   const hasActiveFilters = Boolean(
@@ -391,7 +426,8 @@ export function DashboardView({
       decadeFilter ||
       countryFilter ||
       categoryFilter ||
-      effortFilter,
+      effortFilter ||
+      onlyOwned,
   );
 
   const official = summary.gcd_official_status;
@@ -1002,6 +1038,34 @@ export function DashboardView({
               <option value="standard">Standard</option>
               <option value="deep_index">Deep Index</option>
             </select>
+
+            {collections.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1">
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={onlyOwned}
+                    onChange={(e) => setOnlyOwned(e.target.checked)}
+                    className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                  />
+                  Only Comics I Own
+                </label>
+                {onlyOwned && collections.length > 1 && (
+                  <select
+                    aria-label="Select owned collection"
+                    value={selectedCollectionId}
+                    onChange={(e) => setSelectedCollectionId(e.target.value)}
+                    className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-700"
+                  >
+                    {collections.map((c) => (
+                      <option key={c.collection_id} value={c.collection_id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
 
             {hasActiveFilters && (
               <button

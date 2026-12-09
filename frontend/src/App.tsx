@@ -8,16 +8,19 @@ import type {
   WorkbenchLaunchPayload,
 } from "./types/gcd";
 import { CaptureView } from "./views/CaptureView";
+import { CollectionView } from "./views/CollectionView";
 import { DashboardView } from "./views/DashboardView";
 import { WorkbenchView } from "./views/WorkbenchView";
 
 function routeFromPathname(pathname: string): AppRoute {
+  if (pathname.startsWith("/collection")) return "collection";
   if (pathname.startsWith("/workbench")) return "workbench";
   if (pathname.startsWith("/capture")) return "capture";
   return "dashboard";
 }
 
 function pathForRoute(route: AppRoute): string {
+  if (route === "collection") return "/collection";
   if (route === "workbench") return "/workbench";
   if (route === "capture") return "/capture";
   return "/";
@@ -90,6 +93,15 @@ export function App() {
             offlinePreview={offlinePreview}
             onOpenWorkbench={handleOpenWorkbenchFromDashboard}
             onBackendReachable={() => setOfflinePreview(false)}
+          />
+        </ErrorBoundary>
+      )}
+
+      {route === "collection" && (
+        <ErrorBoundary title="My Collection Parity Error">
+          <CollectionView
+            offlinePreview={offlinePreview}
+            onOpenWorkbench={handleOpenWorkbenchFromDashboard}
           />
         </ErrorBoundary>
       )}

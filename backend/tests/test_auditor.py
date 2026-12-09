@@ -12,6 +12,7 @@ from backend.auditor import (
     generate_forum_verification_request,
     get_latest_snapshot,
     get_snapshot_history,
+    prune_old_snapshot_targets,
     query_impact_targets,
     run_audit_snapshot,
 )
@@ -326,6 +327,77 @@ class AuditorTests(unittest.TestCase):
             for query in ("三省堂 [Sanseido]", "三省堂", "sanseido", "777"):
                 hits = query_impact_targets(wb_path, publisher=query)
                 self.assertEqual([h.gcd_issue_id for h in hits], [100], f"failed for query={query!r}")
+
+    def test_snapshot_pruning_preserves_history_and_collection_id_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            wb_path = tmp / "workbench.db"
+
+            snap1 = run_audit_snapshot(dump_path, wb_path, dump_date="2026-11-01")
+            snap2 = run_audit_snapshot(dump_path, wb_path, dump_date="2026-12-01")
+
+            # Auto-pruning inside save_audit_snapshot keeps only latest targets while preserving history
+            self.assertEqual(len(get_snapshot_history(wb_path)), 2)
+            conn = sqlite3.connect(wb_path)
+            target_snaps = {
+                r[0]
+                for r in conn.execute("SELECT DISTINCT snapshot_id FROM audit_impact_targets").fetchall()
+            }
+            self.assertEqual(target_snaps, {snap2.snapshot_id})
+
+            # Simulate stale rows for snap1 and verify explicit prune + vacuum
+            conn.execute(
+                """
+                INSERT INTO audit_impact_targets (
+                    snapshot_id, gcd_issue_id, gcd_series_id, publisher_id, publisher_name,
+                    country_code, country_name, series_name, issue_number, publication_date,
+                    year, decade, completeness_status, gcd_is_indexed, priority_mode,
+                    missing_categories_json, series_completeness_pct, series_total_issues,
+                    impact_score, effort_tier, rationale, comics_org_url
+                )
+                SELECT ?, gcd_issue_id, gcd_series_id, publisher_id, publisher_name,
+                       country_code, country_name, series_name, issue_number, publication_date,
+                       year, decade, completeness_status, gcd_is_indexed, priority_mode,
+                       missing_categories_json, series_completeness_pct, series_total_issues,
+                       impact_score, effort_tier, rationale, comics_org_url
+                FROM audit_impact_targets WHERE snapshot_id = ?
+                """,
+                (snap1.snapshot_id, snap2.snapshot_id),
+            )
+            conn.commit()
+            conn.close()
+
+            prune_stats = prune_old_snapshot_targets(wb_path, keep_latest=1, vacuum=True)
+            self.assertEqual(prune_stats["deleted_rows"], 3)
+            self.assertEqual(prune_stats["kept_snapshot_ids"], [snap2.snapshot_id])
+            self.assertEqual(len(get_snapshot_history(wb_path)), 2)
+
+            # Verify collection_id filter on query_impact_targets
+            self.assertEqual(query_impact_targets(wb_path, collection_id="missing-col"), [])
+            conn = sqlite3.connect(wb_path)
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS collections (
+                    collection_id TEXT PRIMARY KEY, name TEXT, filename TEXT, source_format TEXT,
+                    ephemeral INTEGER, created_at TEXT, expires_at TEXT, summary_json TEXT
+                );
+                CREATE TABLE IF NOT EXISTS collection_items (
+                    item_id TEXT, collection_id TEXT, gcd_issue_id INTEGER,
+                    match_status TEXT, match_tier TEXT, priority_mode TEXT, effort_tier TEXT,
+                    impact_score REAL, publisher_name TEXT, search_text TEXT,
+                    discrepancy_fields_json TEXT, record_json TEXT,
+                    PRIMARY KEY (collection_id, item_id)
+                );
+                INSERT INTO collections VALUES ('col-1', 'Test', 't.csv', 'clz_csv', 0, '2026-12-08T00:00:00Z', NULL, '{}');
+                INSERT INTO collection_items VALUES ('i-1', 'col-1', 10002, 'exact', 'structured_exact', 'precision', 'quick_win', 70.0, 'Starlight Comics', '', '[]', '{}');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            filtered = query_impact_targets(wb_path, collection_id="col-1")
+            self.assertEqual([t.gcd_issue_id for t in filtered], [10002])
 
 
 if __name__ == "__main__":

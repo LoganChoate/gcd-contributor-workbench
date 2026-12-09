@@ -16,6 +16,7 @@ from fastapi import (
     Form,
     Query,
     Request,
+    Response,
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,11 +27,16 @@ from backend.core.errors import (
     BadRequestError,
     NotFoundError,
     ServiceUnavailableError,
+    WorkbenchError,
     register_exception_handlers,
 )
 from shared.schemas.models import (
     AuditSnapshotHistoryPoint,
     AuditSnapshotSummary,
+    CollectionConfirmMatchRequest,
+    CollectionItemRecord,
+    CollectionItemsPage,
+    CollectionSummary,
     ExtractionResult,
     ExtractorProvider,
     ForumVerificationRequest,
@@ -389,6 +395,7 @@ def audit_targets(
     category: Annotated[str | None, Query()] = None,
     effort: Annotated[str | None, Query()] = None,
     mode: Annotated[str | None, Query()] = None,
+    collection_id: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[ImpactTarget]:
@@ -419,6 +426,8 @@ def audit_targets(
         kwargs["mode"] = normalized_mode
     if "country" in sig.parameters or accepts_var_kw:
         kwargs["country"] = country or None
+    if "collection_id" in sig.parameters or accepts_var_kw:
+        kwargs["collection_id"] = collection_id or None
 
     return query_targets(cfg.workbench_db_path, **kwargs)
 
@@ -580,3 +589,203 @@ async def import_tsv(
         else None
     )
     return import_fn(issue_text, sequences_text)
+
+
+# ---------------------------------------------------------------------------
+# User Collection Ingestion & Parity Cross-Referencing
+# ---------------------------------------------------------------------------
+
+_MAX_COLLECTION_BYTES = 15 * 1024 * 1024
+_ALLOWED_COLLECTION_EXTENSIONS = frozenset({".csv", ".tsv", ".xml", ".txt"})
+
+
+def _call_collection(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke a backend.collection function, mapping domain exceptions to HTTP errors."""
+    try:
+        return fn(*args, **kwargs)
+    except WorkbenchError:
+        raise
+    except Exception as exc:
+        name = type(exc).__name__
+        if name == "CollectionTooLargeError":
+            raise WorkbenchError(
+                status_code=413,
+                code="COLLECTION_TOO_LARGE",
+                message=str(exc) or "Collection file exceeds maximum size.",
+            ) from exc
+        if name == "CollectionNotFoundError":
+            raise NotFoundError(
+                str(exc) or "Collection was not found.",
+                code="COLLECTION_NOT_FOUND",
+            ) from exc
+        if name == "UnsupportedFormatError":
+            raise BadRequestError(
+                str(exc) or "Unsupported collection format.",
+                code="UNSUPPORTED_FORMAT",
+            ) from exc
+        if name == "CollectionParseError":
+            raise BadRequestError(
+                str(exc) or "Collection file could not be parsed.",
+                code="COLLECTION_PARSE_ERROR",
+            ) from exc
+        if name == "CollectionError":
+            raise BadRequestError(
+                str(exc) or "Collection processing failed.",
+                code="COLLECTION_ERROR",
+            ) from exc
+        raise
+
+
+@app.post("/api/collections/import", response_model=CollectionSummary)
+async def import_collection(
+    file: UploadFile = File(...),
+    name: Annotated[str | None, Form()] = None,
+    ephemeral: Annotated[bool, Form()] = False,
+) -> CollectionSummary:
+    cfg = _active_settings()
+    safe_name = Path(file.filename or "").name
+    ext = Path(safe_name).suffix.lower()
+    if not safe_name or ext not in _ALLOWED_COLLECTION_EXTENSIONS:
+        raise BadRequestError(
+            "Unsupported collection format. Allowed extensions: .csv, .tsv, .xml, .txt.",
+            code="UNSUPPORTED_FORMAT",
+        )
+
+    dump_path = _active_dump_path(cfg)
+    if not dump_path.is_file():
+        raise ServiceUnavailableError(
+            "No GCD SQLite dump is loaded.",
+            code="DUMP_NOT_LOADED",
+        )
+
+    # Read bounded payload to avoid buffering oversized files in memory
+    content = await file.read(_MAX_COLLECTION_BYTES + 1)
+    if len(content) > _MAX_COLLECTION_BYTES:
+        raise WorkbenchError(
+            status_code=413,
+            code="COLLECTION_TOO_LARGE",
+            message="Collection file exceeds the 15 MB upload limit.",
+        )
+
+    import_fn = _load_symbol("backend.collection", "import_collection_bytes")
+    return _call_collection(
+        import_fn,
+        content,
+        safe_name,
+        dump_path,
+        cfg.workbench_db_path,
+        name=name or None,
+        ephemeral=ephemeral,
+    )
+
+
+@app.get("/api/collections", response_model=list[CollectionSummary])
+def get_collections() -> list[CollectionSummary]:
+    cfg = _active_settings()
+    list_fn = _load_symbol("backend.collection", "list_collections")
+    return _call_collection(list_fn, cfg.workbench_db_path)
+
+
+@app.get("/api/collections/{collection_id}", response_model=CollectionSummary)
+def get_collection(collection_id: str) -> CollectionSummary:
+    cfg = _active_settings()
+    get_fn = _load_symbol("backend.collection", "get_collection_summary")
+    return _call_collection(get_fn, cfg.workbench_db_path, collection_id)
+
+
+@app.get("/api/collections/{collection_id}/items", response_model=CollectionItemsPage)
+def get_collection_items(
+    collection_id: str,
+    match_status: Annotated[str | None, Query()] = None,
+    priority_mode: Annotated[str | None, Query()] = None,
+    effort: Annotated[str | None, Query()] = None,
+    discrepancy_field: Annotated[str | None, Query()] = None,
+    publisher: Annotated[str | None, Query()] = None,
+    q: Annotated[str | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> CollectionItemsPage:
+    cfg = _active_settings()
+    query_fn = _load_symbol("backend.collection", "query_collection_items")
+    return _call_collection(
+        query_fn,
+        cfg.workbench_db_path,
+        collection_id,
+        match_status=match_status or None,
+        priority_mode=priority_mode or None,
+        effort=effort or None,
+        discrepancy_field=discrepancy_field or None,
+        publisher=publisher or None,
+        q=q or None,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post(
+    "/api/collections/{collection_id}/items/{item_id}/confirm",
+    response_model=CollectionItemRecord,
+)
+def confirm_collection_item(
+    collection_id: str,
+    item_id: str,
+    payload: CollectionConfirmMatchRequest,
+) -> CollectionItemRecord:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    if not dump_path.is_file():
+        raise ServiceUnavailableError(
+            "No GCD SQLite dump is loaded.",
+            code="DUMP_NOT_LOADED",
+        )
+    confirm_fn = _load_symbol("backend.collection", "confirm_collection_item_match")
+    return _call_collection(
+        confirm_fn,
+        cfg.workbench_db_path,
+        dump_path,
+        collection_id,
+        item_id,
+        payload.gcd_issue_id,
+    )
+
+
+@app.get("/api/collections/{collection_id}/export")
+def export_collection(
+    collection_id: str,
+    format: Annotated[str, Query()] = "csv",
+    only_actionable: Annotated[bool, Query()] = True,
+) -> Response:
+    cfg = _active_settings()
+    fmt = format.strip().lower()
+    if fmt not in {"csv", "json"}:
+        raise BadRequestError(
+            "Invalid export format. Allowed values: csv, json.",
+            code="INVALID_EXPORT_FORMAT",
+        )
+    export_fn = _load_symbol("backend.collection", "export_collection_action_plan")
+    filename, media_type, content = _call_collection(
+        export_fn,
+        cfg.workbench_db_path,
+        collection_id,
+        fmt=fmt,
+        only_actionable=only_actionable,
+    )
+    safe_filename = Path(filename).name.replace('"', "")
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
+    )
+
+
+@app.delete("/api/collections/{collection_id}")
+def delete_collection_route(collection_id: str) -> dict[str, object]:
+    cfg = _active_settings()
+    delete_fn = _load_symbol("backend.collection", "delete_collection")
+    deleted = _call_collection(delete_fn, cfg.workbench_db_path, collection_id)
+    if not deleted:
+        raise NotFoundError(
+            f"Collection '{collection_id}' was not found.",
+            code="COLLECTION_NOT_FOUND",
+        )
+    return {"deleted": True, "collection_id": collection_id}

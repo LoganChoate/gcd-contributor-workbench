@@ -2,6 +2,11 @@ import type {
   AuditSnapshotHistoryPoint,
   AuditSnapshotSummary,
   AuditTargetsQuery,
+  CollectionConfirmMatchRequest,
+  CollectionItemRecord,
+  CollectionItemsPage,
+  CollectionItemsQuery,
+  CollectionSummary,
   DumpStatusResponse,
   ExtractionResult,
   ExtractorProvider,
@@ -161,6 +166,7 @@ export const apiClient = {
     if (params.category) query.set("category", params.category);
     if (params.effort) query.set("effort", params.effort);
     if (params.mode) query.set("mode", params.mode);
+    if (params.collection_id) query.set("collection_id", params.collection_id);
     query.set("limit", String(params.limit ?? 50));
     query.set("offset", String(params.offset ?? 0));
     return requestJson<ImpactTarget[]>(`/audit/targets?${query.toString()}`);
@@ -242,5 +248,88 @@ export const apiClient = {
       method: "POST",
       body: form,
     });
+  },
+
+  importCollection(
+    file: File,
+    options: { name?: string; ephemeral?: boolean } = {},
+  ): Promise<CollectionSummary> {
+    const form = new FormData();
+    form.append("file", file);
+    if (options.name?.trim()) {
+      form.append("name", options.name.trim());
+    }
+    form.append("ephemeral", options.ephemeral ? "true" : "false");
+    return requestJson<CollectionSummary>("/collections/import", {
+      method: "POST",
+      body: form,
+      timeoutMs: 120000,
+    });
+  },
+
+  listCollections(): Promise<CollectionSummary[]> {
+    return requestJson<CollectionSummary[]>("/collections");
+  },
+
+  getCollection(collectionId: string): Promise<CollectionSummary> {
+    return requestJson<CollectionSummary>(
+      `/collections/${encodeURIComponent(collectionId)}`,
+    );
+  },
+
+  getCollectionItems(
+    collectionId: string,
+    params: CollectionItemsQuery = {},
+  ): Promise<CollectionItemsPage> {
+    const query = new URLSearchParams();
+    if (params.match_status) query.set("match_status", params.match_status);
+    if (params.priority_mode) query.set("priority_mode", params.priority_mode);
+    if (params.effort) query.set("effort", params.effort);
+    if (params.discrepancy_field) {
+      query.set("discrepancy_field", params.discrepancy_field);
+    }
+    if (params.publisher) query.set("publisher", params.publisher);
+    if (params.q) query.set("q", params.q);
+    query.set("limit", String(params.limit ?? 50));
+    query.set("offset", String(params.offset ?? 0));
+    return requestJson<CollectionItemsPage>(
+      `/collections/${encodeURIComponent(collectionId)}/items?${query.toString()}`,
+    );
+  },
+
+  confirmCollectionMatch(
+    collectionId: string,
+    itemId: string,
+    gcdIssueId: number,
+  ): Promise<CollectionItemRecord> {
+    const payload: CollectionConfirmMatchRequest = { gcd_issue_id: gcdIssueId };
+    return requestJson<CollectionItemRecord>(
+      `/collections/${encodeURIComponent(collectionId)}/items/${encodeURIComponent(itemId)}/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  getCollectionExportUrl(
+    collectionId: string,
+    format: "csv" | "json",
+    onlyActionable = true,
+  ): string {
+    const query = new URLSearchParams({
+      format,
+      only_actionable: onlyActionable ? "true" : "false",
+    });
+    return `${API_BASE_URL}/collections/${encodeURIComponent(collectionId)}/export?${query.toString()}`;
+  },
+
+  deleteCollection(
+    collectionId: string,
+  ): Promise<{ deleted: boolean; collection_id: string }> {
+    return requestJson<{ deleted: boolean; collection_id: string }>(
+      `/collections/${encodeURIComponent(collectionId)}`,
+      { method: "DELETE" },
+    );
   },
 };

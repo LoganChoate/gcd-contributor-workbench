@@ -341,3 +341,204 @@ class TsvExportBundle(BaseModel):
     sequences_tsv_content: str
     encoding: Literal["utf-8"] = "utf-8"
     validation_report: ValidationReport
+
+
+# ---------------------------------------------------------------------------
+# User Collection Ingestion, Parity Checking & Cross-Referencing
+# ---------------------------------------------------------------------------
+
+
+class CollectionSourceFormat(str, Enum):
+    CLZ_CSV = "clz_csv"
+    CLZ_XML = "clz_xml"
+    LOCG_CSV = "locg_csv"
+    GENERIC_CSV = "generic_csv"
+    TSV = "tsv"
+    TXT = "txt"
+
+
+class MatchStatus(str, Enum):
+    EXACT = "exact"
+    LIKELY_VERIFY = "likely_verify"
+    AMBIGUOUS = "ambiguous"
+    UNMATCHED = "unmatched"
+
+
+class MatchTier(str, Enum):
+    BARCODE_ISBN = "barcode_isbn"
+    STRUCTURED_EXACT = "structured_exact"
+    VARIANT_MATCHED = "variant_matched"
+    FUZZY_FTS = "fuzzy_fts"
+    MANUAL_OVERRIDE = "manual_override"
+    UNMATCHED = "unmatched"
+
+
+class DiscrepancySeverity(str, Enum):
+    INFO = "info"
+    WARNING = "warning"
+    ACTION_NEEDED = "action_needed"
+
+
+class ParityDiscrepancy(BaseModel):
+    """Explicit difference between how an item is listed in the user's file vs. GCD."""
+
+    field: Literal[
+        "publisher",
+        "series",
+        "volume",
+        "issue_number",
+        "variant",
+        "publication_date",
+        "format",
+        "barcode_isbn",
+        "duplicate",
+    ]
+    collection_value: str = ""
+    gcd_value: str = ""
+    severity: DiscrepancySeverity = DiscrepancySeverity.INFO
+    explanation: str = ""
+
+
+class MatchCandidate(BaseModel):
+    """Alternative GCD issue candidate for human-in-the-loop disambiguation."""
+
+    gcd_issue_id: int
+    gcd_series_id: int
+    publisher_name: str
+    country_code: str = ""
+    series_name: str
+    series_year_began: int | None = None
+    issue_number: str
+    variant_name: str = ""
+    publication_date: str = ""
+    gcd_is_indexed: int = 0
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    match_reasons: list[str] = Field(default_factory=list)
+    discrepancies: list[ParityDiscrepancy] = Field(default_factory=list)
+    comics_org_url: str = ""
+
+
+class CollectionItemRecord(BaseModel):
+    """A normalized, deduplicated comic from a user's collection matched against GCD."""
+
+    item_id: str
+    collection_id: str
+    source_rows: list[int] = Field(default_factory=list)
+    copy_count: int = Field(default=1, ge=1)
+
+    # Raw imported fields
+    series_raw: str = ""
+    issue_raw: str = ""
+    variant_description: str = ""
+    publisher_raw: str = ""
+    release_date_raw: str = ""
+    format_raw: str = ""
+    added_date_raw: str = ""
+    barcode_raw: str = ""
+    isbn_raw: str = ""
+    storage_box: str = ""
+    grade: str = ""
+
+    # Normalized upfront parsed fields
+    base_series: str = ""
+    volume_hint: int | None = None
+    year_range_hint: str = ""
+    base_issue_number: str = ""
+    variant_code: str = ""
+    legacy_number: str = ""
+    parsed_year: int | None = None
+    normalized_publisher: str = ""
+
+    # Parity & cross-reference result
+    match_status: MatchStatus = MatchStatus.UNMATCHED
+    match_tier: MatchTier = MatchTier.UNMATCHED
+    match_confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    match_reasons: list[str] = Field(default_factory=list)
+    discrepancies: list[ParityDiscrepancy] = Field(default_factory=list)
+    candidate_matches: list[MatchCandidate] = Field(default_factory=list)
+
+    # Joined live GCD & gap analytics state (when matched)
+    gcd_issue_id: int | None = None
+    gcd_series_id: int | None = None
+    gcd_publisher_name: str = ""
+    gcd_country_code: str = ""
+    gcd_series_name: str = ""
+    gcd_series_year_began: int | None = None
+    gcd_issue_number: str = ""
+    gcd_variant_name: str = ""
+    gcd_publication_date: str = ""
+    gcd_is_indexed: int | None = None
+    completeness_status: CompletenessStatus | None = None
+    priority_mode: Literal["backlog", "precision"] | None = None
+    missing_categories: list[GapCategory] = Field(default_factory=list)
+    impact_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    effort_tier: EffortTier | None = None
+    series_completeness_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    series_total_issues: int | None = Field(default=None, ge=0)
+    rationale: str = ""
+    comics_org_url: str = ""
+
+
+class CollectionMatchBreakdown(BaseModel):
+    exact_count: int = Field(default=0, ge=0)
+    likely_verify_count: int = Field(default=0, ge=0)
+    ambiguous_count: int = Field(default=0, ge=0)
+    unmatched_count: int = Field(default=0, ge=0)
+    barcode_isbn_count: int = Field(default=0, ge=0)
+    structured_exact_count: int = Field(default=0, ge=0)
+    variant_matched_count: int = Field(default=0, ge=0)
+    fuzzy_fts_count: int = Field(default=0, ge=0)
+    manual_override_count: int = Field(default=0, ge=0)
+
+
+class CollectionGapBreakdown(BaseModel):
+    gcd_full_index_10: int = Field(default=0, ge=0)
+    gcd_partial_1_2_3: int = Field(default=0, ge=0)
+    gcd_skeleton_0: int = Field(default=0, ge=0)
+    workbench_complete: int = Field(default=0, ge=0)
+    workbench_partial: int = Field(default=0, ge=0)
+    workbench_skeleton: int = Field(default=0, ge=0)
+    backlog_actionable: int = Field(default=0, ge=0)
+    precision_actionable: int = Field(default=0, ge=0)
+    quick_win_count: int = Field(default=0, ge=0)
+    missing_barcode_count: int = Field(default=0, ge=0)
+    unlinked_creators_count: int = Field(default=0, ge=0)
+    missing_page_count: int = Field(default=0, ge=0)
+
+
+class CollectionSummary(BaseModel):
+    collection_id: str
+    name: str
+    filename: str
+    source_format: CollectionSourceFormat
+    ephemeral: bool = False
+    created_at: datetime
+    expires_at: datetime | None = None
+    total_rows: int = Field(default=0, ge=0)
+    unique_items: int = Field(default=0, ge=0)
+    duplicate_copies: int = Field(default=0, ge=0)
+    matched_items: int = Field(default=0, ge=0)
+    match_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    match_breakdown: CollectionMatchBreakdown = Field(
+        default_factory=CollectionMatchBreakdown
+    )
+    gap_breakdown: CollectionGapBreakdown = Field(
+        default_factory=CollectionGapBreakdown
+    )
+    discrepancy_counts: dict[str, int] = Field(default_factory=dict)
+    publisher_counts: dict[str, int] = Field(default_factory=dict)
+    format_counts: dict[str, int] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    top_actionable_items: list[CollectionItemRecord] = Field(default_factory=list)
+
+
+class CollectionConfirmMatchRequest(BaseModel):
+    gcd_issue_id: int = Field(..., ge=1)
+
+
+class CollectionItemsPage(BaseModel):
+    collection_id: str
+    total: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, ge=1)
+    offset: int = Field(default=0, ge=0)
+    items: list[CollectionItemRecord] = Field(default_factory=list)

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -23,14 +24,21 @@ from backend.api.main import (
     audit_history,
     audit_latest,
     audit_targets,
+    confirm_collection_item,
     create_app,
+    delete_collection_route,
     dump_status,
+    export_collection,
     export_tsv,
     extract_draft,
     gcd_clone_previous,
     gcd_issue_draft,
     gcd_search,
+    get_collection,
+    get_collection_items,
+    get_collections,
     health,
+    import_collection,
     import_tsv,
     ingest_dump,
     validate_draft,
@@ -39,6 +47,7 @@ from backend.auditor.engine import run_audit_snapshot
 from backend.core.config import REDACTED_VALUE, Settings, resolve_safe_path
 from backend.core.errors import (
     BadRequestError,
+    NotFoundError,
     PathTraversalError,
     ServiceUnavailableError,
     WorkbenchError,
@@ -48,7 +57,17 @@ from backend.extractor.errors import ProviderAuthError, ProviderUnavailableError
 from backend.gcd_db.exceptions import DumpNotFoundError
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
 from backend.validator.exceptions import ValidationEngineError
-from shared.schemas.models import ExtractorProvider, IssueDraft
+from shared.schemas.models import (
+    CollectionConfirmMatchRequest,
+    CollectionItemRecord,
+    CollectionItemsPage,
+    CollectionSourceFormat,
+    CollectionSummary,
+    ExtractorProvider,
+    IssueDraft,
+    MatchStatus,
+    MatchTier,
+)
 
 
 def _run_coro(coro: Any) -> Any:
@@ -74,8 +93,10 @@ class _FakeUploadFile:
         self.filename = filename
         self._data = data
 
-    async def read(self) -> bytes:
-        return self._data
+    async def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            return self._data
+        return self._data[:size]
 
 
 class SettingsSecurityTests(unittest.TestCase):
@@ -243,6 +264,12 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/extract",
             "/api/export/tsv",
             "/api/import/tsv",
+            "/api/collections/import",
+            "/api/collections",
+            "/api/collections/{collection_id}",
+            "/api/collections/{collection_id}/items",
+            "/api/collections/{collection_id}/items/{item_id}/confirm",
+            "/api/collections/{collection_id}/export",
         }
         self.assertTrue(expected.issubset(paths), f"Missing routes: {expected - paths}")
 
@@ -399,6 +426,177 @@ class EndToEndApiWiringTests(unittest.TestCase):
                     )
                 )
                 self.assertEqual(imported.number, draft.number)
+
+
+class CollectionApiTests(unittest.TestCase):
+    def test_collection_upload_validation_and_domain_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            missing_dump = base / "missing.db"
+            cfg_no_dump = Settings(
+                data_dir=base,
+                gcd_sqlite_path=missing_dump,
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+            )
+            test_app = create_app(cfg_no_dump)
+
+            with patch.object(api_main, "app", test_app):
+                # Invalid extension -> 400
+                bad_ext = _FakeUploadFile("malware.exe", b"MZ")
+                with self.assertRaises(BadRequestError) as ctx_ext:
+                    _run_coro(import_collection(file=bad_ext))  # type: ignore[arg-type]
+                self.assertEqual(ctx_ext.exception.status_code, 400)
+                self.assertEqual(ctx_ext.exception.code, "UNSUPPORTED_FORMAT")
+
+                # No GCD dump loaded -> 503
+                valid_csv = _FakeUploadFile("col.csv", b"Series,Issue\nX-Men,1\n")
+                with self.assertRaises(ServiceUnavailableError) as ctx_dump:
+                    _run_coro(import_collection(file=valid_csv))  # type: ignore[arg-type]
+                self.assertEqual(ctx_dump.exception.status_code, 503)
+
+                # >15 MB upload -> 413
+                dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+                cfg_with_dump = Settings(
+                    data_dir=base,
+                    gcd_sqlite_path=dump_path,
+                    workbench_db_path=base / "workbench.db",
+                    gcd_dump_watch_dir=base / "dumps",
+                    user_uploads_dir=base / "uploads",
+                )
+                test_app_dump = create_app(cfg_with_dump)
+                with patch.object(api_main, "app", test_app_dump):
+                    oversized = _FakeUploadFile(
+                        "huge.csv", b"a" * (15 * 1024 * 1024 + 10)
+                    )
+                    with self.assertRaises(WorkbenchError) as ctx_size:
+                        _run_coro(import_collection(file=oversized))  # type: ignore[arg-type]
+                    self.assertEqual(ctx_size.exception.status_code, 413)
+                    self.assertEqual(ctx_size.exception.code, "COLLECTION_TOO_LARGE")
+
+                    # XXE XML / CollectionParseError -> 400
+                    class CollectionParseError(Exception):
+                        pass
+
+                    def raise_xxe(*_a: Any, **_kw: Any) -> Any:
+                        raise CollectionParseError("<!DOCTYPE declarations are forbidden.")
+
+                    xxe_xml = _FakeUploadFile(
+                        "xxe.xml",
+                        b'<?xml version="1.0"?><!DOCTYPE foo><comicinfo/>',
+                    )
+                    with patch("backend.api.main._load_symbol", return_value=raise_xxe):
+                        with self.assertRaises(BadRequestError) as ctx_xxe:
+                            _run_coro(import_collection(file=xxe_xml))  # type: ignore[arg-type]
+                        self.assertEqual(ctx_xxe.exception.status_code, 400)
+                        self.assertEqual(
+                            ctx_xxe.exception.code, "COLLECTION_PARSE_ERROR"
+                        )
+
+    def test_collection_lifecycle_and_audit_targets_collection_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dump_path,
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+            )
+            test_app = create_app(cfg)
+
+            sample_summary = CollectionSummary(
+                collection_id="col-123",
+                name="My CLZ",
+                filename="clz.csv",
+                source_format=CollectionSourceFormat.CLZ_CSV,
+                created_at=datetime.now(timezone.utc),
+                total_rows=1,
+                unique_items=1,
+                matched_items=1,
+                match_rate_pct=100.0,
+            )
+            sample_item = CollectionItemRecord(
+                item_id="item-1",
+                collection_id="col-123",
+                series_raw="Cosmic Rangers",
+                issue_raw="1",
+                match_status=MatchStatus.EXACT,
+                match_tier=MatchTier.MANUAL_OVERRIDE,
+                match_confidence=1.0,
+                gcd_issue_id=10001,
+            )
+            sample_page = CollectionItemsPage(
+                collection_id="col-123",
+                total=1,
+                limit=50,
+                offset=0,
+                items=[sample_item],
+            )
+
+            def fake_loader(module_path: str, symbol_name: str) -> Any:
+                if module_path == "backend.collection":
+                    mapping = {
+                        "import_collection_bytes": lambda *_a, **_kw: sample_summary,
+                        "list_collections": lambda *_a, **_kw: [sample_summary],
+                        "get_collection_summary": lambda *_a, **_kw: sample_summary,
+                        "query_collection_items": lambda *_a, **_kw: sample_page,
+                        "confirm_collection_item_match": lambda *_a, **_kw: sample_item,
+                        "export_collection_action_plan": lambda *_a, **_kw: (
+                            "action_plan.csv",
+                            "text/csv; charset=utf-8",
+                            "series,issue\nCosmic Rangers,1\n",
+                        ),
+                        "delete_collection": lambda *_a, **_kw: True,
+                    }
+                    return mapping[symbol_name]
+                if module_path == "backend.auditor" and symbol_name == "query_impact_targets":
+                    def fake_query(_wb: Path, **kwargs: Any) -> list[Any]:
+                        self.assertEqual(kwargs.get("collection_id"), "col-123")
+                        return []
+                    return fake_query
+                raise AssertionError(f"Unexpected symbol {module_path}.{symbol_name}")
+
+            with patch.object(api_main, "app", test_app), patch(
+                "backend.api.main._load_symbol", side_effect=fake_loader
+            ):
+                csv_up = _FakeUploadFile("clz.csv", b"Series,Issue\nCosmic Rangers,1\n")
+                imported = _run_coro(
+                    import_collection(file=csv_up, name="My CLZ", ephemeral=False)  # type: ignore[arg-type]
+                )
+                self.assertEqual(imported.collection_id, "col-123")
+
+                listed = get_collections()
+                self.assertEqual(len(listed), 1)
+
+                fetched = get_collection("col-123")
+                self.assertEqual(fetched.name, "My CLZ")
+
+                page = get_collection_items("col-123", match_status="exact", limit=50, offset=0)
+                self.assertEqual(page.total, 1)
+
+                confirmed = confirm_collection_item(
+                    "col-123",
+                    "item-1",
+                    CollectionConfirmMatchRequest(gcd_issue_id=10001),
+                )
+                self.assertEqual(confirmed.gcd_issue_id, 10001)
+
+                exported = export_collection("col-123", format="csv", only_actionable=True)
+                self.assertEqual(exported.media_type, "text/csv; charset=utf-8")
+                self.assertIn("action_plan.csv", exported.headers.get("content-disposition", ""))
+
+                with self.assertRaises(BadRequestError):
+                    export_collection("col-123", format="xlsx")
+
+                # Verify collection_id forwarded to GET /api/audit/targets
+                targets = audit_targets(collection_id="col-123")
+                self.assertEqual(targets, [])
+
+                deleted = delete_collection_route("col-123")
+                self.assertEqual(deleted, {"deleted": True, "collection_id": "col-123"})
 
 
 class BackupScriptSafetyTests(unittest.TestCase):
