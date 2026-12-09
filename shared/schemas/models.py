@@ -431,11 +431,16 @@ class CollectionItemRecord(BaseModel):
     issue_raw: str = ""
     variant_description: str = ""
     publisher_raw: str = ""
+    cover_date_raw: str = ""
     release_date_raw: str = ""
     format_raw: str = ""
     added_date_raw: str = ""
     barcode_raw: str = ""
     isbn_raw: str = ""
+    country_raw: str = ""
+    language_raw: str = ""
+    imprint_raw: str = ""
+    cover_price_raw: str = ""
     storage_box: str = ""
     grade: str = ""
 
@@ -534,6 +539,16 @@ class CollectionSummary(BaseModel):
 
 class CollectionConfirmMatchRequest(BaseModel):
     gcd_issue_id: int = Field(..., ge=1)
+
+
+class CollectionConfirmSeriesRequest(BaseModel):
+    series_raw: str = Field(..., min_length=1)
+
+
+class CollectionConfirmSeriesResponse(BaseModel):
+    collection_id: str
+    series_raw: str
+    confirmed_count: int = Field(default=0, ge=0)
 
 
 class CollectionItemsPage(BaseModel):

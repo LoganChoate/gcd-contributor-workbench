@@ -34,6 +34,8 @@ from shared.schemas.models import (
     AuditSnapshotHistoryPoint,
     AuditSnapshotSummary,
     CollectionConfirmMatchRequest,
+    CollectionConfirmSeriesRequest,
+    CollectionConfirmSeriesResponse,
     CollectionItemRecord,
     CollectionItemsPage,
     CollectionSummary,
@@ -595,7 +597,7 @@ async def import_tsv(
 # User Collection Ingestion & Parity Cross-Referencing
 # ---------------------------------------------------------------------------
 
-_MAX_COLLECTION_BYTES = 15 * 1024 * 1024
+_MAX_COLLECTION_BYTES = 50 * 1024 * 1024
 _ALLOWED_COLLECTION_EXTENSIONS = frozenset({".csv", ".tsv", ".xml", ".txt"})
 
 
@@ -664,7 +666,7 @@ async def import_collection(
         raise WorkbenchError(
             status_code=413,
             code="COLLECTION_TOO_LARGE",
-            message="Collection file exceeds the 15 MB upload limit.",
+            message="Collection file exceeds the 50 MB upload limit.",
         )
 
     import_fn = _load_symbol("backend.collection", "import_collection_bytes")
@@ -746,6 +748,24 @@ def confirm_collection_item(
         collection_id,
         item_id,
         payload.gcd_issue_id,
+    )
+
+
+@app.post(
+    "/api/collections/{collection_id}/series/confirm",
+    response_model=CollectionConfirmSeriesResponse,
+)
+def confirm_collection_series(
+    collection_id: str,
+    payload: CollectionConfirmSeriesRequest,
+) -> CollectionConfirmSeriesResponse:
+    cfg = _active_settings()
+    confirm_series_fn = _load_symbol("backend.collection", "confirm_series_matches")
+    return _call_collection(
+        confirm_series_fn,
+        cfg.workbench_db_path,
+        collection_id,
+        payload.series_raw,
     )
 
 

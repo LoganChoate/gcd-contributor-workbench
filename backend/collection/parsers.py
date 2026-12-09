@@ -1,4 +1,4 @@
-"""Hardened multi-format parsers (CLZ CSV/XML, LOCG CSV, generic CSV/TSV, shelf-list TXT)."""
+"""Hardened multi-format parsers (CLZ CSV/XML v14, LOCG CSV, generic CSV/TSV, shelf-list TXT)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import io
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from backend.collection.aliases import HEADER_ALIASES
@@ -17,7 +18,7 @@ from backend.collection.exceptions import (
 )
 from shared.schemas.models import CollectionSourceFormat
 
-MAX_COLLECTION_BYTES = 15 * 1024 * 1024  # 15 MB hard limit
+MAX_COLLECTION_BYTES = 50 * 1024 * 1024  # 50 MB hard limit (covers 15-30 MB CLZ XMLs)
 MAX_TXT_RANGE_ISSUES = 500
 SUPPORTED_EXTENSIONS = frozenset({".csv", ".tsv", ".xml", ".txt"})
 
@@ -37,11 +38,17 @@ class RawCollectionRow:
     issue: str = ""
     variant_description: str = ""
     publisher: str = ""
+    cover_date: str = ""
     release_date: str = ""
     format: str = ""
     added_date: str = ""
     barcode: str = ""
     isbn: str = ""
+    country: str = ""
+    language: str = ""
+    imprint: str = ""
+    cover_price: str = ""
+    quantity: int = 1
     storage_box: str = ""
     grade: str = ""
     volume: str = ""
@@ -75,6 +82,14 @@ def decode_collection_bytes(content: bytes) -> str:
         return content.decode("cp1252", errors="replace")
 
 
+def _parse_quantity(raw: str) -> int:
+    try:
+        val = int(float(str(raw).strip()))
+        return max(1, val)
+    except (TypeError, ValueError):
+        return 1
+
+
 def _map_row_dict(raw_dict: dict[str, str], row_number: int) -> RawCollectionRow:
     mapped: dict[str, str] = {}
     for key, val in raw_dict.items():
@@ -89,11 +104,17 @@ def _map_row_dict(raw_dict: dict[str, str], row_number: int) -> RawCollectionRow
         issue=mapped.get("issue", ""),
         variant_description=mapped.get("variant_description", ""),
         publisher=mapped.get("publisher", ""),
+        cover_date=mapped.get("cover_date", ""),
         release_date=mapped.get("release_date", ""),
         format=mapped.get("format", ""),
         added_date=mapped.get("added_date", ""),
         barcode=mapped.get("barcode", ""),
         isbn=mapped.get("isbn", ""),
+        country=mapped.get("country", ""),
+        language=mapped.get("language", ""),
+        imprint=mapped.get("imprint", ""),
+        cover_price=mapped.get("cover_price", ""),
+        quantity=_parse_quantity(mapped.get("quantity", "1")),
         storage_box=mapped.get("storage_box", ""),
         grade=mapped.get("grade", ""),
         volume=mapped.get("volume", ""),
@@ -125,7 +146,11 @@ def _parse_delimited(
             dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
             delimiter = dialect.delimiter
         except csv.Error:
-            delimiter = "\t" if "\t" in sample.splitlines()[0] and "," not in sample.splitlines()[0] else ","
+            delimiter = (
+                "\t"
+                if "\t" in sample.splitlines()[0] and "," not in sample.splitlines()[0]
+                else ","
+            )
 
     reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
     if not reader.fieldnames:
@@ -164,6 +189,39 @@ def _xml_text(elem: ET.Element, *paths: str) -> str:
     return ""
 
 
+def _xml_date(elem: ET.Element, *containers: str) -> str:
+    for container in containers:
+        node = elem.find(container)
+        if node is None:
+            continue
+        disp = node.find("displaydate")
+        if disp is not None and disp.text and disp.text.strip():
+            return disp.text.strip()
+        raw_date = node.find("date")
+        if raw_date is not None and raw_date.text and raw_date.text.strip():
+            return raw_date.text.strip().replace("/", "-")
+        yr = _xml_text(node, "year")
+        if yr:
+            return yr
+        if node.text and node.text.strip():
+            return node.text.strip().replace("/", "-")
+    return ""
+
+
+def _xml_added_date(elem: ET.Element) -> str:
+    added = _xml_date(elem, "addeddate")
+    if added:
+        return added
+    ts_raw = _xml_text(elem, "addeddate/timestamp")
+    if ts_raw.isdigit():
+        try:
+            dt = datetime.fromtimestamp(int(ts_raw), tz=timezone.utc)
+            return dt.strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            pass
+    return ""
+
+
 def _parse_clz_xml(text: str) -> tuple[CollectionSourceFormat, list[RawCollectionRow], list[str]]:
     if _DTD_OR_ENTITY_RE.search(text):
         raise CollectionParseError(
@@ -184,19 +242,27 @@ def _parse_clz_xml(text: str) -> tuple[CollectionSourceFormat, list[RawCollectio
     rows: list[RawCollectionRow] = []
     for idx, node in enumerate(comic_nodes, start=1):
         series = _xml_text(node, "mainsection/series", "series", "seriesname", "title")
-        issue_num = _xml_text(node, "issue", "issuenr", "number")
+        issue_num = _xml_text(node, "issuenr", "issue", "number")
         issue_ext = _xml_text(node, "issueext")
-        if issue_ext and issue_num and issue_ext not in issue_num:
-            issue_num = f"{issue_num}{issue_ext}"
-        variant = _xml_text(node, "variantdescription", "variant", "cover")
-        publisher = _xml_text(node, "publisher", "publishername", "imprint")
-        release_date = _xml_text(
-            node, "releasedate/date", "releasedate", "coverdate/date", "coverdate", "year"
-        )
+        if issue_ext:
+            if not issue_num:
+                issue_num = issue_ext
+            elif not issue_num.lower().endswith(issue_ext.lower()):
+                issue_num = f"{issue_num}{issue_ext}"
+
+        variant = _xml_text(node, "variantdescription", "edition", "variant", "cover")
+        publisher = _xml_text(node, "publisher", "publishername")
+        cover_date = _xml_date(node, "coverdate")
+        release_date = _xml_date(node, "releasedate", "publicationdate")
         fmt = _xml_text(node, "format", "binding")
-        added_date = _xml_text(node, "addeddate/date", "addeddate")
+        added_date = _xml_added_date(node)
         barcode = _xml_text(node, "barcode", "upc", "ean")
         isbn = _xml_text(node, "isbn")
+        country = _xml_text(node, "country")
+        language = _xml_text(node, "language")
+        imprint = _xml_text(node, "imprint")
+        cover_price = _xml_text(node, "coverprice", "price")
+        quantity = _parse_quantity(_xml_text(node, "quantity") or "1")
         box = _xml_text(node, "storagebox", "box")
         grade = _xml_text(node, "grade", "mygrade")
         if not series and not barcode and not isbn:
@@ -208,11 +274,17 @@ def _parse_clz_xml(text: str) -> tuple[CollectionSourceFormat, list[RawCollectio
                 issue=issue_num,
                 variant_description=variant,
                 publisher=publisher,
+                cover_date=cover_date,
                 release_date=release_date,
                 format=fmt,
                 added_date=added_date,
                 barcode=barcode,
                 isbn=isbn,
+                country=country,
+                language=language,
+                imprint=imprint,
+                cover_price=cover_price,
+                quantity=quantity,
                 storage_box=box,
                 grade=grade,
             )

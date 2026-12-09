@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from backend.collection.normalizer import (
     NormalizedCollectionItem,
     fold_series_key,
     fold_series_lookup_keys,
+    parse_price_float,
 )
 from backend.gcd_db.connection import list_tables, open_gcd_readonly, open_workbench_db
 from backend.gcd_db.exceptions import SchemaCompatibilityError
@@ -36,6 +38,9 @@ from shared.schemas.models import (
 )
 
 _ISSUE_BATCH_SIZE = 400
+_BRACKET_TEXT_RE = re.compile(r"\[([^\]]+)\]")
+_PAREN_DECIMAL_RE = re.compile(r"\((\d+\.\d+)\)")
+_BRACKET_NUM_RE = re.compile(r"^\[(\d+[A-Za-z]?)\]$")
 
 
 @dataclass(frozen=True)
@@ -69,6 +74,7 @@ class _IssueRow:
     publication_date: str
     key_date: str
     year: int | None
+    price_num: float | None
     barcode: str
     isbn: str
     variant_of_id: int | None
@@ -84,7 +90,7 @@ def _col(alias: str, cols: set[str], name: str, default_sql: str = "''") -> str:
 
 def _not_deleted(alias: str, cols: set[str]) -> str:
     if "deleted" in cols:
-        return f"{alias}.deleted = 0"
+        return f"+{alias}.deleted = 0"
     return "1 = 1"
 
 
@@ -129,6 +135,7 @@ class GcdMatcherIndex:
 
         self.series_by_id: dict[int, _SeriesEntry] = {}
         self.series_by_folded: dict[str, list[_SeriesEntry]] = defaultdict(list)
+        self.series_by_pub: dict[int, list[_SeriesEntry]] = defaultdict(list)
         self._load_series()
 
         self.issues_by_series_cache: dict[int, list[_IssueRow]] = {}
@@ -223,8 +230,18 @@ class GcdMatcherIndex:
                 volume_rank=vol_ranks.get(sid_i, 1),
             )
             self.series_by_id[sid_i] = entry
+            self.series_by_pub[pid_i].append(entry)
+
+            indexed_keys: set[str] = set()
             if folded:
-                self.series_by_folded[folded].append(entry)
+                indexed_keys.add(folded)
+            # Bilingual [English] extraction e.g. "ベルセルク [Berserk]" -> index "berserk"
+            for bracket_seg in _BRACKET_TEXT_RE.findall(name_s):
+                bf = fold_series_key(bracket_seg)
+                if bf:
+                    indexed_keys.add(bf)
+            for ik in indexed_keys:
+                self.series_by_folded[ik].append(entry)
 
     def resolve_pub_ids(self, candidates: list[str]) -> set[int]:
         ids: set[int] = set()
@@ -253,6 +270,7 @@ class GcdMatcherIndex:
                 i.number,
                 {_col("i", self.iss_cols, "publication_date", "''")},
                 {_col("i", self.iss_cols, "key_date", "''")},
+                {_col("i", self.iss_cols, "price", "''")},
                 {_col("i", self.iss_cols, "barcode", "''")},
                 {isbn_expr},
                 {_col("i", raw_iss_cols, "variant_of_id", "NULL")},
@@ -274,11 +292,12 @@ class GcdMatcherIndex:
             publication_date=str(row[3] or "").strip(),
             key_date=str(row[4] or "").strip(),
             year=yr,
-            barcode=str(row[5] or "").strip(),
-            isbn=str(row[6] or "").strip(),
-            variant_of_id=int(row[7]) if row[7] is not None else None,
-            variant_name=str(row[8] or "").strip(),
-            is_indexed=int(row[9]) if row[9] is not None else 0,
+            price_num=parse_price_float(str(row[5] or "")),
+            barcode=re.sub(r"[\s-]+", "", str(row[6] or "").strip()),
+            isbn=re.sub(r"[\s-]+", "", str(row[7] or "").strip()).upper(),
+            variant_of_id=int(row[8]) if row[8] is not None else None,
+            variant_name=str(row[9] or "").strip(),
+            is_indexed=int(row[10]) if row[10] is not None else 0,
         )
 
     def batch_load_issues_for_series(self, series_ids: set[int]) -> None:
@@ -300,28 +319,40 @@ class GcdMatcherIndex:
 
     def lookup_issues_by_barcodes_isbns(
         self,
-        barcodes: set[str],
+        exact_barcodes: set[str],
+        base_12_prefixes: set[str],
         isbns: set[str],
-    ) -> tuple[dict[str, _IssueRow], dict[str, _IssueRow]]:
-        by_barcode: dict[str, _IssueRow] = {}
-        by_isbn: dict[str, _IssueRow] = {}
+    ) -> tuple[dict[str, list[_IssueRow]], dict[str, list[_IssueRow]], dict[str, list[_IssueRow]]]:
+        by_exact_bc: dict[str, list[_IssueRow]] = defaultdict(list)
+        by_base_12: dict[str, list[_IssueRow]] = defaultdict(list)
+        by_isbn: dict[str, list[_IssueRow]] = defaultdict(list)
         raw_iss_cols = set(self.report["tables"].get("gcd_issue", {}).get("columns", []))
 
         cur = self.conn.cursor()
         cur.row_factory = None
 
-        if barcodes and "barcode" in self.iss_cols:
-            bc_list = sorted(barcodes)
-            for idx in range(0, len(bc_list), _ISSUE_BATCH_SIZE):
-                chunk = bc_list[idx : idx + _ISSUE_BATCH_SIZE]
+        all_bc_lookup = sorted(exact_barcodes | base_12_prefixes)
+        if all_bc_lookup and "barcode" in self.iss_cols:
+            for idx in range(0, len(all_bc_lookup), _ISSUE_BATCH_SIZE):
+                chunk = all_bc_lookup[idx : idx + _ISSUE_BATCH_SIZE]
                 placeholders = ", ".join("?" for _ in chunk)
                 sql = self._issue_select_sql(f"i.barcode IN ({placeholders})")
                 for row in cur.execute(sql, chunk).fetchall():
                     irow = self._row_to_issue(row)
                     if irow.barcode:
-                        by_barcode.setdefault(irow.barcode, irow)
+                        by_exact_bc[irow.barcode].append(irow)
                         if len(irow.barcode) >= 12:
-                            by_barcode.setdefault(irow.barcode[:12], irow)
+                            by_base_12[irow.barcode[:12]].append(irow)
+
+            # Check 12-digit prefix range via B-tree index so sibling issues sharing a base UPC are also loaded
+            for pfx in sorted(p for p in base_12_prefixes if len(p) == 12 and p.isdigit()):
+                upper = pfx[:-1] + chr(ord(pfx[-1]) + 1)
+                sql = self._issue_select_sql("i.barcode >= ? AND i.barcode < ?")
+                for row in cur.execute(sql, (pfx, upper)).fetchall():
+                    irow = self._row_to_issue(row)
+                    if irow.barcode:
+                        by_exact_bc[irow.barcode].append(irow)
+                        by_base_12[pfx].append(irow)
 
         if isbns and ("isbn" in self.iss_cols or "valid_isbn" in raw_iss_cols):
             isbn_list = sorted(isbns)
@@ -342,10 +373,9 @@ class GcdMatcherIndex:
                 for row in cur.execute(sql, params).fetchall():
                     irow = self._row_to_issue(row)
                     if irow.isbn:
-                        clean = irow.isbn.replace("-", "").replace(" ", "").upper()
-                        by_isbn.setdefault(clean, irow)
+                        by_isbn[irow.isbn].append(irow)
 
-        return by_barcode, by_isbn
+        return by_exact_bc, by_base_12, by_isbn
 
     def load_single_issue(self, gcd_issue_id: int) -> _IssueRow | None:
         cur = self.conn.cursor()
@@ -379,7 +409,7 @@ def _score_series_candidate(
             score += 24.0
             reasons.append(f"series start year ~{entry.year_began}")
         else:
-            score -= 20.0
+            score -= 25.0
 
     if item.parsed_year is not None and entry.year_began is not None:
         end_bound = (entry.year_ended or 2100) + 1
@@ -391,7 +421,7 @@ def _score_series_candidate(
                 abs(item.parsed_year - entry.year_began),
                 abs(item.parsed_year - (entry.year_ended or entry.year_began)),
             )
-            score -= min(35.0, dist * 5.0)
+            score -= 40.0 if dist >= 3 else dist * 8.0
 
     if s_info.volume_hint is not None:
         if entry.volume_rank == s_info.volume_hint:
@@ -400,29 +430,45 @@ def _score_series_candidate(
         else:
             score -= 6.0
 
-    # Country/language affinity
-    is_jp_imprint = any(
-        "hakusensha" in c.lower() or "jets" in c.lower()
-        for c in item.publisher_candidates
-    )
-    if is_jp_imprint:
-        if entry.country_code == "jp":
-            score += 20.0
+    # Country/language affinity (using explicit XML country when available!)
+    if item.country_code:
+        if entry.country_code == item.country_code:
+            score += 18.0
+            reasons.append(f"country '{item.country_code}' matched")
+        elif entry.country_code and entry.country_code != item.country_code:
+            score -= 15.0
     else:
-        if entry.country_code == "us":
-            score += 15.0
-        elif entry.country_code in ("ca", "gb", "uk"):
-            score += 8.0
-        elif entry.country_code and entry.country_code != "us":
-            score -= 10.0
-        if entry.language_code == "en":
-            score += 10.0
-        elif entry.language_code and entry.language_code != "en":
-            score -= 10.0
+        is_jp_imprint = any(
+            "hakusensha" in c.lower() or "jets" in c.lower()
+            for c in item.publisher_candidates
+        )
+        if is_jp_imprint:
+            if entry.country_code == "jp":
+                score += 20.0
+        else:
+            if entry.country_code == "us":
+                score += 15.0
+            elif entry.country_code in ("ca", "gb", "uk"):
+                score += 8.0
+            elif entry.country_code and entry.country_code != "us":
+                score -= 10.0
+            if entry.language_code == "en":
+                score += 10.0
+            elif entry.language_code and entry.language_code != "en":
+                score -= 10.0
 
     # Format affinity
     fmt_low = (item.raw.format or s_info.format_hint or "").strip().lower()
-    is_book_item = fmt_low in ("trade paperback", "tp", "tpb", "graphic novel", "gn", "softcover", "hardcover", "hc")
+    is_book_item = fmt_low in (
+        "trade paperback",
+        "tp",
+        "tpb",
+        "graphic novel",
+        "gn",
+        "softcover",
+        "hardcover",
+        "hc",
+    )
     is_book_series = (
         "book" in entry.pub_type_name
         or "trade" in entry.binding
@@ -438,6 +484,30 @@ def _score_series_candidate(
     return score, reasons
 
 
+def _gcd_issue_number_tokens(num: str) -> set[str]:
+    """Extract comparable normalized issue tokens from gcd_issue.number (including [1], [nn], 1 (1.2))."""
+    cleaned = (num or "").strip().lower()
+    tokens: set[str] = set()
+    if not cleaned:
+        return tokens
+    tokens.add(cleaned)
+    if cleaned.isdigit():
+        tokens.add(str(int(cleaned)))
+    # Strip bracketed single token: "[1]" -> "1", "[nn]" -> "nn"
+    bm = _BRACKET_NUM_RE.match(cleaned)
+    if bm:
+        inner = bm.group(1)
+        tokens.add(inner)
+        if inner.isdigit():
+            tokens.add(str(int(inner)))
+    if cleaned in ("[nn]", "nn"):
+        tokens.update({"[nn]", "nn"})
+    # Extract parenthesized decimal token: "1 (1.2)" -> "1.2"
+    for dec in _PAREN_DECIMAL_RE.findall(cleaned):
+        tokens.add(dec)
+    return tokens
+
+
 def _norm_issue_token(num: str) -> str:
     cleaned = (num or "").strip().lower()
     if cleaned.isdigit():
@@ -449,29 +519,40 @@ def _pick_best_issue_in_series(
     item: NormalizedCollectionItem,
     series_entry: _SeriesEntry,
     issues: list[_IssueRow],
-) -> tuple[_IssueRow | None, float, bool, list[str]]:
+) -> tuple[_IssueRow | None, float, bool, bool, list[str]]:
     """Find best matching issue & variant inside a series.
 
-    Returns (best_issue, date_and_variant_bonus, variant_matched_flag, reasons).
+    Returns (best_issue, score_bonus, variant_matched_flag, date_diverged_flag, reasons).
     """
     if not issues:
-        return None, 0.0, False, []
+        return None, 0.0, False, False, []
 
     cand_norms = {_norm_issue_token(c) for c in item.issue_info.candidate_numbers if c}
-    if item.series_info.is_annual and any(
-        tok in series_entry.name.lower() for tok in ("'97", "'98", "'99", "'00", "'01", "1997", "1998", "1999", "2000", "2001")
-    ):
-        cand_norms.update({"[nn]", "nn", "1"})
-    matched_issues = [i for i in issues if _norm_issue_token(i.number) in cand_norms]
+    is_split_annual = item.series_info.is_annual and any(
+        tok in series_entry.name.lower()
+        for tok in ("'97", "'98", "'99", "'00", "'01", "1997", "1998", "1999", "2000", "2001")
+    )
+    if is_split_annual:
+        cand_norms.update({"[nn]", "nn", "1", "0"})
+
+    # One-shot / bracketed [nn] / [1] parity for 1-issue GCD series or book formats
+    if len(issues) == 1 and item.issue_info.is_oneshot_candidate:
+        only_tokens = _gcd_issue_number_tokens(issues[0].number)
+        if only_tokens & {"[nn]", "nn", "[1]", "1", ""}:
+            cand_norms.update(only_tokens)
+
+    matched_issues = [i for i in issues if (_gcd_issue_number_tokens(i.number) & cand_norms)]
 
     if not matched_issues and item.issue_info.base_issue_number:
         base_low = item.issue_info.base_issue_number.lower()
         matched_issues = [
-            i for i in issues if i.number.lower().startswith(base_low + " ") or i.number.lower() == base_low
+            i
+            for i in issues
+            if i.number.lower().startswith(base_low + " ") or i.number.lower() == base_low
         ]
 
     if not matched_issues:
-        return None, 0.0, False, []
+        return None, 0.0, False, False, []
 
     var_desc = item.raw.variant_description.strip().lower()
     var_code = item.issue_info.variant_code.upper()
@@ -488,22 +569,26 @@ def _pick_best_issue_in_series(
     best_score = -999.0
     best_reasons: list[str] = []
     best_var_flag = False
+    best_date_diverged = False
 
     for irow in matched_issues:
         sc = 0.0
         reasons: list[str] = []
         vflag = False
+        diverged = False
 
-        # Exact base vs legacy preference
-        if _norm_issue_token(irow.number) == _norm_issue_token(item.issue_info.base_issue_number):
+        gcd_toks = _gcd_issue_number_tokens(irow.number)
+        base_tok = _norm_issue_token(item.issue_info.base_issue_number)
+        if base_tok in gcd_toks:
             sc += 15.0
-        elif item.issue_info.legacy_number and _norm_issue_token(irow.number) == _norm_issue_token(
-            item.issue_info.legacy_number
-        ):
+        elif item.issue_info.legacy_number and _norm_issue_token(item.issue_info.legacy_number) in gcd_toks:
             sc += 10.0
             reasons.append("matched via legacy number")
+        elif len(issues) == 1 and item.issue_info.is_oneshot_candidate:
+            sc += 14.0
+            reasons.append("one-shot [nn]/[1] matched")
 
-        # Date tolerance (±1 yr for on-sale vs cover date)
+        # Strict date-divergence guard
         if item.parsed_year is not None and irow.year is not None:
             delta = abs(item.parsed_year - irow.year)
             if delta == 0:
@@ -511,9 +596,19 @@ def _pick_best_issue_in_series(
                 reasons.append(f"year {irow.year} matched")
             elif delta == 1:
                 sc += 15.0
-                reasons.append(f"year {irow.year} within ±1 yr on-sale window")
+                reasons.append(f"year {irow.year} within ±1 yr window")
+            elif delta == 2:
+                sc -= 12.0
             else:
-                sc -= min(35.0, delta * 8.0)
+                diverged = True
+                sc -= 40.0
+                reasons.append(f"date diverged ({item.parsed_year} vs {irow.year})")
+
+        # Cover price bonus
+        if item.cover_price_num is not None and irow.price_num is not None:
+            if abs(item.cover_price_num - irow.price_num) <= 0.02:
+                sc += 12.0
+                reasons.append("cover price matched")
 
         # Variant disambiguation
         vname_low = irow.variant_name.lower()
@@ -542,7 +637,10 @@ def _pick_best_issue_in_series(
                         sc += 20.0 + (ratio / 10.0)
                         vflag = True
                         reasons.append(f"variant '{irow.variant_name}' matched ({ratio:.0f}%)")
-                if var_code and vname_low and (f" {var_code.lower()}" in f" {vname_low}" or f"[{var_code.lower()}]" in vname_low):
+                if var_code and vname_low and (
+                    f" {var_code.lower()}" in f" {vname_low}"
+                    or f"[{var_code.lower()}]" in vname_low
+                ):
                     sc += 15.0
                     vflag = True
                     reasons.append(f"variant code {var_code} matched")
@@ -554,8 +652,9 @@ def _pick_best_issue_in_series(
             best_row = irow
             best_reasons = reasons
             best_var_flag = vflag
+            best_date_diverged = diverged
 
-    return best_row, best_score, best_var_flag, best_reasons
+    return best_row, best_score, best_var_flag, best_date_diverged, best_reasons
 
 
 def compute_discrepancies(
@@ -589,7 +688,6 @@ def compute_discrepancies(
         raw_p_low = item.raw.publisher.strip().lower()
         gcd_p_low = pub_entry.raw_name.lower()
         if raw_p_low != gcd_p_low:
-            sev = DiscrepancySeverity.INFO
             expl = f"Listed as '{item.raw.publisher}' in file vs '{pub_entry.display_name}' in GCD."
             if item.is_imprint_mapped:
                 expl = f"Imprint '{item.raw.publisher}' maps to parent publisher '{pub_entry.display_name}' in GCD."
@@ -598,7 +696,7 @@ def compute_discrepancies(
                     field="publisher",
                     collection_value=item.raw.publisher,
                     gcd_value=pub_entry.display_name,
-                    severity=sev,
+                    severity=DiscrepancySeverity.INFO,
                     explanation=expl,
                 )
             )
@@ -672,15 +770,16 @@ def compute_discrepancies(
             )
         )
 
-    # Publication / on-sale date discrepancy
+    # Publication / cover date discrepancy
     if item.parsed_year is not None and issue_row.year is not None and abs(item.parsed_year - issue_row.year) >= 1:
+        sev = DiscrepancySeverity.WARNING if abs(item.parsed_year - issue_row.year) >= 3 else DiscrepancySeverity.INFO
         discrepancies.append(
             ParityDiscrepancy(
                 field="publication_date",
-                collection_value=item.raw.release_date or str(item.parsed_year),
+                collection_value=(item.raw.cover_date or item.raw.release_date or str(item.parsed_year)),
                 gcd_value=issue_row.publication_date or str(issue_row.year),
-                severity=DiscrepancySeverity.INFO,
-                explanation="Release/on-sale year differs from GCD cover date year.",
+                severity=sev,
+                explanation="Cover/release year differs from GCD cover date year.",
             )
         )
 
@@ -743,9 +842,6 @@ def _fetch_audit_target_map(
         if snap_row is None:
             return {}
         snapshot_id = str(snap_row["snapshot_id"])
-        cols = set(get_usable_columns({"tables": {"t": {"present": True, "columns": [r[1] for r in wb_conn.execute('PRAGMA table_info("audit_impact_targets")').fetchall()]}}}, "t"))
-        if not cols:
-            cols = {str(r[1]) for r in wb_conn.execute('PRAGMA table_info("audit_impact_targets")').fetchall()}
 
         id_list = sorted(issue_ids)
         out: dict[int, dict[str, Any]] = {}
@@ -796,7 +892,6 @@ def apply_audit_metadata_to_record(
             }
         )
 
-    # Not in audit_impact_targets -> Complete in latest snapshot (or no snapshot loaded yet)
     return record.model_copy(
         update={
             "completeness_status": CompletenessStatus.COMPLETE,
@@ -817,10 +912,7 @@ def _is_publisher_compatible(
     """Reject cross-publisher and foreign-reprint false positives when publisher is known."""
     if not pub_ids:
         return True
-    if ser.publisher_id in pub_ids:
-        return True
-    # Allow English/US co-imprints only when user didn't match a known publisher
-    return False
+    return ser.publisher_id in pub_ids
 
 
 def _annual_series_lookup_keys(it: NormalizedCollectionItem) -> list[str]:
@@ -851,6 +943,72 @@ def _annual_series_lookup_keys(it: NormalizedCollectionItem) -> list[str]:
     return out
 
 
+def _resolve_tier1_barcode(
+    it: NormalizedCollectionItem,
+    idx: GcdMatcherIndex,
+    by_exact_bc: dict[str, list[_IssueRow]],
+    by_base_12: dict[str, list[_IssueRow]],
+    by_isbn: dict[str, list[_IssueRow]],
+    pub_ids: set[int],
+) -> tuple[_IssueRow | None, MatchStatus, MatchTier, float, list[str]]:
+    """Evaluate Tier 1 barcode/ISBN matches with collision & add-on guards."""
+    # 1. ISBN exact match (Books / TPBs / Graphic Novels)
+    if it.isbn_clean and it.isbn_clean in by_isbn:
+        rows = by_isbn[it.isbn_clean]
+        compat = [r for r in rows if _is_publisher_compatible(it, idx.series_by_id[r.series_id], pub_ids)] or rows
+        return compat[0], MatchStatus.EXACT, MatchTier.BARCODE_ISBN, 0.99, ["ISBN exact match"]
+
+    # 2. Full exact barcode match (14-18 digits with add-on or exact 12/13)
+    exact_rows: list[_IssueRow] = []
+    for var_bc in it.barcode_variants:
+        exact_rows.extend(by_exact_bc.get(var_bc, ()))
+    if exact_rows:
+        dedup = list({r.issue_id: r for r in exact_rows}.values())
+        compat = [r for r in dedup if _is_publisher_compatible(it, idx.series_by_id[r.series_id], pub_ids)] or dedup
+        # Guard against 12-digit exact match colliding with multi-issue series
+        if len(it.barcode_full) >= 14:
+            # Exact 14-17 digit barcode: confirm year isn't wildly off if year is known
+            good = [
+                r
+                for r in compat
+                if it.parsed_year is None or r.year is None or abs(it.parsed_year - r.year) <= 3
+            ]
+            if good:
+                if len(good) == 1:
+                    return good[0], MatchStatus.EXACT, MatchTier.BARCODE_ISBN, 0.99, ["barcode exact match"]
+                # Disambiguate variants sharing exact barcode
+                best, _, _, _, rsn = _pick_best_issue_in_series(it, idx.series_by_id[good[0].series_id], good)
+                chosen = best or good[0]
+                return chosen, MatchStatus.EXACT, MatchTier.BARCODE_ISBN, 0.98, ["barcode exact match", *rsn]
+
+    # 3. 12-digit base UPC prefix match (MUST verify issue number + publisher/series/year!)
+    if it.barcode_prefix and it.barcode_prefix in by_base_12:
+        base_rows = list({r.issue_id: r for r in by_base_12[it.barcode_prefix]}.values())
+        cand_norms = {_norm_issue_token(c) for c in it.issue_info.candidate_numbers if c}
+        verified: list[tuple[float, _IssueRow]] = []
+        for r in base_rows:
+            ser = idx.series_by_id.get(r.series_id)
+            if ser is None or not _is_publisher_compatible(it, ser, pub_ids):
+                continue
+            if it.parsed_year is not None and r.year is not None and abs(it.parsed_year - r.year) >= 3:
+                continue
+            num_match = bool(_gcd_issue_number_tokens(r.number) & cand_norms)
+            title_ratio = fuzz.token_sort_ratio(it.series_info.folded_key, ser.folded_key) if it.series_info.folded_key else 100.0
+            if num_match and title_ratio >= 55.0:
+                verified.append((title_ratio, r))
+        if verified:
+            verified.sort(key=lambda x: -x[0])
+            return (
+                verified[0][1],
+                MatchStatus.EXACT,
+                MatchTier.BARCODE_ISBN,
+                0.98,
+                ["UPC 12-digit prefix + issue number verified"],
+            )
+
+    return None, MatchStatus.UNMATCHED, MatchTier.UNMATCHED, 0.0, []
+
+
 def match_collection_items(
     items: list[NormalizedCollectionItem],
     collection_id: str,
@@ -863,35 +1021,39 @@ def match_collection_items(
         idx = GcdMatcherIndex(gcd_conn, workbench_db_path)
 
         # Tier 1: Batch Barcode / ISBN lookup
-        barcodes: set[str] = set()
+        exact_bcs: set[str] = set()
+        base_12s: set[str] = set()
         isbns: set[str] = set()
         for it in items:
-            if it.barcode_full:
-                barcodes.add(it.barcode_full)
+            for vb in it.barcode_variants:
+                exact_bcs.add(vb)
             if it.barcode_prefix:
-                barcodes.add(it.barcode_prefix)
+                base_12s.add(it.barcode_prefix)
             if it.isbn_clean:
                 isbns.add(it.isbn_clean)
-        bc_map, isbn_map = idx.lookup_issues_by_barcodes_isbns(barcodes, isbns)
+        by_exact_bc, by_base_12, by_isbn = idx.lookup_issues_by_barcodes_isbns(
+            exact_bcs, base_12s, isbns
+        )
 
-        # Resolve publisher IDs & candidate series IDs upfront so we batch-load gcd_issue once
         item_pub_ids: dict[str, set[int]] = {}
         item_series_cands: dict[str, list[_SeriesEntry]] = {}
         needed_series_ids: set[int] = set()
+        results_by_id: dict[
+            str,
+            tuple[MatchStatus, MatchTier, float, _IssueRow | None, list[str], list[MatchCandidate]],
+        ] = {}
+        tier2_items: list[NormalizedCollectionItem] = []
 
-        tier1_matches: dict[str, _IssueRow] = {}
         for it in items:
-            matched_t1 = (
-                bc_map.get(it.barcode_full)
-                or bc_map.get(it.barcode_prefix)
-                or isbn_map.get(it.isbn_clean)
-            )
-            if matched_t1 is not None:
-                tier1_matches[it.item_id] = matched_t1
-                continue
-
             pub_ids = idx.resolve_pub_ids(it.publisher_candidates)
             item_pub_ids[it.item_id] = pub_ids
+
+            t1_row, t1_st, t1_tier, t1_conf, t1_reasons = _resolve_tier1_barcode(
+                it, idx, by_exact_bc, by_base_12, by_isbn, pub_ids
+            )
+            if t1_row is not None:
+                results_by_id[it.item_id] = (t1_st, t1_tier, t1_conf, t1_row, t1_reasons, [])
+                continue
 
             keys: list[str] = []
             for candidate_title in [it.series_info.base_series, *it.series_info.alt_series]:
@@ -912,58 +1074,79 @@ def match_collection_items(
             item_series_cands[it.item_id] = cands
             for ser in cands:
                 needed_series_ids.add(ser.series_id)
+            tier2_items.append(it)
 
         idx.batch_load_issues_for_series(needed_series_ids)
 
-        # Evaluate Tier 1 & Tier 2; collect Tier 3 unresolved items
-        results_by_id: dict[str, tuple[MatchStatus, MatchTier, float, _IssueRow | None, list[str], list[MatchCandidate]]] = {}
-        tier3_items: list[NormalizedCollectionItem] = []
-
-        for it in items:
-            if it.item_id in tier1_matches:
-                irow = tier1_matches[it.item_id]
-                results_by_id[it.item_id] = (
-                    MatchStatus.EXACT,
-                    MatchTier.BARCODE_ISBN,
-                    0.99,
-                    irow,
-                    ["barcode/ISBN exact match"],
-                    [],
-                )
-                continue
-
+        # Tier 2 evaluation + fallback collection
+        tier2_5_and_3_items: list[NormalizedCollectionItem] = []
+        for it in tier2_items:
             cands = item_series_cands[it.item_id]
             pub_ids = item_pub_ids[it.item_id]
             if not cands:
-                tier3_items.append(it)
+                tier2_5_and_3_items.append(it)
                 continue
 
-            scored_hits: list[tuple[float, _IssueRow, _SeriesEntry, bool, list[str]]] = []
-            mismatched_hits: list[tuple[float, _IssueRow, _SeriesEntry, bool, list[str]]] = []
+            scored_hits: list[tuple[float, _IssueRow, _SeriesEntry, bool, bool, list[str]]] = []
             for ser in cands:
+                if not _is_publisher_compatible(it, ser, pub_ids):
+                    continue
                 ser_score, ser_reasons = _score_series_candidate(it, ser, pub_ids)
                 issues = idx.issues_by_series_cache.get(ser.series_id, [])
-                irow, iss_score, vflag, iss_reasons = _pick_best_issue_in_series(it, ser, issues)
+                irow, iss_score, vflag, diverged, iss_reasons = _pick_best_issue_in_series(
+                    it, ser, issues
+                )
                 if irow is not None:
-                    hit = (ser_score + iss_score, irow, ser, vflag, [*ser_reasons, *iss_reasons])
-                    if _is_publisher_compatible(it, ser, pub_ids):
-                        scored_hits.append(hit)
-                    else:
-                        mismatched_hits.append(hit)
+                    scored_hits.append(
+                        (
+                            ser_score + iss_score,
+                            irow,
+                            ser,
+                            vflag,
+                            diverged,
+                            [*ser_reasons, *iss_reasons],
+                        )
+                    )
 
             if not scored_hits:
-                # Don't stop on mismatched-publisher / foreign-reprint series; fall through to Tier 3
-                tier3_items.append(it)
+                # Fall through cleanly (e.g. Uncanny X-Men #94 not in 1981 run -> alias/fuzzy)
+                tier2_5_and_3_items.append(it)
                 continue
 
             scored_hits.sort(key=lambda x: (-x[0], x[1].issue_id))
-            top_score, top_issue, top_ser, top_vflag, top_reasons = scored_hits[0]
+            top_score, top_issue, top_ser, top_vflag, top_diverged, top_reasons = scored_hits[0]
             second_score = scored_hits[1][0] if len(scored_hits) > 1 else -999.0
 
             tier = MatchTier.VARIANT_MATCHED if top_vflag else MatchTier.STRUCTURED_EXACT
+            alt_cands = [
+                _build_candidate(idx, ir, se, min(0.95, max(0.3, 0.5 + sc / 200.0)), rs, it)
+                for sc, ir, se, _, _, rs in scored_hits[:3]
+            ]
+
+            if top_diverged:
+                # Strict date-divergence guard: NEVER promote >=3 yr diverged match to EXACT/LIKELY_VERIFY
+                if top_score >= 30.0:
+                    results_by_id[it.item_id] = (
+                        MatchStatus.AMBIGUOUS,
+                        tier,
+                        0.52,
+                        top_issue,
+                        top_reasons,
+                        alt_cands,
+                    )
+                else:
+                    results_by_id[it.item_id] = (
+                        MatchStatus.UNMATCHED,
+                        MatchTier.UNMATCHED,
+                        0.0,
+                        None,
+                        ["date diverged >= 3 yrs; preserving candidates only", *top_reasons],
+                        alt_cands,
+                    )
+                continue
 
             if top_score >= 60.0 and (top_score - second_score >= 8.0 or len(scored_hits) == 1):
-                conf = min(0.98, 0.85 + max(0.0, top_score - 60.0) / 300.0)
+                conf = min(0.98, 0.86 + max(0.0, top_score - 60.0) / 300.0)
                 status = MatchStatus.EXACT
             elif top_score >= 35.0:
                 conf = max(0.65, min(0.84, 0.65 + (top_score - 35.0) / 130.0))
@@ -972,13 +1155,16 @@ def match_collection_items(
                 conf = 0.55
                 status = MatchStatus.AMBIGUOUS
 
-            alt_cands = [
-                _build_candidate(idx, ir, se, min(0.95, max(0.3, 0.5 + sc / 200.0)), rs, it)
-                for sc, ir, se, _, rs in scored_hits[:3]
-            ]
-            results_by_id[it.item_id] = (status, tier, round(conf, 3), top_issue, top_reasons, alt_cands)
+            results_by_id[it.item_id] = (
+                status,
+                tier,
+                round(conf, 3),
+                top_issue,
+                top_reasons,
+                alt_cands,
+            )
 
-        # Tier 3: FTS5 + RapidFuzz fallback (cached per unique (folded_key, publisher_key))
+        # Tier 2.5 (colon-prefix & split-crossover annuals) + Tier 3 (FTS5 + RapidFuzz)
         fts_series_cache: dict[str, list[int]] = {}
         has_fts = False
         if workbench_db_path is not None and workbench_db_path.is_file():
@@ -988,67 +1174,118 @@ def match_collection_items(
             finally:
                 wb_check.close()
 
-        # Precompute publisher-scoped series lists for fast RapidFuzz fallback
-        series_by_pub: dict[int, list[_SeriesEntry]] = defaultdict(list)
-        if tier3_items:
-            for ser in idx.series_by_id.values():
-                series_by_pub[ser.publisher_id].append(ser)
-
-        for it in tier3_items:
+        for it in tier2_5_and_3_items:
             pub_ids = item_pub_ids.get(it.item_id, set())
-            fuzzy_sids: list[tuple[int, float]] = []
+            fuzzy_sids: list[tuple[int, float, str]] = []
+            seen_fuzzy: set[int] = set()
 
+            # 2.5a Colon-subtitle fallback constrained strictly by pub_id + year window
+            if it.series_info.colon_prefix and pub_ids:
+                pfx_fk = fold_series_key(it.series_info.colon_prefix)
+                for ser in idx.series_by_folded.get(pfx_fk, ()):
+                    if ser.publisher_id in pub_ids and ser.series_id not in seen_fuzzy:
+                        if it.parsed_year is None or ser.year_began is None or (
+                            (ser.year_began - 1) <= it.parsed_year <= ((ser.year_ended or 2100) + 1)
+                        ):
+                            seen_fuzzy.add(ser.series_id)
+                            fuzzy_sids.append((ser.series_id, 88.0, "colon-prefix constrained match"))
+
+            # 2.5b Split-title crossover annuals e.g. "Captain America / Citizen V '98"
+            if it.series_info.is_annual and pub_ids:
+                yr = it.parsed_year
+                if yr is None and it.issue_info.base_issue_number.isdigit() and len(it.issue_info.base_issue_number) == 4:
+                    yr = int(it.issue_info.base_issue_number)
+                if yr is not None and 1995 <= yr <= 2005:
+                    base_no_ann = it.series_info.base_series.replace("Annual", "").replace("annual", "").strip()
+                    base_fk = fold_series_key(base_no_ann)
+                    yy = str(yr)[2:]
+                    for pid in pub_ids:
+                        for ser in idx.series_by_pub.get(pid, ()):
+                            if ser.series_id in seen_fuzzy:
+                                continue
+                            name_low = ser.name.lower()
+                            if (
+                                base_fk
+                                and ser.folded_key.startswith(base_fk + " ")
+                                and (f"'{yy}" in name_low or str(yr) in name_low)
+                            ):
+                                seen_fuzzy.add(ser.series_id)
+                                fuzzy_sids.append((ser.series_id, 90.0, "split-title crossover annual"))
+
+            # 3a FTS5 lookup
             query_title = it.series_info.base_series or it.raw.series
             if has_fts and workbench_db_path is not None and query_title.strip():
                 cache_key = query_title.lower().strip()
                 if cache_key not in fts_series_cache:
                     try:
-                        fts_hits = search_gcd(query_title, workbench_db_path, entity_type="series", limit=12)
+                        fts_hits = search_gcd(
+                            query_title, workbench_db_path, entity_type="series", limit=12
+                        )
                         fts_series_cache[cache_key] = [h.gcd_id for h in fts_hits]
                     except Exception:
                         fts_series_cache[cache_key] = []
                 for sid in fts_series_cache[cache_key]:
+                    if sid in seen_fuzzy:
+                        continue
                     ser = idx.series_by_id.get(sid)
                     if ser is not None:
                         ratio = fuzz.token_sort_ratio(it.series_info.folded_key, ser.folded_key)
                         if ratio >= 55.0:
-                            fuzzy_sids.append((sid, ratio))
+                            seen_fuzzy.add(sid)
+                            fuzzy_sids.append((sid, ratio, f"fuzzy title {ratio:.0f}%"))
 
-            # Publisher-scoped RapidFuzz fallback if FTS returned nothing strong
-            if not fuzzy_sids and pub_ids and it.series_info.folded_key:
+            # 3b Publisher-scoped RapidFuzz fallback
+            if pub_ids and it.series_info.folded_key:
+                rf_cands: list[tuple[int, float, str]] = []
                 for pid in pub_ids:
-                    for ser in series_by_pub.get(pid, ()):
+                    for ser in idx.series_by_pub.get(pid, ()):
+                        if ser.series_id in seen_fuzzy:
+                            continue
                         ratio = fuzz.token_sort_ratio(it.series_info.folded_key, ser.folded_key)
                         if ratio >= 72.0:
-                            fuzzy_sids.append((ser.series_id, ratio))
-                fuzzy_sids.sort(key=lambda x: -x[1])
-                fuzzy_sids = fuzzy_sids[:8]
+                            rf_cands.append((ser.series_id, ratio, f"fuzzy title {ratio:.0f}%"))
+                rf_cands.sort(key=lambda x: -x[1])
+                for sid, ratio, tag in rf_cands[:8]:
+                    seen_fuzzy.add(sid)
+                    fuzzy_sids.append((sid, ratio, tag))
 
             if fuzzy_sids:
-                idx.batch_load_issues_for_series({sid for sid, _ in fuzzy_sids})
-                fuzzy_hits: list[tuple[float, _IssueRow, _SeriesEntry, list[str]]] = []
-                for sid, ratio in fuzzy_sids:
+                idx.batch_load_issues_for_series({sid for sid, _, _ in fuzzy_sids})
+                fuzzy_hits: list[tuple[float, float, bool, _IssueRow, _SeriesEntry, bool, list[str]]] = []
+                for sid, ratio, tag in fuzzy_sids:
                     ser = idx.series_by_id[sid]
                     ser_score, ser_reasons = _score_series_candidate(it, ser, pub_ids)
                     issues = idx.issues_by_series_cache.get(sid, [])
-                    irow, iss_score, _, iss_reasons = _pick_best_issue_in_series(it, ser, issues)
+                    irow, iss_score, _, diverged, iss_reasons = _pick_best_issue_in_series(
+                        it, ser, issues
+                    )
                     if irow is not None:
                         total = (ratio * 0.7) + (ser_score * 0.4) + iss_score
                         fuzzy_hits.append(
-                            (total, irow, ser, [f"fuzzy title {ratio:.0f}%", *ser_reasons, *iss_reasons])
+                            (total, ratio, True, irow, ser, diverged, [tag, *ser_reasons, *iss_reasons])
                         )
                     elif issues:
                         fuzzy_hits.append(
-                            (ratio * 0.4 + ser_score * 0.2, issues[0], ser, [f"series candidate ({ratio:.0f}%)"])
+                            (
+                                ratio * 0.4 + ser_score * 0.2,
+                                ratio,
+                                False,
+                                issues[0],
+                                ser,
+                                False,
+                                [f"series candidate ({ratio:.0f}%)"],
+                            )
                         )
 
                 if fuzzy_hits:
-                    fuzzy_hits.sort(key=lambda x: (-x[0], x[1].issue_id))
-                    compat_hits = [h for h in fuzzy_hits if _is_publisher_compatible(it, h[2], pub_ids)]
+                    fuzzy_hits.sort(key=lambda x: (-x[0], x[3].issue_id))
+                    compat_hits = [
+                        h for h in fuzzy_hits if _is_publisher_compatible(it, h[4], pub_ids)
+                    ]
                     cands_pool = compat_hits or fuzzy_hits
                     cands_out = [
                         _build_candidate(idx, ir, se, min(0.84, max(0.3, sc / 130.0)), rs, it)
-                        for sc, ir, se, rs in cands_pool[:3]
+                        for sc, _, _, ir, se, _, rs in cands_pool[:3]
                     ]
                     if not compat_hits:
                         results_by_id[it.item_id] = (
@@ -1060,10 +1297,47 @@ def match_collection_items(
                             cands_out,
                         )
                         continue
-                    top_total, top_irow, top_ser, top_reasons = compat_hits[0]
-                    if top_total >= 78.0 and _norm_issue_token(top_irow.number) in {
-                        _norm_issue_token(c) for c in it.issue_info.candidate_numbers if c
-                    }:
+
+                    top_total, top_ratio, issue_matched, top_irow, top_ser, top_diverged, top_reasons = compat_hits[0]
+                    if top_diverged:
+                        if top_total >= 45.0 and issue_matched:
+                            results_by_id[it.item_id] = (
+                                MatchStatus.AMBIGUOUS,
+                                MatchTier.FUZZY_FTS,
+                                0.52,
+                                top_irow,
+                                top_reasons,
+                                cands_out,
+                            )
+                        else:
+                            results_by_id[it.item_id] = (
+                                MatchStatus.UNMATCHED,
+                                MatchTier.UNMATCHED,
+                                0.0,
+                                None,
+                                ["date diverged >= 3 yrs; preserving candidates only", *top_reasons],
+                                cands_out,
+                            )
+                        continue
+
+                    # Confidence calibration: publisher + exact issue + <=1 yr + strong title (>=85% / alias) -> EXACT (>=0.86)
+                    year_close = (
+                        it.parsed_year is None
+                        or top_irow.year is None
+                        or abs(it.parsed_year - top_irow.year) <= 1
+                    )
+                    if issue_matched and year_close and top_ratio >= 85.0 and top_total >= 88.0:
+                        conf = round(min(0.92, max(0.86, top_total / 125.0)), 3)
+                        results_by_id[it.item_id] = (
+                            MatchStatus.EXACT,
+                            MatchTier.FUZZY_FTS,
+                            conf,
+                            top_irow,
+                            top_reasons,
+                            cands_out,
+                        )
+                        continue
+                    if top_total >= 72.0 and issue_matched:
                         conf = round(min(0.84, max(0.65, top_total / 120.0)), 3)
                         results_by_id[it.item_id] = (
                             MatchStatus.LIKELY_VERIFY,
@@ -1074,7 +1348,7 @@ def match_collection_items(
                             cands_out,
                         )
                         continue
-                    elif top_total >= 55.0:
+                    if top_total >= 55.0:
                         conf = round(min(0.64, max(0.50, top_total / 120.0)), 3)
                         results_by_id[it.item_id] = (
                             MatchStatus.AMBIGUOUS,
@@ -1085,16 +1359,16 @@ def match_collection_items(
                             cands_out,
                         )
                         continue
-                    else:
-                        results_by_id[it.item_id] = (
-                            MatchStatus.UNMATCHED,
-                            MatchTier.UNMATCHED,
-                            0.0,
-                            None,
-                            ["no confident issue match found"],
-                            cands_out,
-                        )
-                        continue
+
+                    results_by_id[it.item_id] = (
+                        MatchStatus.UNMATCHED,
+                        MatchTier.UNMATCHED,
+                        0.0,
+                        None,
+                        ["no confident issue match found"],
+                        cands_out,
+                    )
+                    continue
 
             results_by_id[it.item_id] = (
                 MatchStatus.UNMATCHED,
@@ -1105,7 +1379,6 @@ def match_collection_items(
                 [],
             )
 
-        # Build CollectionItemRecord objects & join live audit_impact_targets
         matched_issue_ids = {
             res[3].issue_id
             for res in results_by_id.values()
@@ -1135,11 +1408,16 @@ def match_collection_items(
                 issue_raw=it.raw.issue,
                 variant_description=it.raw.variant_description,
                 publisher_raw=it.raw.publisher,
+                cover_date_raw=it.raw.cover_date,
                 release_date_raw=it.raw.release_date,
                 format_raw=it.raw.format,
                 added_date_raw=it.raw.added_date,
                 barcode_raw=it.raw.barcode,
                 isbn_raw=it.raw.isbn,
+                country_raw=it.raw.country,
+                language_raw=it.raw.language,
+                imprint_raw=it.raw.imprint,
+                cover_price_raw=it.raw.cover_price,
                 storage_box=it.raw.storage_box,
                 grade=it.raw.grade,
                 base_series=it.series_info.base_series,
@@ -1196,7 +1474,6 @@ def build_manual_override_record(
         ser = idx.series_by_id.get(irow.series_id)
         pub = idx.publishers.get(ser.publisher_id) if ser else None
 
-        # Reconstruct minimal NormalizedCollectionItem to compute clean discrepancies
         from backend.collection.normalizer import (
             NormalizedCollectionItem,
             normalize_issue_number,
@@ -1210,10 +1487,15 @@ def build_manual_override_record(
             issue=existing_record.issue_raw,
             variant_description=existing_record.variant_description,
             publisher=existing_record.publisher_raw,
+            cover_date=existing_record.cover_date_raw,
             release_date=existing_record.release_date_raw,
             format=existing_record.format_raw,
             barcode=existing_record.barcode_raw,
             isbn=existing_record.isbn_raw,
+            country=existing_record.country_raw,
+            language=existing_record.language_raw,
+            imprint=existing_record.imprint_raw,
+            cover_price=existing_record.cover_price_raw,
         )
         s_info = normalize_series_title(raw.series)
         i_info = normalize_issue_number(

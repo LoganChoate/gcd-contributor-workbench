@@ -342,11 +342,16 @@ export interface CollectionItemRecord {
   issue_raw: string;
   variant_description: string;
   publisher_raw: string;
+  cover_date_raw?: string;
   release_date_raw: string;
   format_raw: string;
   added_date_raw: string;
   barcode_raw: string;
   isbn_raw: string;
+  country_raw?: string;
+  language_raw?: string;
+  imprint_raw?: string;
+  cover_price_raw?: string;
   storage_box: string;
   grade: string;
   base_series: string;
@@ -435,6 +440,16 @@ export interface CollectionSummary {
 
 export interface CollectionConfirmMatchRequest {
   gcd_issue_id: number;
+}
+
+export interface CollectionConfirmSeriesRequest {
+  series_raw: string;
+}
+
+export interface CollectionConfirmSeriesResponse {
+  collection_id: string;
+  series_raw: string;
+  confirmed_count: number;
 }
 
 export interface CollectionItemsPage {

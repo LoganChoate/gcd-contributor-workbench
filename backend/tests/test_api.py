@@ -25,6 +25,7 @@ from backend.api.main import (
     audit_latest,
     audit_targets,
     confirm_collection_item,
+    confirm_collection_series,
     create_app,
     delete_collection_route,
     dump_status,
@@ -59,6 +60,8 @@ from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
 from backend.validator.exceptions import ValidationEngineError
 from shared.schemas.models import (
     CollectionConfirmMatchRequest,
+    CollectionConfirmSeriesRequest,
+    CollectionConfirmSeriesResponse,
     CollectionItemRecord,
     CollectionItemsPage,
     CollectionSourceFormat,
@@ -269,6 +272,7 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/collections/{collection_id}",
             "/api/collections/{collection_id}/items",
             "/api/collections/{collection_id}/items/{item_id}/confirm",
+            "/api/collections/{collection_id}/series/confirm",
             "/api/collections/{collection_id}/export",
         }
         self.assertTrue(expected.issubset(paths), f"Missing routes: {expected - paths}")
@@ -466,14 +470,17 @@ class CollectionApiTests(unittest.TestCase):
                     user_uploads_dir=base / "uploads",
                 )
                 test_app_dump = create_app(cfg_with_dump)
+                self.assertEqual(api_main._MAX_COLLECTION_BYTES, 50 * 1024 * 1024)
                 with patch.object(api_main, "app", test_app_dump):
-                    oversized = _FakeUploadFile(
-                        "huge.csv", b"a" * (15 * 1024 * 1024 + 10)
-                    )
-                    with self.assertRaises(WorkbenchError) as ctx_size:
-                        _run_coro(import_collection(file=oversized))  # type: ignore[arg-type]
-                    self.assertEqual(ctx_size.exception.status_code, 413)
-                    self.assertEqual(ctx_size.exception.code, "COLLECTION_TOO_LARGE")
+                    # Patch cap to 64 bytes to test bounded read -> 413 without allocating 50 MB
+                    with patch.object(api_main, "_MAX_COLLECTION_BYTES", 64):
+                        oversized = _FakeUploadFile("huge.csv", b"a" * 65)
+                        with self.assertRaises(WorkbenchError) as ctx_size:
+                            _run_coro(import_collection(file=oversized))  # type: ignore[arg-type]
+                        self.assertEqual(ctx_size.exception.status_code, 413)
+                        self.assertEqual(
+                            ctx_size.exception.code, "COLLECTION_TOO_LARGE"
+                        )
 
                     # XXE XML / CollectionParseError -> 400
                     class CollectionParseError(Exception):
@@ -536,6 +543,26 @@ class CollectionApiTests(unittest.TestCase):
                 items=[sample_item],
             )
 
+            sample_series_resp = CollectionConfirmSeriesResponse(
+                collection_id="col-123",
+                series_raw="Cosmic Rangers",
+                confirmed_count=3,
+            )
+
+            class CollectionNotFoundError(Exception):
+                pass
+
+            def fake_confirm_series(
+                _wb: Path, collection_id: str, series_raw: str
+            ) -> CollectionConfirmSeriesResponse:
+                if collection_id == "missing-col":
+                    raise CollectionNotFoundError("Collection not found")
+                return CollectionConfirmSeriesResponse(
+                    collection_id=collection_id,
+                    series_raw=series_raw,
+                    confirmed_count=sample_series_resp.confirmed_count,
+                )
+
             def fake_loader(module_path: str, symbol_name: str) -> Any:
                 if module_path == "backend.collection":
                     mapping = {
@@ -544,6 +571,7 @@ class CollectionApiTests(unittest.TestCase):
                         "get_collection_summary": lambda *_a, **_kw: sample_summary,
                         "query_collection_items": lambda *_a, **_kw: sample_page,
                         "confirm_collection_item_match": lambda *_a, **_kw: sample_item,
+                        "confirm_series_matches": fake_confirm_series,
                         "export_collection_action_plan": lambda *_a, **_kw: (
                             "action_plan.csv",
                             "text/csv; charset=utf-8",
@@ -583,6 +611,21 @@ class CollectionApiTests(unittest.TestCase):
                     CollectionConfirmMatchRequest(gcd_issue_id=10001),
                 )
                 self.assertEqual(confirmed.gcd_issue_id, 10001)
+
+                series_confirmed = confirm_collection_series(
+                    "col-123",
+                    CollectionConfirmSeriesRequest(series_raw="Cosmic Rangers"),
+                )
+                self.assertEqual(series_confirmed.confirmed_count, 3)
+                self.assertEqual(series_confirmed.series_raw, "Cosmic Rangers")
+
+                with self.assertRaises(NotFoundError) as ctx_nf:
+                    confirm_collection_series(
+                        "missing-col",
+                        CollectionConfirmSeriesRequest(series_raw="Cosmic Rangers"),
+                    )
+                self.assertEqual(ctx_nf.exception.status_code, 404)
+                self.assertEqual(ctx_nf.exception.code, "COLLECTION_NOT_FOUND")
 
                 exported = export_collection("col-123", format="csv", only_actionable=True)
                 self.assertEqual(exported.media_type, "text/csv; charset=utf-8")

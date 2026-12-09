@@ -2,6 +2,8 @@ export type {
   AuditSnapshotHistoryPoint,
   AuditSnapshotSummary,
   CollectionConfirmMatchRequest,
+  CollectionConfirmSeriesRequest,
+  CollectionConfirmSeriesResponse,
   CollectionGapBreakdown,
   CollectionItemRecord,
   CollectionItemsPage,

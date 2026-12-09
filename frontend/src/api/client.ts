@@ -3,6 +3,8 @@ import type {
   AuditSnapshotSummary,
   AuditTargetsQuery,
   CollectionConfirmMatchRequest,
+  CollectionConfirmSeriesRequest,
+  CollectionConfirmSeriesResponse,
   CollectionItemRecord,
   CollectionItemsPage,
   CollectionItemsQuery,
@@ -305,6 +307,20 @@ export const apiClient = {
     const payload: CollectionConfirmMatchRequest = { gcd_issue_id: gcdIssueId };
     return requestJson<CollectionItemRecord>(
       `/collections/${encodeURIComponent(collectionId)}/items/${encodeURIComponent(itemId)}/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  confirmCollectionSeries(
+    collectionId: string,
+    seriesRaw: string,
+  ): Promise<CollectionConfirmSeriesResponse> {
+    const payload: CollectionConfirmSeriesRequest = { series_raw: seriesRaw };
+    return requestJson<CollectionConfirmSeriesResponse>(
+      `/collections/${encodeURIComponent(collectionId)}/series/confirm`,
       {
         method: "POST",
         body: JSON.stringify(payload),

@@ -21,6 +21,7 @@ from backend.collection.normalizer import normalize_and_deduplicate_rows
 from backend.collection.parsers import parse_collection_bytes, sanitize_csv_cell
 from backend.gcd_db.connection import list_tables, open_workbench_db, validate_safe_path
 from shared.schemas.models import (
+    CollectionConfirmSeriesResponse,
     CollectionGapBreakdown,
     CollectionItemRecord,
     CollectionItemsPage,
@@ -582,6 +583,99 @@ def confirm_collection_item_match(
         return updated_record
     except sqlite3.Error as exc:
         raise CollectionError(f"Failed to confirm collection match: {exc}") from exc
+    finally:
+        wb_conn.close()
+
+
+def confirm_series_matches(
+    workbench_db_path: Path | str,
+    collection_id: str,
+    series_raw: str,
+    *,
+    base_dir: Path | str | None = None,
+) -> CollectionConfirmSeriesResponse:
+    """Promote all matched 'likely_verify' items in a given series_raw to confirmed EXACT."""
+    resolved_wb = validate_safe_path(workbench_db_path, base_dir=base_dir, must_exist=False)
+    if not resolved_wb.is_file():
+        raise CollectionNotFoundError(f"Collection '{collection_id}' not found.")
+
+    wb_conn = open_workbench_db(resolved_wb, base_dir=base_dir, create_parents=False)
+    try:
+        if "collections" not in list_tables(wb_conn):
+            raise CollectionNotFoundError(f"Collection '{collection_id}' not found.")
+        with wb_conn:
+            purge_expired_collections(wb_conn)
+            col_row = wb_conn.execute(
+                "SELECT summary_json FROM collections WHERE collection_id = ?",
+                (collection_id,),
+            ).fetchone()
+            if col_row is None:
+                raise CollectionNotFoundError(f"Collection '{collection_id}' not found.")
+
+            old_summary = CollectionSummary.model_validate_json(str(col_row["summary_json"]))
+            all_rows = wb_conn.execute(
+                "SELECT record_json FROM collection_items WHERE collection_id = ? ORDER BY rowid ASC",
+                (collection_id,),
+            ).fetchall()
+
+            confirmed_count = 0
+            updated_records: list[CollectionItemRecord] = []
+            for row in all_rows:
+                rec = CollectionItemRecord.model_validate_json(str(row["record_json"]))
+                if (
+                    rec.series_raw == series_raw
+                    and rec.match_status == MatchStatus.LIKELY_VERIFY
+                    and rec.gcd_issue_id is not None
+                ):
+                    reasons = list(rec.match_reasons)
+                    if "series batch confirmed by contributor" not in reasons:
+                        reasons.append("series batch confirmed by contributor")
+                    rec = rec.model_copy(
+                        update={
+                            "match_status": MatchStatus.EXACT,
+                            "match_tier": MatchTier.MANUAL_OVERRIDE,
+                            "match_confidence": 1.0,
+                            "match_reasons": reasons,
+                        }
+                    )
+                    row_tup = _item_row_tuple(rec)
+                    wb_conn.execute(
+                        """
+                        UPDATE collection_items
+                        SET match_status = ?, match_tier = ?, record_json = ?
+                        WHERE collection_id = ? AND item_id = ?
+                        """,
+                        (row_tup[3], row_tup[4], row_tup[11], collection_id, rec.item_id),
+                    )
+                    confirmed_count += 1
+                updated_records.append(rec)
+
+            if confirmed_count > 0:
+                new_summary = _compute_summary(
+                    collection_id=old_summary.collection_id,
+                    name=old_summary.name,
+                    filename=old_summary.filename,
+                    source_format=old_summary.source_format,
+                    ephemeral=old_summary.ephemeral,
+                    created_at=old_summary.created_at,
+                    expires_at=old_summary.expires_at,
+                    total_rows=old_summary.total_rows,
+                    duplicate_copies=old_summary.duplicate_copies,
+                    warnings=old_summary.warnings,
+                    records=updated_records,
+                )
+                wb_conn.execute(
+                    "UPDATE collections SET summary_json = ? WHERE collection_id = ?",
+                    (new_summary.model_dump_json(), collection_id),
+                )
+
+            return CollectionConfirmSeriesResponse(
+                collection_id=collection_id,
+                series_raw=series_raw,
+                confirmed_count=confirmed_count,
+            )
+    except sqlite3.Error as exc:
+        raise CollectionError(f"Failed to confirm series matches: {exc}") from exc
     finally:
         wb_conn.close()
 

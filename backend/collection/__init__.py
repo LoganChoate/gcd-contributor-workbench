@@ -10,6 +10,7 @@ from backend.collection.exceptions import (
 from backend.collection.parsers import MAX_COLLECTION_BYTES, sanitize_csv_cell
 from backend.collection.storage import (
     confirm_collection_item_match,
+    confirm_series_matches,
     delete_collection,
     export_collection_action_plan,
     get_collection_summary,
@@ -31,6 +32,7 @@ __all__ = [
     "get_collection_summary",
     "query_collection_items",
     "confirm_collection_item_match",
+    "confirm_series_matches",
     "export_collection_action_plan",
     "delete_collection",
 ]

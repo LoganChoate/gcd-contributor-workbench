@@ -94,6 +94,7 @@ export function CollectionView({
   const [loadingItems, setLoadingItems] = useState(false);
   const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
+  const [confirmingSeries, setConfirmingSeries] = useState<string | null>(null);
   const [openingIssueId, setOpeningIssueId] = useState<number | null>(null);
 
   const activeCollection = useMemo(
@@ -244,7 +245,7 @@ export function CollectionView({
       setUploadError(
         err instanceof Error
           ? err.message
-          : "Collection import failed. Verify file format and size (max 15 MB).",
+          : "Collection import failed. Verify file format and size (max 50 MB).",
       );
     } finally {
       setUploading(false);
@@ -301,6 +302,32 @@ export function CollectionView({
       );
     } finally {
       setConfirmingKey(null);
+    }
+  };
+
+  const handleConfirmSeries = async (seriesRaw: string) => {
+    if (!activeId || !seriesRaw) return;
+    if (offlinePreview) {
+      setActionBanner(
+        `Confirmed all verify items in "${seriesRaw}" in Offline Preview mode.`,
+      );
+      return;
+    }
+    setConfirmingSeries(seriesRaw);
+    try {
+      const res = await apiClient.confirmCollectionSeries(activeId, seriesRaw);
+      await Promise.all([loadItems(), loadCollectionsList(activeId)]);
+      setActionBanner(
+        `Confirmed ${res.confirmed_count} item${res.confirmed_count === 1 ? "" : "s"} in "${res.series_raw}".`,
+      );
+    } catch (err) {
+      setUploadError(
+        err instanceof Error
+          ? err.message
+          : "Failed to bulk-confirm series matches.",
+      );
+    } finally {
+      setConfirmingSeries(null);
     }
   };
 
@@ -454,10 +481,13 @@ export function CollectionView({
           <div className="flex flex-col justify-between gap-3 md:flex-row md:items-center">
             <div className="space-y-1">
               <div className="text-xs font-semibold text-slate-800">
-                Drop a collection file here (.csv, .tsv, .xml, .txt — max 15 MB)
+                Drop a collection file here (.xml, .csv, .tsv, .txt — max 50 MB)
               </div>
               <div className="text-[11px] text-slate-500">
-                Supports CLZ Comic Collector CSV/XML, League of Comic Geeks CSV, ComicBase/Excel CSV/TSV, and shelf-list TXT.
+                Preferred order for maximum data richness:{" "}
+                <strong className="text-slate-700">1. XML</strong> (CLZ XML — Barcodes, Cover Dates, Country, Imprint, Cover Price) →{" "}
+                <strong className="text-slate-700">2. CSV / TSV</strong> (League of Comic Geeks, ComicBase, CLZ CSV, spreadsheets) →{" "}
+                <strong className="text-slate-700">3. TXT</strong> (shelf lists &amp; ranges).
               </div>
             </div>
 
@@ -860,6 +890,49 @@ export function CollectionView({
                       {/* Expandable Parity & Discrepancy Inspector */}
                       {isExpanded && (
                         <div className="border-t border-slate-200 bg-white p-4 text-xs space-y-4 rounded-b-xl">
+                          {(item.barcode_raw ||
+                            item.cover_date_raw ||
+                            item.country_raw ||
+                            item.imprint_raw ||
+                            item.cover_price_raw ||
+                            item.grade) && (
+                            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-[11px]">
+                              <span className="font-semibold text-slate-600 mr-1">
+                                Source Metadata:
+                              </span>
+                              {item.barcode_raw && (
+                                <span className="rounded bg-white px-2 py-0.5 font-mono text-slate-800 border border-slate-200">
+                                  Barcode: {item.barcode_raw}
+                                </span>
+                              )}
+                              {item.cover_date_raw && (
+                                <span className="rounded bg-white px-2 py-0.5 text-slate-800 border border-slate-200">
+                                  Cover Date: {item.cover_date_raw}
+                                </span>
+                              )}
+                              {item.country_raw && (
+                                <span className="rounded bg-white px-2 py-0.5 text-slate-800 border border-slate-200">
+                                  Country: {item.country_raw}
+                                </span>
+                              )}
+                              {item.imprint_raw && (
+                                <span className="rounded bg-white px-2 py-0.5 text-slate-800 border border-slate-200">
+                                  Imprint: {item.imprint_raw}
+                                </span>
+                              )}
+                              {item.cover_price_raw && (
+                                <span className="rounded bg-white px-2 py-0.5 text-slate-800 border border-slate-200">
+                                  Cover Price: {item.cover_price_raw}
+                                </span>
+                              )}
+                              {item.grade && (
+                                <span className="rounded bg-white px-2 py-0.5 text-slate-800 border border-slate-200">
+                                  Grade: {item.grade}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
                           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                             <div>
                               <h3 className="font-bold uppercase tracking-wider text-slate-700 text-[11px] mb-2">
@@ -908,9 +981,26 @@ export function CollectionView({
                             </div>
 
                             <div>
-                              <h3 className="font-bold uppercase tracking-wider text-slate-700 text-[11px] mb-2">
-                                Match Reasons & Candidate Overrides
-                              </h3>
+                              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                                <h3 className="font-bold uppercase tracking-wider text-slate-700 text-[11px]">
+                                  Match Reasons & Candidate Overrides
+                                </h3>
+                                {item.match_status === "likely_verify" &&
+                                  item.gcd_issue_id && (
+                                    <button
+                                      type="button"
+                                      disabled={confirmingSeries === item.series_raw}
+                                      onClick={() =>
+                                        void handleConfirmSeries(item.series_raw)
+                                      }
+                                      className="rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-amber-300 hover:bg-slate-800 disabled:opacity-50"
+                                    >
+                                      {confirmingSeries === item.series_raw
+                                        ? "Confirming..."
+                                        : "Confirm All in Series"}
+                                    </button>
+                                  )}
+                              </div>
                               {item.match_reasons.length > 0 && (
                                 <ul className="mb-3 list-disc space-y-1 pl-4 text-[11px] text-slate-600">
                                   {item.match_reasons.map((r, i) => (

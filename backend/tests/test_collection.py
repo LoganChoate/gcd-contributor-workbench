@@ -16,6 +16,7 @@ from backend.collection import (
     CollectionTooLargeError,
     UnsupportedFormatError,
     confirm_collection_item_match,
+    confirm_series_matches,
     delete_collection,
     export_collection_action_plan,
     get_collection_summary,
@@ -380,6 +381,188 @@ class CollectionMatchingAndStorageTests(unittest.TestCase):
             # Marvel UK stays matched as legitimate Marvel imprint
             uk = items["UK Exclusive"]
             self.assertEqual(uk.gcd_issue_id, 60041)
+
+    def test_clz_v14_xml_50mb_cap_and_six_parity_upgrades(self) -> None:
+        self.assertEqual(MAX_COLLECTION_BYTES, 50 * 1024 * 1024)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            dump_path = _build_collection_test_gcd(tmp / "gcd.db")
+            conn = sqlite3.connect(dump_path)
+            conn.executemany(
+                """INSERT INTO gcd_series
+                   (id, name, sort_name, year_began, year_ended, publisher_id, country_id, language_id, is_current, issue_count, deleted)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 5, 0)""",
+                [
+                    (7000, "The Uncanny X-Men", "Uncanny X-Men", 1981, 2011, 30, 1, 1),
+                    (7001, "The X-Men", "X-Men", 1963, 1981, 30, 1, 1),
+                    (7002, "Savage Dragon", "Savage Dragon", 2010, 2020, 30, 1, 1),
+                    (7003, "Excalibur: Mojo Mayhem", "Excalibur: Mojo Mayhem", 1989, 1989, 30, 1, 1),
+                    (7004, "Amazing Spider-Man", "Amazing Spider-Man", 2014, 2015, 30, 1, 1),
+                    (7005, "ベルセルク [Berserk]", "Berserk", 1990, 2021, 50, 2, 2),
+                    (7006, "Conan the King", "Conan the King", 1984, 1989, 30, 1, 1),
+                    (7007, "Elektra", "Elektra", 1996, 1998, 30, 1, 1),
+                    (7008, "Doctor Strange", "Doctor Strange", 1974, 1987, 30, 1, 1),
+                    (7009, "Tyson Hesse's Diesel", "Tyson Hesse's Diesel", 2015, 2016, 30, 1, 1),
+                    (7010, "Captain America / Citizen V '98", "Captain America / Citizen V '98", 1998, 1998, 30, 1, 1),
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO gcd_issue
+                   (id, series_id, number, publication_date, key_date, price, page_count, barcode, is_indexed, deleted)
+                   VALUES (?, ?, ?, ?, ?, ?, 32.0, ?, 10, 0)""",
+                [
+                    (70001, 7000, "142", "Feb 1981", "1981-02-00", "0.50 USD", ""),
+                    (70011, 7001, "94", "Aug 1975", "1975-08-00", "0.25 USD", ""),
+                    (70021, 7002, "13", "Aug 2016", "2016-08-00", "3.99 USD", ""),
+                    (70031, 7003, "[nn]", "Dec 1989", "1989-12-00", "4.95 USD", ""),
+                    (70041, 7004, "1 (1.2)", "Jun 2014", "2014-06-00", "3.99 USD", ""),
+                    (70042, 7004, "1", "Jun 2014", "2014-06-00", "3.99 USD", "75960607901800111"),
+                    (70043, 7004, "2", "Jul 2014", "2014-07-00", "3.99 USD", "75960607901800211"),
+                    (70051, 7005, "1", "Dec 1990", "1990-12-00", "500 JPY", ""),
+                    (70061, 7006, "8", "Dec 1981", "1981-12-00", "0.60 USD", ""),
+                    (70071, 7007, "2", "Dec 1996", "1996-12-00", "1.95 USD", ""),
+                    (70081, 7008, "5", "Dec 1974", "1974-12-00", "0.25 USD", ""),
+                    (70091, 7009, "1", "Sep 2015", "2015-09-00", "3.99 USD", ""),
+                    (70101, 7010, "[nn]", "1998", "1998-00-00", "2.99 USD", ""),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            wb_path = tmp / "workbench.db"
+            build_fts_sidecar(dump_path, wb_path)
+            run_audit_snapshot(dump_path, wb_path)
+
+            xml_bytes = (
+                "<collectorz><comiclist>"
+                # 1. Exact 17-digit barcode + XML v14 fields (<edition>, <coverdate>, <country>, <imprint>, <coverprice>, <quantity>)
+                "<comic><mainsection><series><displayname>Amazing Spider-Man</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><issueext>A</issueext><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<imprint><displayname>Marvel Knights</displayname></imprint>"
+                "<edition><displayname>Alex Ross Cover</displayname></edition>"
+                "<coverdate><date>2014/06</date><displaydate>Jun 2014</displaydate></coverdate>"
+                "<releasedate><displaydate>Apr 2014</displaydate></releasedate>"
+                "<country><displayname>USA</displayname></country><language><displayname>English</displayname></language>"
+                "<coverprice>3.99</coverprice><barcode>75960607901800111</barcode><quantity>2</quantity></comic>"
+                # 2. 12-digit base UPC collision guard -> must match #2 via issue number, NOT #1!
+                "<comic><mainsection><series><displayname>Amazing Spider-Man</displayname></series></mainsection>"
+                "<issuenr>2</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Jul 2014</displaydate></coverdate><barcode>759606079018</barcode><quantity>1</quantity></comic>"
+                # 3. Parenthesized decimal 1 (1.2)
+                "<comic><mainsection><series><displayname>Amazing Spider-Man</displayname></series></mainsection>"
+                "<issuenr>1.2</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Jun 2014</displaydate></coverdate><quantity>1</quantity></comic>"
+                # 4. Date-divergence guard: 1994 Savage Dragon #13 vs 2016 series -> MUST NOT be EXACT
+                "<comic><mainsection><series><displayname>Savage Dragon</displayname></series></mainsection>"
+                "<issuenr>13</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Oct 1994</displaydate></coverdate><quantity>1</quantity></comic>"
+                # 5. One-shot [nn] parity
+                "<comic><mainsection><series><displayname>Excalibur: Mojo Mayhem</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<format><displayname>Squarebound</displayname></format>"
+                "<coverdate><displaydate>Dec 1989</displaydate></coverdate><quantity>1</quantity></comic>"
+                # 6. Bilingual [English] series extraction (Hakusensha / Berserk #1)
+                "<comic><mainsection><series><displayname>Berserk</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Jets Comics</displayname></publisher>"
+                "<country><displayname>Japan</displayname></country>"
+                "<coverdate><displaydate>Dec 1990</displaydate></coverdate><quantity>1</quantity></comic>"
+                # 7. Mid-run rename fallthrough: Uncanny X-Men (1981 starts at #142) #94 -> The X-Men #94
+                "<comic><mainsection><series><displayname>Uncanny X-Men, Vol. 1</displayname></series></mainsection>"
+                "<issuenr>94</issuenr><issueext>A</issueext><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Aug 1975</displaydate></coverdate><quantity>1</quantity></comic>"
+                # 8. Slash-split, colon-subtitle, abbreviation, possessive, split-annual
+                "<comic><mainsection><series><displayname>King Conan / Conan the King</displayname></series></mainsection>"
+                "<issuenr>8</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Dec 1981</displaydate></coverdate><quantity>1</quantity></comic>"
+                "<comic><mainsection><series><displayname>Elektra: Root of Evil</displayname></series></mainsection>"
+                "<issuenr>2</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Dec 1996</displaydate></coverdate><quantity>1</quantity></comic>"
+                "<comic><mainsection><series><displayname>Dr. Strange</displayname></series></mainsection>"
+                "<issuenr>5</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Dec 1974</displaydate></coverdate><quantity>1</quantity></comic>"
+                "<comic><mainsection><series><displayname>Tyson Hesse Diesel</displayname></series></mainsection>"
+                "<issuenr>1</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Sep 2015</displaydate></coverdate><quantity>1</quantity></comic>"
+                "<comic><mainsection><series><displayname>Captain America Annual</displayname></series></mainsection>"
+                "<issuenr>1998</issuenr><publisher><displayname>Marvel Comics</displayname></publisher>"
+                "<coverdate><displaydate>Dec 1998</displaydate></coverdate><quantity>1</quantity></comic>"
+                "</comiclist></collectorz>"
+            ).encode("utf-8")
+
+            summary = import_collection_bytes(xml_bytes, "clz_v14.xml", dump_path, wb_path)
+            self.assertEqual(summary.source_format, CollectionSourceFormat.CLZ_XML)
+            self.assertEqual(summary.duplicate_copies, 1)  # quantity=2 on item #1
+
+            all_items = query_collection_items(wb_path, summary.collection_id, limit=50).items
+            by_key = {(it.series_raw, it.issue_raw): it for it in all_items}
+
+            asm1 = by_key[("Amazing Spider-Man", "1A")]
+            self.assertEqual(asm1.gcd_issue_id, 70042)
+            self.assertEqual(asm1.match_tier, MatchTier.BARCODE_ISBN)
+            self.assertEqual(asm1.copy_count, 2)
+            self.assertEqual(asm1.cover_date_raw, "Jun 2014")
+            self.assertEqual(asm1.country_raw, "USA")
+            self.assertEqual(asm1.imprint_raw, "Marvel Knights")
+            self.assertEqual(asm1.cover_price_raw, "3.99")
+            self.assertEqual(asm1.variant_description, "Alex Ross Cover")
+
+            asm2 = by_key[("Amazing Spider-Man", "2")]
+            self.assertEqual(asm2.gcd_issue_id, 70043)
+            self.assertEqual(asm2.match_tier, MatchTier.BARCODE_ISBN)
+
+            asm12 = by_key[("Amazing Spider-Man", "1.2")]
+            self.assertEqual(asm12.gcd_issue_id, 70041)
+
+            sd = by_key[("Savage Dragon", "13")]
+            self.assertNotEqual(sd.match_status, MatchStatus.EXACT)
+            self.assertNotEqual(sd.match_status, MatchStatus.LIKELY_VERIFY)
+
+            mojo = by_key[("Excalibur: Mojo Mayhem", "1")]
+            self.assertEqual(mojo.gcd_issue_id, 70031)
+            self.assertEqual(mojo.match_status, MatchStatus.EXACT)
+
+            bz = by_key[("Berserk", "1")]
+            self.assertEqual(bz.gcd_issue_id, 70051)
+            self.assertEqual(bz.match_status, MatchStatus.EXACT)
+
+            uxm94 = by_key[("Uncanny X-Men, Vol. 1", "94A")]
+            self.assertEqual(uxm94.gcd_issue_id, 70011)
+
+            self.assertEqual(by_key[("King Conan / Conan the King", "8")].gcd_issue_id, 70061)
+            self.assertEqual(by_key[("Elektra: Root of Evil", "2")].gcd_issue_id, 70071)
+            self.assertEqual(by_key[("Dr. Strange", "5")].gcd_issue_id, 70081)
+            self.assertEqual(by_key[("Tyson Hesse Diesel", "1")].gcd_issue_id, 70091)
+            self.assertEqual(by_key[("Captain America Annual", "1998")].gcd_issue_id, 70101)
+
+            # Test bulk confirm_series_matches on any likely_verify series
+            conn = sqlite3.connect(wb_path)
+            conn.execute(
+                "UPDATE collection_items SET match_status = 'likely_verify' WHERE collection_id = ? AND item_id = ?",
+                (summary.collection_id, uxm94.item_id),
+            )
+            row_json = conn.execute(
+                "SELECT record_json FROM collection_items WHERE collection_id = ? AND item_id = ?",
+                (summary.collection_id, uxm94.item_id),
+            ).fetchone()[0]
+            import json as _json
+            rec_obj = _json.loads(row_json)
+            rec_obj["match_status"] = "likely_verify"
+            conn.execute(
+                "UPDATE collection_items SET record_json = ? WHERE collection_id = ? AND item_id = ?",
+                (_json.dumps(rec_obj), summary.collection_id, uxm94.item_id),
+            )
+            conn.commit()
+            conn.close()
+
+            bulk_resp = confirm_series_matches(
+                wb_path, summary.collection_id, "Uncanny X-Men, Vol. 1"
+            )
+            self.assertEqual(bulk_resp.confirmed_count, 1)
+            after_uxm = query_collection_items(
+                wb_path, summary.collection_id, q="Uncanny X-Men"
+            ).items[0]
+            self.assertEqual(after_uxm.match_status, MatchStatus.EXACT)
+            self.assertEqual(after_uxm.match_tier, MatchTier.MANUAL_OVERRIDE)
 
 
 if __name__ == "__main__":
