@@ -1,4 +1,14 @@
-"""UTF-8 GCD Issue & Sequences TSV importer and exporter."""
+"""UTF-8 GCD Issue & Sequences TSV importer and exporter.
+
+Matches upstream GrandComicsDatabase/gcd-django `apps/oi/import_export.py`:
+- Headerless tab-separated lines (UTF-8 without BOM).
+- `issue.tsv` matches `import_issue_from_file`: line 1 is the issue row
+  (10..19 fields; we emit the 14 canonical issue columns), followed by
+  optional sequence rows (10..18 fields; we emit 16 canonical sequence columns).
+- `sequences.tsv` matches `import_sequences_from_file`: sequence rows only.
+- `volume == ""` encodes `no_volume=True` per upstream `_parse_volume`.
+- `"none"` encodes `no_<field>=True` for editing, isbn, barcode, and story credits.
+"""
 
 from __future__ import annotations
 
@@ -15,27 +25,41 @@ from .exceptions import TsvExportError, TsvImportError
 MAX_TSV_BYTES = 5 * 1024 * 1024  # 5 MiB guard against oversized payloads
 MAX_SEQUENCE_ROWS = 2000
 
+MIN_ISSUE_FIELDS = 10
+MAX_ISSUE_FIELDS = 19
+MIN_SEQUENCE_FIELDS = 10
+MAX_SEQUENCE_FIELDS = 18
+
+# Exact upstream column order from GrandComicsDatabase/gcd-django apps/oi/import_export.py
 ISSUE_FIELDS: tuple[str, ...] = (
     "number",
     "volume",
     "indicia_publisher",
-    "brand",
+    "brand_emblem",
     "publication_date",
     "key_date",
     "indicia_frequency",
     "price",
     "page_count",
     "editing",
-    "barcode",
     "isbn",
-    "on_sale_date",
     "notes",
+    "barcode",
+    "on_sale_date",
 )
 
-SEQUENCE_FIELDS: tuple[str, ...] = (
-    "sequence_number",
-    "type",
+UPSTREAM_ISSUE_EXTENDED_FIELDS: tuple[str, ...] = ISSUE_FIELDS + (
     "title",
+    "indicia_printer",
+    "rating",
+    "reprint_notes",
+    "keywords",
+)
+
+# Exact upstream column order from GrandComicsDatabase/gcd-django apps/oi/import_export.py
+SEQUENCE_FIELDS: tuple[str, ...] = (
+    "title",
+    "type",
     "feature",
     "page_count",
     "script",
@@ -47,9 +71,14 @@ SEQUENCE_FIELDS: tuple[str, ...] = (
     "genre",
     "characters",
     "job_number",
-    "synopsis",
     "reprint_notes",
+    "synopsis",
     "notes",
+)
+
+UPSTREAM_SEQUENCE_EXTENDED_FIELDS: tuple[str, ...] = SEQUENCE_FIELDS + (
+    "keywords",
+    "first_line",
 )
 
 
@@ -77,6 +106,14 @@ def _format_nullable_flag_field(value: str, no_flag: bool, field_path: str) -> s
     return cleaned
 
 
+def _format_volume_field(volume: str, no_volume: bool) -> str:
+    cleaned = _sanitize_export_cell(volume, "issue.volume")
+    # Upstream gcd-django `_parse_volume`: empty string sets no_volume=True.
+    if no_volume and not cleaned.strip():
+        return ""
+    return cleaned
+
+
 def _format_sequence_title(seq: SequenceDraft, idx: int) -> str:
     title = _sanitize_export_cell(seq.title, f"sequences[{idx}].title")
     if seq.title_inferred and title:
@@ -86,15 +123,14 @@ def _format_sequence_title(seq: SequenceDraft, idx: int) -> str:
     return title
 
 
-def _encode_tsv_rows(header: tuple[str, ...], rows: list[list[str]]) -> str:
-    lines = ["\t".join(header)]
-    for row in rows:
-        lines.append("\t".join(row))
-    return "\n".join(lines) + "\n"
+def _encode_headerless_rows(rows: list[list[str]]) -> str:
+    if not rows:
+        return ""
+    return "\n".join("\t".join(row) for row in rows) + "\n"
 
 
 def export_issue_tsv_bundle(draft: IssueDraft) -> TsvExportBundle:
-    """Serialize an IssueDraft into UTF-8 (no BOM, \\n) GCD issue.tsv and sequences.tsv."""
+    """Serialize an IssueDraft into upstream-compatible UTF-8 (no BOM) GCD TSVs."""
     if not isinstance(draft, IssueDraft):
         raise TsvExportError(
             "Invalid draft payload: expected an IssueDraft instance.",
@@ -103,7 +139,7 @@ def export_issue_tsv_bundle(draft: IssueDraft) -> TsvExportBundle:
 
     issue_row = [
         _sanitize_export_cell(draft.number, "issue.number"),
-        _format_nullable_flag_field(draft.volume, draft.no_volume, "issue.volume"),
+        _format_volume_field(draft.volume, draft.no_volume),
         _sanitize_export_cell(draft.indicia_publisher, "issue.indicia_publisher"),
         _sanitize_export_cell(draft.brand, "issue.brand"),
         _sanitize_export_cell(draft.publication_date, "issue.publication_date"),
@@ -112,19 +148,19 @@ def export_issue_tsv_bundle(draft: IssueDraft) -> TsvExportBundle:
         _sanitize_export_cell(draft.price, "issue.price"),
         _format_page_count(draft.page_count, draft.page_count_uncertain),
         _format_nullable_flag_field(draft.editing, draft.no_editing, "issue.editing"),
-        _format_nullable_flag_field(draft.barcode, draft.no_barcode, "issue.barcode"),
         _format_nullable_flag_field(draft.isbn, draft.no_isbn, "issue.isbn"),
-        _sanitize_export_cell(draft.on_sale_date, "issue.on_sale_date"),
         _sanitize_export_cell(draft.notes, "issue.notes"),
+        _format_nullable_flag_field(draft.barcode, draft.no_barcode, "issue.barcode"),
+        _sanitize_export_cell(draft.on_sale_date, "issue.on_sale_date"),
     ]
 
+    ordered_sequences = sorted(draft.sequences, key=lambda s: s.sequence_number)
     sequence_rows: list[list[str]] = []
-    for idx, seq in enumerate(draft.sequences):
+    for idx, seq in enumerate(ordered_sequences):
         sequence_rows.append(
             [
-                str(seq.sequence_number),
-                _sanitize_export_cell(seq.story_type.value, f"sequences[{idx}].story_type"),
                 _format_sequence_title(seq, idx),
+                _sanitize_export_cell(seq.story_type.value, f"sequences[{idx}].story_type"),
                 _sanitize_export_cell(seq.feature, f"sequences[{idx}].feature"),
                 _format_page_count(seq.page_count, seq.page_count_uncertain),
                 _format_nullable_flag_field(seq.script, seq.no_script, f"sequences[{idx}].script"),
@@ -136,14 +172,16 @@ def export_issue_tsv_bundle(draft: IssueDraft) -> TsvExportBundle:
                 _sanitize_export_cell(seq.genre, f"sequences[{idx}].genre"),
                 _sanitize_export_cell(seq.characters, f"sequences[{idx}].characters"),
                 _sanitize_export_cell(seq.job_number, f"sequences[{idx}].job_number"),
-                _sanitize_export_cell(seq.synopsis, f"sequences[{idx}].synopsis"),
                 _sanitize_export_cell(seq.reprint_notes, f"sequences[{idx}].reprint_notes"),
+                _sanitize_export_cell(seq.synopsis, f"sequences[{idx}].synopsis"),
                 _sanitize_export_cell(seq.notes, f"sequences[{idx}].notes"),
             ]
         )
 
-    issue_tsv_content = _encode_tsv_rows(ISSUE_FIELDS, [issue_row])
-    sequences_tsv_content = _encode_tsv_rows(SEQUENCE_FIELDS, sequence_rows)
+    # Upstream comics.org `import_issue_from_file` expects line 1 = issue, lines 2+ = sequences.
+    issue_tsv_content = _encode_headerless_rows([issue_row, *sequence_rows])
+    # Upstream comics.org `import_sequences_from_file` expects sequence lines only (no header).
+    sequences_tsv_content = _encode_headerless_rows(sequence_rows)
     validation_report = validate_issue_draft(draft)
 
     return TsvExportBundle(
@@ -200,9 +238,12 @@ def _decode_and_guard_tsv(raw: str | bytes, label: str) -> list[str]:
             code="INVALID_INPUT_TYPE",
         )
 
+    # Upstream comics.org `export_issue_to_file` emits CRLF (`\r\n`); normalize cleanly,
+    # while still rejecting lone `\r` or other disallowed control characters.
+    text = text.replace("\r\n", "\n")
     if "\r" in text:
         raise TsvImportError(
-            f"{label} contains carriage return (\\r); use Unix (\\n) line endings.",
+            f"{label} contains stray carriage return (\\r); use standard line endings.",
             code="INVALID_LINE_ENDING",
         )
 
@@ -219,7 +260,15 @@ def _decode_and_guard_tsv(raw: str | bytes, label: str) -> list[str]:
     if not text.strip():
         return []
 
-    return text.rstrip("\n").split("\n")
+    lines = text.rstrip("\n").split("\n")
+    for idx, line in enumerate(lines, start=1):
+        if not line.strip():
+            raise TsvImportError(
+                f"{label} contains an embedded empty line at row {idx}.",
+                code="EMPTY_LINE",
+                row_number=idx,
+            )
+    return lines
 
 
 def _parse_page_count(raw: str, field_path: str, row_number: int) -> tuple[float | None, bool]:
@@ -250,175 +299,161 @@ def _parse_page_count(raw: str, field_path: str, row_number: int) -> tuple[float
 
 
 def _parse_nullable_flag_field(raw: str) -> tuple[str, bool]:
-    if raw.strip() == "none":
+    if raw.strip().lower() == "none":
         return "", True
-    return raw, False
+    return raw.strip(), False
+
+
+def _parse_volume_field(raw: str) -> tuple[str, bool]:
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() == "none":
+        return "", True
+    return cleaned, False
 
 
 def _parse_sequence_title(raw: str) -> tuple[str, bool]:
-    if len(raw) >= 2 and raw.startswith("[") and raw.endswith("]"):
-        return raw[1:-1], True
-    return raw, False
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned.startswith("[") and cleaned.endswith("]"):
+        return cleaned[1:-1], True
+    return cleaned, False
+
+
+def _parse_sequence_lines(
+    data_lines: list[str],
+    label: str,
+    start_row_number: int = 1,
+) -> list[SequenceDraft]:
+    if len(data_lines) > MAX_SEQUENCE_ROWS:
+        raise TsvImportError(
+            f"{label} exceeds maximum of {MAX_SEQUENCE_ROWS} sequence rows.",
+            code="TOO_MANY_ROWS",
+        )
+
+    sequences: list[SequenceDraft] = []
+    for seq_index, line in enumerate(data_lines):
+        row_idx = start_row_number + seq_index
+        cells = line.split("\t")
+        if not (MIN_SEQUENCE_FIELDS <= len(cells) <= MAX_SEQUENCE_FIELDS):
+            raise TsvImportError(
+                f"{label} row {row_idx} has {len(cells)} columns; expected between {MIN_SEQUENCE_FIELDS} and {MAX_SEQUENCE_FIELDS}.",
+                code="MALFORMED_ROW",
+                row_number=row_idx,
+            )
+        padded = cells + [""] * (MAX_SEQUENCE_FIELDS - len(cells))
+        seq_map = dict(zip(UPSTREAM_SEQUENCE_EXTENDED_FIELDS, padded))
+
+        raw_type = seq_map["type"].strip().lower()
+        try:
+            story_type = StoryType(raw_type)
+        except ValueError as exc:
+            raise TsvImportError(
+                f"Invalid story type '{seq_map['type']}' at row {row_idx}.",
+                code="INVALID_STORY_TYPE",
+                field_path=f"sequences[{seq_index}].story_type",
+                row_number=row_idx,
+            ) from exc
+
+        title, title_inferred = _parse_sequence_title(seq_map["title"])
+        seq_pages, seq_pages_uncertain = _parse_page_count(
+            seq_map["page_count"], f"sequences[{seq_index}].page_count", row_idx
+        )
+        script, no_script = _parse_nullable_flag_field(seq_map["script"])
+        pencils, no_pencils = _parse_nullable_flag_field(seq_map["pencils"])
+        inks, no_inks = _parse_nullable_flag_field(seq_map["inks"])
+        colors, no_colors = _parse_nullable_flag_field(seq_map["colors"])
+        letters, no_letters = _parse_nullable_flag_field(seq_map["letters"])
+        seq_editing, no_seq_editing = _parse_nullable_flag_field(seq_map["editing"])
+
+        sequences.append(
+            SequenceDraft(
+                sequence_number=seq_index,
+                story_type=story_type,
+                title=title,
+                title_inferred=title_inferred,
+                feature=seq_map["feature"].strip(),
+                page_count=seq_pages,
+                page_count_uncertain=seq_pages_uncertain,
+                script=script,
+                pencils=pencils,
+                inks=inks,
+                colors=colors,
+                letters=letters,
+                editing=seq_editing,
+                no_script=no_script,
+                no_pencils=no_pencils,
+                no_inks=no_inks,
+                no_colors=no_colors,
+                no_letters=no_letters,
+                no_editing=no_seq_editing,
+                genre=seq_map["genre"].strip(),
+                characters=seq_map["characters"].strip(),
+                job_number=seq_map["job_number"].strip(),
+                reprint_notes=seq_map["reprint_notes"].strip(),
+                synopsis=seq_map["synopsis"].strip(),
+                notes=seq_map["notes"].strip(),
+            )
+        )
+    return sequences
 
 
 def import_tsv_to_draft(
     issue_tsv: str,
     sequences_tsv: str | None = None,
 ) -> IssueDraft:
-    """Parse UTF-8 GCD issue.tsv and optional sequences.tsv into a canonical IssueDraft."""
+    """Parse upstream headerless UTF-8 GCD issue.tsv (and optional sequences.tsv) into IssueDraft."""
     issue_lines = _decode_and_guard_tsv(issue_tsv, "issue.tsv")
-    if len(issue_lines) < 2:
+    if not issue_lines:
         raise TsvImportError(
-            "issue.tsv must include a header row and exactly one issue data row.",
+            "issue.tsv must contain an issue data row.",
             code="MISSING_ISSUE_ROW",
         )
-    if len(issue_lines) > 2:
-        raise TsvImportError(
-            "issue.tsv must contain exactly one issue data row.",
-            code="MULTIPLE_ISSUE_ROWS",
-            row_number=3,
-        )
 
-    issue_header = issue_lines[0].split("\t")
-    if tuple(issue_header) != ISSUE_FIELDS:
+    issue_cells = issue_lines[0].split("\t")
+    if not (MIN_ISSUE_FIELDS <= len(issue_cells) <= MAX_ISSUE_FIELDS):
         raise TsvImportError(
-            "issue.tsv header columns do not match the GCD issue TSV specification.",
-            code="INVALID_HEADER",
+            f"issue.tsv row 1 has {len(issue_cells)} columns; expected between {MIN_ISSUE_FIELDS} and {MAX_ISSUE_FIELDS}.",
+            code="MALFORMED_ROW",
             row_number=1,
         )
 
-    issue_cells = issue_lines[1].split("\t")
-    if len(issue_cells) != len(ISSUE_FIELDS):
-        raise TsvImportError(
-            f"issue.tsv row 2 has {len(issue_cells)} columns; expected {len(ISSUE_FIELDS)}.",
-            code="MALFORMED_ROW",
-            row_number=2,
-        )
+    padded_issue = issue_cells + [""] * (MAX_ISSUE_FIELDS - len(issue_cells))
+    issue_map = dict(zip(UPSTREAM_ISSUE_EXTENDED_FIELDS, padded_issue))
 
-    issue_map = dict(zip(ISSUE_FIELDS, issue_cells))
-    volume, no_volume = _parse_nullable_flag_field(issue_map["volume"])
+    volume, no_volume = _parse_volume_field(issue_map["volume"])
     editing, no_editing = _parse_nullable_flag_field(issue_map["editing"])
-    barcode, no_barcode = _parse_nullable_flag_field(issue_map["barcode"])
     isbn, no_isbn = _parse_nullable_flag_field(issue_map["isbn"])
+    barcode, no_barcode = _parse_nullable_flag_field(issue_map["barcode"])
     issue_page_count, issue_page_uncertain = _parse_page_count(
-        issue_map["page_count"], "issue.page_count", 2
+        issue_map["page_count"], "issue.page_count", 1
     )
 
-    sequences: list[SequenceDraft] = []
-    if sequences_tsv is not None and sequences_tsv != "":
+    if sequences_tsv is not None and sequences_tsv.strip() != "":
         seq_lines = _decode_and_guard_tsv(sequences_tsv, "sequences.tsv")
-        if seq_lines:
-            seq_header = seq_lines[0].split("\t")
-            if tuple(seq_header) != SEQUENCE_FIELDS:
-                raise TsvImportError(
-                    "sequences.tsv header columns do not match the GCD sequences TSV specification.",
-                    code="INVALID_HEADER",
-                    row_number=1,
-                )
-            data_lines = seq_lines[1:]
-            if len(data_lines) > MAX_SEQUENCE_ROWS:
-                raise TsvImportError(
-                    f"sequences.tsv exceeds maximum of {MAX_SEQUENCE_ROWS} sequence rows.",
-                    code="TOO_MANY_ROWS",
-                )
-            for row_idx, line in enumerate(data_lines, start=2):
-                cells = line.split("\t")
-                if len(cells) != len(SEQUENCE_FIELDS):
-                    raise TsvImportError(
-                        f"sequences.tsv row {row_idx} has {len(cells)} columns; expected {len(SEQUENCE_FIELDS)}.",
-                        code="MALFORMED_ROW",
-                        row_number=row_idx,
-                    )
-                seq_map = dict(zip(SEQUENCE_FIELDS, cells))
-                seq_index = row_idx - 2
-
-                try:
-                    seq_num = int(seq_map["sequence_number"].strip())
-                except ValueError as exc:
-                    raise TsvImportError(
-                        f"Invalid sequence_number '{seq_map['sequence_number']}' at row {row_idx}.",
-                        code="INVALID_SEQUENCE_NUMBER",
-                        field_path=f"sequences[{seq_index}].sequence_number",
-                        row_number=row_idx,
-                    ) from exc
-                if seq_num < 0:
-                    raise TsvImportError(
-                        f"Negative sequence_number {seq_num} at row {row_idx}.",
-                        code="INVALID_SEQUENCE_NUMBER",
-                        field_path=f"sequences[{seq_index}].sequence_number",
-                        row_number=row_idx,
-                    )
-
-                try:
-                    story_type = StoryType(seq_map["type"].strip())
-                except ValueError as exc:
-                    raise TsvImportError(
-                        f"Invalid story type '{seq_map['type']}' at row {row_idx}.",
-                        code="INVALID_STORY_TYPE",
-                        field_path=f"sequences[{seq_index}].story_type",
-                        row_number=row_idx,
-                    ) from exc
-
-                title, title_inferred = _parse_sequence_title(seq_map["title"])
-                seq_pages, seq_pages_uncertain = _parse_page_count(
-                    seq_map["page_count"], f"sequences[{seq_index}].page_count", row_idx
-                )
-                script, no_script = _parse_nullable_flag_field(seq_map["script"])
-                pencils, no_pencils = _parse_nullable_flag_field(seq_map["pencils"])
-                inks, no_inks = _parse_nullable_flag_field(seq_map["inks"])
-                colors, no_colors = _parse_nullable_flag_field(seq_map["colors"])
-                letters, no_letters = _parse_nullable_flag_field(seq_map["letters"])
-                seq_editing, no_seq_editing = _parse_nullable_flag_field(seq_map["editing"])
-
-                sequences.append(
-                    SequenceDraft(
-                        sequence_number=seq_num,
-                        story_type=story_type,
-                        title=title,
-                        title_inferred=title_inferred,
-                        feature=seq_map["feature"],
-                        page_count=seq_pages,
-                        page_count_uncertain=seq_pages_uncertain,
-                        script=script,
-                        pencils=pencils,
-                        inks=inks,
-                        colors=colors,
-                        letters=letters,
-                        editing=seq_editing,
-                        no_script=no_script,
-                        no_pencils=no_pencils,
-                        no_inks=no_inks,
-                        no_colors=no_colors,
-                        no_letters=no_letters,
-                        no_editing=no_seq_editing,
-                        genre=seq_map["genre"],
-                        characters=seq_map["characters"],
-                        job_number=seq_map["job_number"],
-                        synopsis=seq_map["synopsis"],
-                        reprint_notes=seq_map["reprint_notes"],
-                        notes=seq_map["notes"],
-                    )
-                )
+        sequences = _parse_sequence_lines(seq_lines, "sequences.tsv", start_row_number=1)
+    elif len(issue_lines) > 1:
+        sequences = _parse_sequence_lines(issue_lines[1:], "issue.tsv", start_row_number=2)
+    else:
+        sequences = []
 
     return IssueDraft(
-        number=issue_map["number"],
+        number=issue_map["number"].strip(),
         volume=volume,
         no_volume=no_volume,
-        indicia_publisher=issue_map["indicia_publisher"],
-        brand=issue_map["brand"],
-        publication_date=issue_map["publication_date"],
-        key_date=issue_map["key_date"],
-        indicia_frequency=issue_map["indicia_frequency"],
-        price=issue_map["price"],
+        indicia_publisher=issue_map["indicia_publisher"].strip(),
+        brand=issue_map["brand_emblem"].strip(),
+        publication_date=issue_map["publication_date"].strip(),
+        key_date=issue_map["key_date"].strip(),
+        indicia_frequency=issue_map["indicia_frequency"].strip(),
+        price=issue_map["price"].strip(),
         page_count=issue_page_count,
         page_count_uncertain=issue_page_uncertain,
         editing=editing,
         no_editing=no_editing,
-        barcode=barcode,
-        no_barcode=no_barcode,
         isbn=isbn,
         no_isbn=no_isbn,
-        on_sale_date=issue_map["on_sale_date"],
-        notes=issue_map["notes"],
+        notes=issue_map["notes"].strip(),
+        barcode=barcode,
+        no_barcode=no_barcode,
+        on_sale_date=issue_map["on_sale_date"].strip(),
         sequences=sequences,
     )
