@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import sys
 import types
 import unittest
 import urllib.error
@@ -16,8 +15,6 @@ from backend.extractor import (
     ExtractorConfig,
     GeminiVisionProvider,
     InvalidImageError,
-    LocalOcrProvider,
-    NoOpProvider,
     OllamaVisionProvider,
     ProviderAuthError,
     ProviderUnavailableError,

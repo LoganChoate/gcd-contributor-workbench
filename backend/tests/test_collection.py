@@ -236,7 +236,7 @@ class CollectionMatchingAndStorageTests(unittest.TestCase):
             self.assertTrue(any(d.field == "duplicate" for d in cr2.discrepancies))
 
             # Avengers 41/456 -> Vol. 3 #41
-            av41 = by_series["Avengers, Vol. 3"]
+            self.assertIn("Avengers, Vol. 3", by_series)
             # Look up specific items for 41/456 and 51/466 B
             av_items = [it for it in page.items if it.series_raw == "Avengers, Vol. 3"]
             av_by_iss = {it.issue_raw: it for it in av_items}

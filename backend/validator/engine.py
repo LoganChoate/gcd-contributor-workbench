@@ -8,7 +8,6 @@ from typing import Iterable
 from shared.schemas.models import (
     CreditRole,
     IssueDraft,
-    SequenceDraft,
     StoryType,
     ValidationIssue,
     ValidationReport,
