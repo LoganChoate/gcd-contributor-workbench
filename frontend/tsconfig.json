@@ -20,5 +20,6 @@
       "@shared/*": ["../shared/*"]
     }
   },
-  "include": ["src", "../shared/schemas/types.ts"]
+  "include": ["src", "../shared/schemas/types.ts"],
+  "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/test/**"]
 }

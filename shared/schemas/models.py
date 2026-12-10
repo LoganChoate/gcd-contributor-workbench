@@ -343,6 +343,34 @@ class TsvExportBundle(BaseModel):
     validation_report: ValidationReport
 
 
+class StructuredExportBundle(BaseModel):
+    """Upstream gcd-django `import_issue_from_file` / `import_sequences_from_file` JSON/YAML payload."""
+
+    format: Literal["json", "yaml"]
+    issue_filename: str
+    sequences_filename: str
+    issue_content: str
+    sequences_content: str
+    encoding: Literal["utf-8"] = "utf-8"
+    validation_report: ValidationReport
+
+
+class SavedDraftSummary(BaseModel):
+    """Summary metadata for a persisted work-in-progress IssueDraft in workbench.db."""
+
+    draft_id: str
+    gcd_issue_id: int | None = None
+    gcd_series_id: int | None = None
+    series_name: str = ""
+    publisher_name: str = ""
+    number: str = ""
+    publication_date: str = ""
+    sequence_count: int = Field(default=0, ge=0)
+    error_count: int = Field(default=0, ge=0)
+    warning_count: int = Field(default=0, ge=0)
+    updated_at: datetime
+
+
 # ---------------------------------------------------------------------------
 # User Collection Ingestion, Parity Checking & Cross-Referencing
 # ---------------------------------------------------------------------------

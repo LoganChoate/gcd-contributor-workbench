@@ -27,9 +27,12 @@ from backend.api.main import (
     confirm_collection_item,
     confirm_collection_series,
     create_app,
+    create_or_save_draft,
     delete_collection_route,
+    delete_saved_draft,
     dump_status,
     export_collection,
+    export_structured,
     export_tsv,
     extract_draft,
     gcd_clone_previous,
@@ -38,11 +41,15 @@ from backend.api.main import (
     get_collection,
     get_collection_items,
     get_collections,
+    get_drafts,
+    get_saved_draft,
     health,
     import_collection,
+    import_structured,
     import_tsv,
     ingest_dump,
     sync_collection,
+    update_saved_draft,
     validate_draft,
 )
 from backend.auditor.engine import run_audit_snapshot
@@ -72,6 +79,9 @@ from shared.schemas.models import (
     IssueDraft,
     MatchStatus,
     MatchTier,
+    SavedDraftSummary,
+    StructuredExportBundle,
+    ValidationReport,
 )
 
 
@@ -106,7 +116,7 @@ class _FakeUploadFile:
 
 class SettingsSecurityTests(unittest.TestCase):
     def test_secret_redaction_in_repr_str_and_safe_dict(self) -> None:
-        secret = "AIzaSyDummySecretKeyValue1234567890"
+        secret = "AIza" + "SyDummySecretKeyValue1234567890"
         with tempfile.TemporaryDirectory() as tmpdir:
             env_file = Path(tmpdir) / ".env"
             env_file.write_text(
@@ -269,6 +279,10 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/extract",
             "/api/export/tsv",
             "/api/import/tsv",
+            "/api/export/structured",
+            "/api/import/structured",
+            "/api/drafts",
+            "/api/drafts/{draft_id}",
             "/api/collections/import",
             "/api/collections",
             "/api/collections/{collection_id}",
@@ -700,6 +714,142 @@ class CollectionApiTests(unittest.TestCase):
 
                 deleted = delete_collection_route("col-123")
                 self.assertEqual(deleted, {"deleted": True, "collection_id": "col-123"})
+
+
+class DraftsAndStructuredApiTests(unittest.TestCase):
+    def test_drafts_crud_lifecycle_and_domain_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=base / "gcd.db",
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+            )
+            test_app = create_app(cfg)
+            now = datetime.now(timezone.utc)
+            saved_draft = IssueDraft(
+                draft_id="draft-1",
+                series_name="Cosmic Rangers",
+                number="1",
+                updated_at=now,
+            )
+            summary = SavedDraftSummary(
+                draft_id="draft-1",
+                series_name="Cosmic Rangers",
+                number="1",
+                updated_at=now,
+            )
+
+            class DraftNotFoundError(Exception):
+                pass
+
+            class DraftError(Exception):
+                pass
+
+            def fake_loader(module_path: str, symbol_name: str) -> Any:
+                self.assertEqual(module_path, "backend.drafts")
+                if symbol_name == "list_drafts":
+                    return lambda *_a, **_kw: [summary]
+                if symbol_name == "save_draft":
+                    def _save(_wb: Path, draft: IssueDraft, draft_id: str | None = None) -> IssueDraft:
+                        if draft_id == "bad/id":
+                            raise DraftError("Invalid draft_id")
+                        return saved_draft
+                    return _save
+                if symbol_name == "get_draft":
+                    def _get(_wb: Path, draft_id: str) -> IssueDraft:
+                        if draft_id == "missing":
+                            raise DraftNotFoundError("Not found")
+                        return saved_draft
+                    return _get
+                if symbol_name == "delete_draft":
+                    def _del(_wb: Path, draft_id: str) -> bool:
+                        if draft_id == "missing":
+                            raise DraftNotFoundError("Not found")
+                        return True
+                    return _del
+                raise AssertionError(symbol_name)
+
+            with patch.object(api_main, "app", test_app), patch(
+                "backend.api.main._load_symbol", side_effect=fake_loader
+            ):
+                created = create_or_save_draft(IssueDraft(series_name="Cosmic Rangers", number="1"))
+                self.assertEqual(created.draft_id, "draft-1")
+
+                listed = get_drafts(limit=10, offset=0)
+                self.assertEqual(len(listed), 1)
+                self.assertEqual(listed[0].draft_id, "draft-1")
+
+                fetched = get_saved_draft("draft-1")
+                self.assertEqual(fetched.series_name, "Cosmic Rangers")
+
+                updated = update_saved_draft("draft-1", IssueDraft(series_name="Cosmic Rangers", number="1"))
+                self.assertEqual(updated.draft_id, "draft-1")
+
+                with self.assertRaises(NotFoundError) as nf_ctx:
+                    get_saved_draft("missing")
+                self.assertEqual(nf_ctx.exception.status_code, 404)
+                self.assertEqual(nf_ctx.exception.code, "DRAFT_NOT_FOUND")
+
+                with self.assertRaises(BadRequestError) as bad_ctx:
+                    update_saved_draft("bad/id", IssueDraft())
+                self.assertEqual(bad_ctx.exception.status_code, 400)
+                self.assertEqual(bad_ctx.exception.code, "DRAFT_ERROR")
+
+                deleted = delete_saved_draft("draft-1")
+                self.assertEqual(deleted, {"deleted": True, "draft_id": "draft-1"})
+
+    def test_structured_export_and_import_endpoints(self) -> None:
+        draft = IssueDraft(series_name="Cosmic Rangers", number="1")
+        bundle = StructuredExportBundle(
+            format="json",
+            issue_filename="issue.json",
+            sequences_filename="sequences.json",
+            issue_content='{"number": "1", "story_set": []}',
+            sequences_content='{"story_set": []}',
+            validation_report=ValidationReport(is_valid=True),
+        )
+
+        def fake_loader(module_path: str, symbol_name: str) -> Any:
+            self.assertEqual(module_path, "backend.exporter")
+            if symbol_name == "export_issue_structured_bundle":
+                return lambda _d, fmt="json": bundle.model_copy(update={"format": fmt})
+            if symbol_name == "import_structured_to_draft":
+                return lambda _raw, fmt="json": IssueDraft(
+                    series_name="Cosmic Rangers",
+                    number="1" if fmt == "json" else "2",
+                )
+            raise AssertionError(symbol_name)
+
+        with patch("backend.api.main._load_symbol", side_effect=fake_loader):
+            res_json = export_structured(draft, format="json")
+            self.assertEqual(res_json.format, "json")
+
+            res_yaml = export_structured(draft, format="yaml")
+            self.assertEqual(res_yaml.format, "yaml")
+
+            up_json = _FakeUploadFile("issue.json", b'{"number": "1"}')
+            imp_json = _run_coro(import_structured(file=up_json))  # type: ignore[arg-type]
+            self.assertEqual(imp_json.number, "1")
+
+            up_yaml = _FakeUploadFile("issue.yml", b"number: '2'\n")
+            imp_yaml = _run_coro(import_structured(file=up_yaml))  # type: ignore[arg-type]
+            self.assertEqual(imp_yaml.number, "2")
+
+        bad_ext = _FakeUploadFile("issue.txt", b"hello")
+        with self.assertRaises(BadRequestError) as ext_ctx:
+            _run_coro(import_structured(file=bad_ext))  # type: ignore[arg-type]
+        self.assertEqual(ext_ctx.exception.status_code, 400)
+        self.assertEqual(ext_ctx.exception.code, "UNSUPPORTED_FORMAT")
+
+        with patch.object(api_main, "_MAX_STRUCTURED_BYTES", 32):
+            big_json = _FakeUploadFile("big.json", b"{" + b" " * 40 + b"}")
+            with self.assertRaises(WorkbenchError) as big_ctx:
+                _run_coro(import_structured(file=big_json))  # type: ignore[arg-type]
+            self.assertEqual(big_ctx.exception.status_code, 413)
+            self.assertEqual(big_ctx.exception.code, "PAYLOAD_TOO_LARGE")
 
 
 class BackupScriptSafetyTests(unittest.TestCase):

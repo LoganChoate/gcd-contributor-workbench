@@ -3,6 +3,7 @@ import { apiClient, ApiClientError } from "../api/client";
 import {
   buildSampleExtractionResult,
   createEmptySequence,
+  generateOfflineStructuredBundle,
   generateOfflineTsvBundle,
   SAMPLE_ISSUE_DRAFT,
   SAMPLE_SEARCH_RESULTS,
@@ -14,8 +15,10 @@ import type {
   FieldConfidence,
   GcdSearchResult,
   IssueDraft,
+  SavedDraftSummary,
   SequenceDraft,
   StoryType,
+  StructuredExportBundle,
   TsvExportBundle,
   UploadedScanImage,
   ValidationReport,
@@ -54,8 +57,12 @@ const CREDIT_ROLES: CreditRole[] = [
   "editing",
 ];
 
-function downloadUtf8File(filename: string, content: string): void {
-  const blob = new Blob([content], { type: "text/tab-separated-values;charset=utf-8" });
+function downloadUtf8File(
+  filename: string,
+  content: string,
+  mimeType = "text/tab-separated-values;charset=utf-8",
+): void {
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -64,6 +71,44 @@ function downloadUtf8File(filename: string, content: string): void {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+const OFFLINE_DRAFTS_KEY = "gcd_workbench_offline_drafts_v1";
+
+function readOfflineDrafts(): IssueDraft[] {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_DRAFTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as IssueDraft[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineDrafts(drafts: IssueDraft[]): void {
+  try {
+    window.localStorage.setItem(OFFLINE_DRAFTS_KEY, JSON.stringify(drafts));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function toDraftSummary(d: IssueDraft): SavedDraftSummary {
+  const report = validateDraftOffline(d);
+  return {
+    draft_id: d.draft_id ?? `offline-${Date.now()}`,
+    gcd_issue_id: d.gcd_issue_id ?? null,
+    gcd_series_id: d.gcd_series_id ?? null,
+    series_name: d.series_name,
+    publisher_name: d.publisher_name,
+    number: d.number,
+    publication_date: d.publication_date,
+    sequence_count: d.sequences.length,
+    error_count: report.error_count,
+    warning_count: report.warning_count,
+    updated_at: d.updated_at ?? new Date().toISOString(),
+  };
 }
 
 function ConfidenceBadge({ conf }: { conf?: FieldConfidence }) {
@@ -138,20 +183,69 @@ export function WorkbenchView({
   const [searching, setSearching] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
 
-  // Validation & TSV state
+  // Validation & Export state
   const [validation, setValidation] = useState<ValidationReport>(() =>
     validateDraftOffline(draft),
+  );
+  const [exportFormat, setExportFormat] = useState<"tsv" | "json" | "yaml">(
+    "tsv",
   );
   const [tsvBundle, setTsvBundle] = useState<TsvExportBundle>(() =>
     generateOfflineTsvBundle(draft, validateDraftOffline(draft)),
   );
+  const [structuredBundle, setStructuredBundle] =
+    useState<StructuredExportBundle>(() =>
+      generateOfflineStructuredBundle(
+        draft,
+        "json",
+        validateDraftOffline(draft),
+      ),
+    );
   const [tsvTab, setTsvTab] = useState<"issue" | "sequences">("issue");
   const [validating, setValidating] = useState(false);
   const [actionStatus, setActionStatus] = useState<string | null>(
     initialPayload?.sourceLabel ?? null,
   );
 
+  // Saved Drafts state
+  const [savedDrafts, setSavedDrafts] = useState<SavedDraftSummary[]>([]);
+  const [draftsOpen, setDraftsOpen] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [loadingDrafts, setLoadingDrafts] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [lastSavedLabel, setLastSavedLabel] = useState<string | null>(null);
+
   const tsvIssueInputRef = useRef<HTMLInputElement | null>(null);
+
+  const updateDraft = useCallback(
+    (updater: IssueDraft | ((prev: IssueDraft) => IssueDraft)) => {
+      setDraft(updater);
+      setIsDirty(true);
+    },
+    [],
+  );
+
+  const refreshSavedDrafts = useCallback(async () => {
+    setLoadingDrafts(true);
+    try {
+      if (offlinePreview) {
+        setSavedDrafts(readOfflineDrafts().map(toDraftSummary));
+        return;
+      }
+      const list = await apiClient.listDrafts(50, 0);
+      setSavedDrafts(list);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        setSavedDrafts(readOfflineDrafts().map(toDraftSummary));
+      }
+    } finally {
+      setLoadingDrafts(false);
+    }
+  }, [offlinePreview]);
+
+  useEffect(() => {
+    void refreshSavedDrafts();
+  }, [refreshSavedDrafts]);
 
   const confidenceByPath = useMemo(() => {
     const map = new Map<string, FieldConfidence>();
@@ -168,39 +262,63 @@ export function WorkbenchView({
   );
 
   const runValidationAndTsv = useCallback(
-    async (targetDraft: IssueDraft) => {
+    async (
+      targetDraft: IssueDraft,
+      fmt: "tsv" | "json" | "yaml" = exportFormat,
+    ) => {
       setValidating(true);
       const offlineReport = validateDraftOffline(targetDraft);
       if (offlinePreview) {
         setValidation(offlineReport);
-        setTsvBundle(generateOfflineTsvBundle(targetDraft, offlineReport));
+        if (fmt === "tsv") {
+          setTsvBundle(generateOfflineTsvBundle(targetDraft, offlineReport));
+        } else {
+          setStructuredBundle(
+            generateOfflineStructuredBundle(targetDraft, fmt, offlineReport),
+          );
+        }
         setValidating(false);
         return;
       }
       try {
-        const [valRes, tsvRes] = await Promise.all([
-          apiClient.validateDraft(targetDraft),
-          apiClient.exportTsv(targetDraft),
-        ]);
-        setValidation(valRes);
-        setTsvBundle(tsvRes);
+        if (fmt === "tsv") {
+          const [valRes, tsvRes] = await Promise.all([
+            apiClient.validateDraft(targetDraft),
+            apiClient.exportTsv(targetDraft),
+          ]);
+          setValidation(valRes);
+          setTsvBundle(tsvRes);
+        } else {
+          const [valRes, structRes] = await Promise.all([
+            apiClient.validateDraft(targetDraft),
+            apiClient.exportStructured(targetDraft, fmt),
+          ]);
+          setValidation(valRes);
+          setStructuredBundle(structRes);
+        }
       } catch {
         setValidation(offlineReport);
-        setTsvBundle(generateOfflineTsvBundle(targetDraft, offlineReport));
+        if (fmt === "tsv") {
+          setTsvBundle(generateOfflineTsvBundle(targetDraft, offlineReport));
+        } else {
+          setStructuredBundle(
+            generateOfflineStructuredBundle(targetDraft, fmt, offlineReport),
+          );
+        }
       } finally {
         setValidating(false);
       }
     },
-    [offlinePreview],
+    [offlinePreview, exportFormat],
   );
 
-  // Debounced live validation + TSV preview
+  // Debounced live validation + export preview
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void runValidationAndTsv(draft);
+      void runValidationAndTsv(draft, exportFormat);
     }, 320);
     return () => window.clearTimeout(timer);
-  }, [draft, runValidationAndTsv]);
+  }, [draft, exportFormat, runValidationAndTsv]);
 
   // Debounced GCD search
   useEffect(() => {
@@ -423,14 +541,23 @@ export function WorkbenchView({
   const handleImportTsvFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    const lower = file.name.toLowerCase();
+    const isStructured =
+      lower.endsWith(".json") ||
+      lower.endsWith(".yaml") ||
+      lower.endsWith(".yml");
     try {
-      const imported = await apiClient.importTsv(file);
-      setDraft(imported);
+      const imported = isStructured
+        ? await apiClient.importStructured(file)
+        : await apiClient.importTsv(file);
+      updateDraft(imported);
       setActionStatus(`Imported ${file.name} into Workbench.`);
     } catch (err) {
       if (err instanceof ApiClientError && err.isNetworkError) {
         setActionStatus(
-          "TSV import requires the backend /api/import/tsv endpoint (backend unreachable).",
+          isStructured
+            ? "Structured import requires the backend /api/import/structured endpoint (backend unreachable)."
+            : "TSV import requires the backend /api/import/tsv endpoint (backend unreachable).",
         );
       } else {
         setActionStatus(
@@ -439,6 +566,110 @@ export function WorkbenchView({
       }
     } finally {
       e.target.value = "";
+    }
+  };
+
+  const handleSaveDraft = async () => {
+    setSavingDraft(true);
+    const nowTime = new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    try {
+      if (offlinePreview) {
+        const nextId = draft.draft_id || `offline-${Date.now()}`;
+        const saved: IssueDraft = {
+          ...draft,
+          draft_id: nextId,
+          updated_at: new Date().toISOString(),
+        };
+        const existing = readOfflineDrafts().filter(
+          (d) => d.draft_id !== nextId,
+        );
+        writeOfflineDrafts([saved, ...existing]);
+        setDraft(saved);
+        setSavedDrafts([saved, ...existing].map(toDraftSummary));
+        setIsDirty(false);
+        setLastSavedLabel(`Saved at ${nowTime} (Offline)`);
+        setActionStatus(`Saved draft "${saved.series_name} #${saved.number}" locally.`);
+        return;
+      }
+
+      const saved = await apiClient.saveDraft(draft);
+      setDraft(saved);
+      setIsDirty(false);
+      setLastSavedLabel(`Saved at ${nowTime}`);
+      setActionStatus(`Saved draft "${saved.series_name} #${saved.number}".`);
+      await refreshSavedDrafts();
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        const nextId = draft.draft_id || `offline-${Date.now()}`;
+        const saved: IssueDraft = {
+          ...draft,
+          draft_id: nextId,
+          updated_at: new Date().toISOString(),
+        };
+        const existing = readOfflineDrafts().filter(
+          (d) => d.draft_id !== nextId,
+        );
+        writeOfflineDrafts([saved, ...existing]);
+        setDraft(saved);
+        setSavedDrafts([saved, ...existing].map(toDraftSummary));
+        setIsDirty(false);
+        setLastSavedLabel(`Saved at ${nowTime} (Offline)`);
+        setActionStatus("Backend unreachable — saved draft to browser storage.");
+      } else {
+        setActionStatus(
+          err instanceof Error ? err.message : "Failed to save draft.",
+        );
+      }
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleLoadSavedDraft = async (draftId: string) => {
+    try {
+      if (offlinePreview) {
+        const found = readOfflineDrafts().find((d) => d.draft_id === draftId);
+        if (found) {
+          setDraft(found);
+          setIsDirty(false);
+          setDraftsOpen(false);
+          setActionStatus(`Loaded draft "${found.series_name} #${found.number}".`);
+        }
+        return;
+      }
+      const loaded = await apiClient.getDraft(draftId);
+      setDraft(loaded);
+      setIsDirty(false);
+      setDraftsOpen(false);
+      setActionStatus(`Loaded draft "${loaded.series_name} #${loaded.number}".`);
+    } catch (err) {
+      setActionStatus(
+        err instanceof Error ? err.message : "Failed to load saved draft.",
+      );
+    }
+  };
+
+  const handleDeleteSavedDraft = async (draftId: string) => {
+    try {
+      if (offlinePreview) {
+        const remaining = readOfflineDrafts().filter(
+          (d) => d.draft_id !== draftId,
+        );
+        writeOfflineDrafts(remaining);
+        setSavedDrafts(remaining.map(toDraftSummary));
+        setActionStatus("Deleted offline saved draft.");
+        return;
+      }
+      await apiClient.deleteDraft(draftId);
+      setSavedDrafts((prev) => prev.filter((d) => d.draft_id !== draftId));
+      setActionStatus("Deleted saved draft.");
+    } catch (err) {
+      setActionStatus(
+        err instanceof Error ? err.message : "Failed to delete draft.",
+      );
     }
   };
 
@@ -791,7 +1022,29 @@ export function WorkbenchView({
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={savingDraft}
+                  onClick={() => void handleSaveDraft()}
+                  className="rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {savingDraft ? "Saving..." : "Save Draft"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftsOpen((prev) => !prev);
+                    if (!draftsOpen) void refreshSavedDrafts();
+                  }}
+                  className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                    draftsOpen
+                      ? "border-amber-400 bg-amber-50 text-amber-900"
+                      : "border-slate-200 text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  Saved Drafts ({savedDrafts.length})
+                </button>
                 <button
                   type="button"
                   onClick={() => void handleClonePrevious()}
@@ -804,17 +1057,88 @@ export function WorkbenchView({
                   onClick={() => tsvIssueInputRef.current?.click()}
                   className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
-                  Import TSV
+                  Import
                 </button>
                 <input
                   ref={tsvIssueInputRef}
                   type="file"
-                  accept=".tsv,.txt"
+                  accept=".tsv,.txt,.json,.yaml,.yml"
                   className="sr-only"
                   onChange={(e) => void handleImportTsvFile(e)}
                 />
               </div>
             </div>
+
+            {(isDirty || lastSavedLabel) && (
+              <div className="flex items-center justify-between text-[11px]">
+                <span
+                  className={`font-medium ${
+                    isDirty ? "text-amber-700" : "text-emerald-700"
+                  }`}
+                >
+                  {isDirty
+                    ? "Unsaved changes"
+                    : lastSavedLabel ?? "Saved"}
+                </span>
+                {draft.draft_id && (
+                  <span className="font-mono text-[10px] text-slate-400">
+                    ID: {draft.draft_id.slice(0, 12)}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {draftsOpen && (
+              <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-2.5">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                  <span>Saved Drafts</span>
+                  {loadingDrafts && <span>Refreshing...</span>}
+                </div>
+                {savedDrafts.length === 0 ? (
+                  <p className="py-2 text-center text-[11px] text-slate-500">
+                    No saved drafts yet. Click &ldquo;Save Draft&rdquo; to store work in progress.
+                  </p>
+                ) : (
+                  savedDrafts.map((d) => (
+                    <div
+                      key={d.draft_id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-slate-900">
+                          {d.series_name || "Untitled"} #{d.number || "?"}
+                        </div>
+                        <div className="text-[10px] text-slate-500 tabular-nums">
+                          {d.sequence_count} seq · {d.error_count} err / {d.warning_count} warn ·{" "}
+                          {new Date(d.updated_at).toLocaleString([], {
+                            month: "short",
+                            day: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadSavedDraft(d.draft_id)}
+                          className="rounded bg-slate-900 px-2 py-1 text-[11px] font-semibold text-white hover:bg-slate-800"
+                        >
+                          Load
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteSavedDraft(d.draft_id)}
+                          className="rounded border border-rose-200 px-2 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
 
             {actionStatus && (
               <div className="rounded-lg bg-slate-100 px-2.5 py-1.5 text-[11px] font-medium text-slate-700">
@@ -1432,9 +1756,9 @@ export function WorkbenchView({
             })}
           </div>
 
-          {/* UTF-8 TSV Preview & Download */}
+          {/* UTF-8 TSV / JSON / YAML Preview & Download */}
           <div className="border-t border-slate-200 bg-slate-50 p-3.5">
-            <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex rounded-lg bg-slate-200/70 p-0.5">
                 <button
                   type="button"
@@ -1445,7 +1769,11 @@ export function WorkbenchView({
                       : "text-slate-600"
                   }`}
                 >
-                  issue.tsv
+                  {exportFormat === "tsv"
+                    ? "issue.tsv"
+                    : exportFormat === "json"
+                      ? "issue.json"
+                      : "issue.yaml"}
                 </button>
                 <button
                   type="button"
@@ -1456,45 +1784,92 @@ export function WorkbenchView({
                       : "text-slate-600"
                   }`}
                 >
-                  sequences.tsv
+                  {exportFormat === "tsv"
+                    ? "sequences.tsv"
+                    : exportFormat === "json"
+                      ? "sequences.json"
+                      : "sequences.yaml"}
                 </button>
               </div>
 
-              <span className="text-[10px] font-medium uppercase text-slate-500">
-                UTF-8 (no BOM)
-              </span>
+              <div
+                className="inline-flex rounded-lg bg-slate-200/70 p-0.5"
+                role="group"
+                aria-label="Export format"
+              >
+                {(["tsv", "json", "yaml"] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setExportFormat(fmt)}
+                    className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${
+                      exportFormat === fmt
+                        ? "bg-slate-900 text-amber-300 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <pre className="workbench-scroll max-h-32 overflow-auto rounded-lg border border-slate-200 bg-slate-900 p-2.5 font-mono text-[10px] leading-relaxed text-slate-100">
-              {tsvTab === "issue"
-                ? tsvBundle.issue_tsv_content
-                : tsvBundle.sequences_tsv_content}
+              {exportFormat === "tsv"
+                ? tsvTab === "issue"
+                  ? tsvBundle.issue_tsv_content
+                  : tsvBundle.sequences_tsv_content
+                : tsvTab === "issue"
+                  ? structuredBundle.issue_content
+                  : structuredBundle.sequences_content}
             </pre>
 
             <div className="mt-2.5 grid grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() =>
-                  downloadUtf8File(
-                    tsvBundle.issue_tsv_filename,
-                    tsvBundle.issue_tsv_content,
-                  )
+                  exportFormat === "tsv"
+                    ? downloadUtf8File(
+                        tsvBundle.issue_tsv_filename,
+                        tsvBundle.issue_tsv_content,
+                      )
+                    : downloadUtf8File(
+                        structuredBundle.issue_filename,
+                        structuredBundle.issue_content,
+                        exportFormat === "json"
+                          ? "application/json;charset=utf-8"
+                          : "text/yaml;charset=utf-8",
+                      )
                 }
                 className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800"
               >
-                Download issue.tsv
+                Download{" "}
+                {exportFormat === "tsv"
+                  ? "issue.tsv"
+                  : structuredBundle.issue_filename}
               </button>
               <button
                 type="button"
                 onClick={() =>
-                  downloadUtf8File(
-                    tsvBundle.sequences_tsv_filename,
-                    tsvBundle.sequences_tsv_content,
-                  )
+                  exportFormat === "tsv"
+                    ? downloadUtf8File(
+                        tsvBundle.sequences_tsv_filename,
+                        tsvBundle.sequences_tsv_content,
+                      )
+                    : downloadUtf8File(
+                        structuredBundle.sequences_filename,
+                        structuredBundle.sequences_content,
+                        exportFormat === "json"
+                          ? "application/json;charset=utf-8"
+                          : "text/yaml;charset=utf-8",
+                      )
                 }
                 className="rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
               >
-                Download sequences.tsv
+                Download{" "}
+                {exportFormat === "tsv"
+                  ? "sequences.tsv"
+                  : structuredBundle.sequences_filename}
               </button>
             </div>
           </div>

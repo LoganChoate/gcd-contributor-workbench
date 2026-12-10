@@ -7,7 +7,7 @@ import inspect
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any, Callable
+from typing import Annotated, Any, Callable, Literal
 
 from fastapi import (
     BackgroundTasks,
@@ -46,6 +46,8 @@ from shared.schemas.models import (
     GcdSearchResult,
     ImpactTarget,
     IssueDraft,
+    SavedDraftSummary,
+    StructuredExportBundle,
     TsvExportBundle,
     ValidationReport,
 )
@@ -592,6 +594,107 @@ async def import_tsv(
         else None
     )
     return import_fn(issue_text, sequences_text)
+
+
+_MAX_STRUCTURED_BYTES = 5 * 1024 * 1024
+_ALLOWED_STRUCTURED_EXTENSIONS = frozenset({".json", ".yaml", ".yml"})
+
+
+@app.post("/api/export/structured", response_model=StructuredExportBundle)
+def export_structured(
+    draft: IssueDraft,
+    format: Annotated[Literal["json", "yaml"], Query()] = "json",
+) -> StructuredExportBundle:
+    export_fn = _load_symbol("backend.exporter", "export_issue_structured_bundle")
+    return export_fn(draft, fmt=format)
+
+
+@app.post("/api/import/structured", response_model=IssueDraft)
+async def import_structured(
+    file: UploadFile = File(...),
+) -> IssueDraft:
+    safe_name = Path(file.filename or "").name
+    ext = Path(safe_name).suffix.lower()
+    if not safe_name or ext not in _ALLOWED_STRUCTURED_EXTENSIONS:
+        raise BadRequestError(
+            "Unsupported structured file format. Allowed extensions: .json, .yaml, .yml.",
+            code="UNSUPPORTED_FORMAT",
+        )
+    raw = await file.read(_MAX_STRUCTURED_BYTES + 1)
+    if len(raw) > _MAX_STRUCTURED_BYTES:
+        raise WorkbenchError(
+            status_code=413,
+            code="PAYLOAD_TOO_LARGE",
+            message="Structured import file exceeds the 5 MiB upload limit.",
+        )
+    fmt: Literal["json", "yaml"] = "json" if ext == ".json" else "yaml"
+    import_fn = _load_symbol("backend.exporter", "import_structured_to_draft")
+    return import_fn(raw, fmt=fmt)
+
+
+# ---------------------------------------------------------------------------
+# Saved Drafts Persistence
+# ---------------------------------------------------------------------------
+
+
+def _call_drafts(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke a backend.drafts function, mapping domain exceptions to HTTP errors."""
+    try:
+        return fn(*args, **kwargs)
+    except WorkbenchError:
+        raise
+    except Exception as exc:
+        name = type(exc).__name__
+        if name == "DraftNotFoundError":
+            raise NotFoundError(
+                str(exc) or "Saved draft was not found.",
+                code="DRAFT_NOT_FOUND",
+            ) from exc
+        if name == "DraftError":
+            raise BadRequestError(
+                str(exc) or "Draft operation failed.",
+                code="DRAFT_ERROR",
+            ) from exc
+        raise
+
+
+@app.get("/api/drafts", response_model=list[SavedDraftSummary])
+def get_drafts(
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[SavedDraftSummary]:
+    cfg = _active_settings()
+    list_fn = _load_symbol("backend.drafts", "list_drafts")
+    return _call_drafts(list_fn, cfg.workbench_db_path, limit=limit, offset=offset)
+
+
+@app.post("/api/drafts", response_model=IssueDraft)
+def create_or_save_draft(draft: IssueDraft) -> IssueDraft:
+    cfg = _active_settings()
+    save_fn = _load_symbol("backend.drafts", "save_draft")
+    return _call_drafts(save_fn, cfg.workbench_db_path, draft)
+
+
+@app.get("/api/drafts/{draft_id}", response_model=IssueDraft)
+def get_saved_draft(draft_id: str) -> IssueDraft:
+    cfg = _active_settings()
+    get_fn = _load_symbol("backend.drafts", "get_draft")
+    return _call_drafts(get_fn, cfg.workbench_db_path, draft_id)
+
+
+@app.put("/api/drafts/{draft_id}", response_model=IssueDraft)
+def update_saved_draft(draft_id: str, draft: IssueDraft) -> IssueDraft:
+    cfg = _active_settings()
+    save_fn = _load_symbol("backend.drafts", "save_draft")
+    return _call_drafts(save_fn, cfg.workbench_db_path, draft, draft_id=draft_id)
+
+
+@app.delete("/api/drafts/{draft_id}")
+def delete_saved_draft(draft_id: str) -> dict[str, object]:
+    cfg = _active_settings()
+    delete_fn = _load_symbol("backend.drafts", "delete_draft")
+    _call_drafts(delete_fn, cfg.workbench_db_path, draft_id)
+    return {"deleted": True, "draft_id": draft_id}
 
 
 # ---------------------------------------------------------------------------

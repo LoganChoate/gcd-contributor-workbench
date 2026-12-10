@@ -277,6 +277,32 @@ export interface TsvExportBundle {
   validation_report: ValidationReport;
 }
 
+export type StructuredExportFormat = "json" | "yaml";
+
+export interface StructuredExportBundle {
+  format: StructuredExportFormat;
+  issue_filename: string;
+  sequences_filename: string;
+  issue_content: string;
+  sequences_content: string;
+  encoding: "utf-8";
+  validation_report: ValidationReport;
+}
+
+export interface SavedDraftSummary {
+  draft_id: string;
+  gcd_issue_id?: number | null;
+  gcd_series_id?: number | null;
+  series_name: string;
+  publisher_name: string;
+  number: string;
+  publication_date: string;
+  sequence_count: number;
+  error_count: number;
+  warning_count: number;
+  updated_at: string;
+}
+
 export type CollectionSourceFormat =
   | "clz_csv"
   | "clz_xml"

@@ -59,6 +59,7 @@ jobs:
         run: |
           if [ -f package.json ]; then
             npm ci || npm install
+            npm test
             npm run build
           else
             echo "frontend/package.json not found yet; skipping."

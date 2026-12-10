@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import unittest
+
+import yaml
 
 from backend.exporter import (
     ISSUE_FIELDS,
     SEQUENCE_FIELDS,
     TsvExportError,
     TsvImportError,
+    export_issue_structured_bundle,
     export_issue_tsv_bundle,
+    import_structured_to_draft,
     import_tsv_to_draft,
 )
 from shared.schemas.models import IssueDraft, SequenceDraft, StoryType
@@ -201,6 +206,124 @@ class ExporterAndImporterTests(unittest.TestCase):
         imported = import_tsv_to_draft(bundle.issue_tsv_content, None)
         self.assertEqual(imported.number, "1")
         self.assertEqual(imported.sequences, [])
+
+
+class StructuredExporterAndImporterTests(unittest.TestCase):
+    def test_json_export_and_import_roundtrip_multiline_and_utf8(self) -> None:
+        original = _sample_draft()
+        original.notes = "Line 1: Indicia note\nLine 2: José García-López"
+        original.sequences[1].synopsis = "Act 1: Arrival.\nAct 2: Departure."
+
+        bundle = export_issue_structured_bundle(original, fmt="json")
+        self.assertEqual(bundle.format, "json")
+        self.assertEqual(bundle.issue_filename, "issue.json")
+        self.assertEqual(bundle.sequences_filename, "sequences.json")
+        self.assertEqual(bundle.encoding, "utf-8")
+        # Multi-line notes/synopsis trigger GCD-TSV-002 in validation_report, while JSON preserves them natively
+        self.assertIn("GCD-TSV-002", {i.rule_id for i in bundle.validation_report.issues})
+
+        parsed_issue = json.loads(bundle.issue_content)
+        self.assertEqual(parsed_issue["volume"], "")
+        self.assertEqual(parsed_issue["brand_emblem"], "Starlight")
+        self.assertIsInstance(parsed_issue["page_count"], str)
+        self.assertEqual(parsed_issue["page_count"], "36")
+        self.assertEqual(parsed_issue["editing"], "none")
+        self.assertEqual(parsed_issue["isbn"], "none")
+        self.assertEqual(parsed_issue["notes"], original.notes)
+        self.assertEqual(len(parsed_issue["story_set"]), 2)
+        self.assertEqual(parsed_issue["story_set"][1]["title"], "[Arrival at Sector 9]")
+        self.assertIsInstance(parsed_issue["story_set"][1]["page_count"], str)
+        self.assertEqual(parsed_issue["story_set"][1]["page_count"], "35?")
+        self.assertEqual(parsed_issue["story_set"][1]["synopsis"], original.sequences[1].synopsis)
+
+        parsed_seq_only = json.loads(bundle.sequences_content)
+        self.assertEqual(list(parsed_seq_only.keys()), ["story_set"])
+        self.assertEqual(len(parsed_seq_only["story_set"]), 2)
+
+        imported = import_structured_to_draft(bundle.issue_content, fmt="json")
+        self.assertEqual(imported.number, original.number)
+        self.assertEqual(imported.brand, "Starlight")
+        self.assertEqual(imported.page_count, 36.0)
+        self.assertTrue(imported.no_editing)
+        self.assertTrue(imported.no_isbn)
+        self.assertEqual(imported.notes, original.notes)
+        self.assertEqual(len(imported.sequences), 2)
+        self.assertTrue(imported.sequences[0].no_script)
+        self.assertTrue(imported.sequences[1].title_inferred)
+        self.assertEqual(imported.sequences[1].title, "Arrival at Sector 9")
+        self.assertTrue(imported.sequences[1].page_count_uncertain)
+        self.assertEqual(imported.sequences[1].synopsis, original.sequences[1].synopsis)
+
+    def test_yaml_export_and_import_roundtrip(self) -> None:
+        original = _sample_draft()
+        original.notes = "First line\nSecond line"
+        bundle = export_issue_structured_bundle(original, fmt="yaml")
+        self.assertEqual(bundle.format, "yaml")
+        self.assertEqual(bundle.issue_filename, "issue.yaml")
+        self.assertEqual(bundle.sequences_filename, "sequences.yaml")
+
+        loaded = yaml.safe_load(bundle.issue_content)
+        self.assertIsInstance(loaded["page_count"], str)
+        self.assertEqual(loaded["page_count"], "36")
+        self.assertEqual(loaded["brand_emblem"], "Starlight")
+
+        imported = import_structured_to_draft(bundle.issue_content, fmt="yaml")
+        self.assertEqual(imported.number, "1")
+        self.assertEqual(imported.brand, "Starlight")
+        self.assertEqual(imported.notes, "First line\nSecond line")
+        self.assertEqual(len(imported.sequences), 2)
+        self.assertEqual(imported.sequences[1].script, "José García-López")
+
+    def test_import_sequences_only_and_null_values(self) -> None:
+        payload = json.dumps(
+            {
+                "story_set": [
+                    {
+                        "type": "comic story",
+                        "title": None,
+                        "feature": "Cosmic Rangers",
+                        "page_count": 22,
+                        "script": "Alex Rivera",
+                        "pencils": None,
+                        "inks": "none",
+                    }
+                ]
+            }
+        )
+        imported = import_structured_to_draft(payload, fmt="json")
+        self.assertEqual(imported.number, "")
+        self.assertEqual(len(imported.sequences), 1)
+        seq = imported.sequences[0]
+        self.assertEqual(seq.sequence_number, 0)
+        self.assertEqual(seq.title, "")
+        self.assertEqual(seq.page_count, 22.0)
+        self.assertEqual(seq.pencils, "")
+        self.assertTrue(seq.no_inks)
+
+    def test_structured_security_and_error_guards(self) -> None:
+        with self.assertRaises(TsvExportError) as fmt_err:
+            export_issue_structured_bundle(_sample_draft(), fmt="xml")  # type: ignore[arg-type]
+        self.assertEqual(fmt_err.exception.code, "UNSUPPORTED_EXPORT_FORMAT")
+
+        with self.assertRaises(TsvImportError) as bom_err:
+            import_structured_to_draft(b"\xef\xbb\xbf{}", fmt="json")
+        self.assertEqual(bom_err.exception.code, "BOM_NOT_ALLOWED")
+
+        with self.assertRaises(TsvImportError) as utf8_err:
+            import_structured_to_draft(b"\xff\xfe{}", fmt="json")
+        self.assertEqual(utf8_err.exception.code, "INVALID_UTF8")
+
+        with self.assertRaises(TsvImportError) as size_err:
+            import_structured_to_draft("{" + (" " * (5 * 1024 * 1024 + 10)) + "}", fmt="json")
+        self.assertEqual(size_err.exception.code, "PAYLOAD_TOO_LARGE")
+
+        with self.assertRaises(TsvImportError) as unsafe_yaml:
+            import_structured_to_draft("!!python/object/apply:os.system ['echo pwned']", fmt="yaml")
+        self.assertEqual(unsafe_yaml.exception.code, "INVALID_STRUCTURED_PAYLOAD")
+
+        with self.assertRaises(TsvImportError) as bad_json:
+            import_structured_to_draft("{not valid json", fmt="json")
+        self.assertEqual(bad_json.exception.code, "INVALID_STRUCTURED_PAYLOAD")
 
 
 if __name__ == "__main__":

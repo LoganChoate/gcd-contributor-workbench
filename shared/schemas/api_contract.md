@@ -35,6 +35,15 @@ All endpoints live under `/api` on the FastAPI backend (`backend/api/`) and use 
 ## Pluggable OCR / Barcode / VLM Extraction (`backend/extractor`)
 - `POST /api/extract` (multipart images + optional `gcd_issue_id` + `provider`) -> `ExtractionResult`
 
-## TSV Import / Export (`backend/exporter`)
-- `POST /api/export/tsv` (body: `IssueDraft`) -> `TsvExportBundle`
-- `POST /api/import/tsv` (multipart `issue.tsv` + optional `sequences.tsv`) -> `IssueDraft`
+## TSV & Structured JSON/YAML Import / Export (`backend/exporter`)
+- `POST /api/export/tsv` (body: `IssueDraft`) -> `TsvExportBundle` (upstream `gcd-django` headerless TSV)
+- `POST /api/import/tsv` (multipart `issue_tsv` + optional `sequences_tsv`) -> `IssueDraft`
+- `POST /api/export/structured?format=json|yaml` (body: `IssueDraft`) -> `StructuredExportBundle` (upstream `gcd-django` `apps/oi/import_export.py` structured JSON/YAML format with `brand_emblem`, string `page_count`, and `story_set`)
+- `POST /api/import/structured` (multipart `file` `.json` or `.yaml`/`.yml`) -> `IssueDraft`
+
+## Saved Drafts Persistence (`backend/drafts`)
+- `GET /api/drafts?limit=50&offset=0` -> `list[SavedDraftSummary]`
+- `POST /api/drafts` (body: `IssueDraft`) -> `IssueDraft` (creates or upserts draft in `workbench.db`, returning saved draft with `draft_id` & `updated_at`)
+- `GET /api/drafts/{draft_id}` -> `IssueDraft`
+- `PUT /api/drafts/{draft_id}` (body: `IssueDraft`) -> `IssueDraft`
+- `DELETE /api/drafts/{draft_id}` -> `{"deleted": true, "draft_id": str}`

@@ -11,6 +11,8 @@ import type {
   ImpactTarget,
   IssueDraft,
   SequenceDraft,
+  StructuredExportBundle,
+  StructuredExportFormat,
   TsvExportBundle,
   ValidationIssue,
   ValidationReport,
@@ -803,6 +805,122 @@ export function generateOfflineTsvBundle(
     sequences_tsv_filename: `sequences_${draft.gcd_issue_id ?? "draft"}.tsv`,
     issue_tsv_content: combinedIssueLines,
     sequences_tsv_content: seqOnlyLines,
+    encoding: "utf-8",
+    validation_report: validationReport,
+  };
+}
+
+function formatOfflineYamlScalar(value: string): string {
+  if (value === "") return '""';
+  if (/[\n\r]/.test(value)) {
+    const indented = value
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => `    ${line}`)
+      .join("\n");
+    return `|-\n${indented}`;
+  }
+  if (/[:#{}[\],&*!|>'"%@`]|^\s|\s$/.test(value) || /^(true|false|null|yes|no|on|off|\d+(\.\d+)?)$/i.test(value)) {
+    return JSON.stringify(value);
+  }
+  return value;
+}
+
+function serializeDictListToYaml(
+  issueObj: Record<string, unknown>,
+  storySet: Array<Record<string, string>>,
+  includeIssueFields: boolean,
+): string {
+  const lines: string[] = [];
+  if (includeIssueFields) {
+    for (const [key, val] of Object.entries(issueObj)) {
+      if (key === "story_set") continue;
+      lines.push(`${key}: ${formatOfflineYamlScalar(String(val ?? ""))}`);
+    }
+  }
+  if (storySet.length === 0) {
+    lines.push("story_set: []");
+  } else {
+    lines.push("story_set:");
+    for (const seq of storySet) {
+      const entries = Object.entries(seq);
+      entries.forEach(([k, v], idx) => {
+        const prefix = idx === 0 ? "  - " : "    ";
+        lines.push(`${prefix}${k}: ${formatOfflineYamlScalar(v)}`);
+      });
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function generateOfflineStructuredBundle(
+  draft: IssueDraft,
+  format: StructuredExportFormat,
+  validationReport: ValidationReport,
+): StructuredExportBundle {
+  const pageCountStr =
+    draft.page_count !== null && draft.page_count !== undefined
+      ? `${draft.page_count}${draft.page_count_uncertain ? "?" : ""}`
+      : "";
+
+  const storySet: Array<Record<string, string>> = [...draft.sequences]
+    .sort((a, b) => a.sequence_number - b.sequence_number)
+    .map((seq) => ({
+      title: seq.title_inferred && seq.title ? `[${seq.title}]` : seq.title,
+      type: seq.story_type,
+      feature: seq.feature,
+      page_count:
+        seq.page_count !== null && seq.page_count !== undefined
+          ? `${seq.page_count}${seq.page_count_uncertain ? "?" : ""}`
+          : "",
+      script: seq.no_script ? "none" : seq.script || "?",
+      pencils: seq.no_pencils ? "none" : seq.pencils || "?",
+      inks: seq.no_inks ? "none" : seq.inks || "?",
+      colors: seq.no_colors ? "none" : seq.colors || "?",
+      letters: seq.no_letters ? "none" : seq.letters || "?",
+      editing: seq.no_editing ? "none" : seq.editing || "?",
+      genre: seq.genre,
+      characters: seq.characters,
+      job_number: seq.job_number,
+      reprint_notes: seq.reprint_notes,
+      synopsis: seq.synopsis,
+      notes: seq.notes,
+    }));
+
+  const issuePayload: Record<string, unknown> = {
+    number: draft.number,
+    volume: draft.no_volume ? "" : draft.volume,
+    indicia_publisher: draft.indicia_publisher,
+    brand_emblem: draft.brand,
+    publication_date: draft.publication_date,
+    key_date: draft.key_date,
+    indicia_frequency: draft.indicia_frequency,
+    price: draft.price,
+    page_count: pageCountStr,
+    editing: draft.no_editing ? "none" : draft.editing,
+    isbn: draft.no_isbn ? "none" : draft.isbn,
+    barcode: draft.no_barcode ? "none" : draft.barcode,
+    on_sale_date: draft.on_sale_date,
+    notes: draft.notes,
+    story_set: storySet,
+  };
+
+  const ext = format === "yaml" ? "yaml" : "json";
+  const issueContent =
+    format === "yaml"
+      ? serializeDictListToYaml(issuePayload, storySet, true)
+      : `${JSON.stringify(issuePayload, null, 2)}\n`;
+  const sequencesContent =
+    format === "yaml"
+      ? serializeDictListToYaml({}, storySet, false)
+      : `${JSON.stringify({ story_set: storySet }, null, 2)}\n`;
+
+  return {
+    format,
+    issue_filename: `issue.${ext}`,
+    sequences_filename: `sequences.${ext}`,
+    issue_content: issueContent,
+    sequences_content: sequencesContent,
     encoding: "utf-8",
     validation_report: validationReport,
   };

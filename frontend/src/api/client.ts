@@ -18,6 +18,9 @@ import type {
   HealthResponse,
   ImpactTarget,
   IssueDraft,
+  SavedDraftSummary,
+  StructuredExportBundle,
+  StructuredExportFormat,
   TsvExportBundle,
   ValidationReport,
 } from "../types/gcd";
@@ -251,6 +254,67 @@ export const apiClient = {
       method: "POST",
       body: form,
     });
+  },
+
+  exportStructured(
+    draft: IssueDraft,
+    format: StructuredExportFormat,
+  ): Promise<StructuredExportBundle> {
+    return requestJson<StructuredExportBundle>(
+      `/export/structured?format=${encodeURIComponent(format)}`,
+      {
+        method: "POST",
+        body: JSON.stringify(draft),
+      },
+    );
+  },
+
+  importStructured(file: File): Promise<IssueDraft> {
+    const form = new FormData();
+    form.append("file", file);
+    return requestJson<IssueDraft>("/import/structured", {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  listDrafts(limit = 50, offset = 0): Promise<SavedDraftSummary[]> {
+    const query = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+    });
+    return requestJson<SavedDraftSummary[]>(`/drafts?${query.toString()}`);
+  },
+
+  saveDraft(draft: IssueDraft): Promise<IssueDraft> {
+    if (draft.draft_id) {
+      return requestJson<IssueDraft>(
+        `/drafts/${encodeURIComponent(draft.draft_id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(draft),
+        },
+      );
+    }
+    return requestJson<IssueDraft>("/drafts", {
+      method: "POST",
+      body: JSON.stringify(draft),
+    });
+  },
+
+  getDraft(draftId: string): Promise<IssueDraft> {
+    return requestJson<IssueDraft>(
+      `/drafts/${encodeURIComponent(draftId)}`,
+    );
+  },
+
+  deleteDraft(
+    draftId: string,
+  ): Promise<{ deleted: boolean; draft_id: string }> {
+    return requestJson<{ deleted: boolean; draft_id: string }>(
+      `/drafts/${encodeURIComponent(draftId)}`,
+      { method: "DELETE" },
+    );
   },
 
   importCollection(

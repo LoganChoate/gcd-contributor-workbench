@@ -25,6 +25,9 @@ ocr = [
     "pillow>=10.4.0",
 ]
 
+[tool.setuptools.packages.find]
+include = ["backend*", "shared*"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

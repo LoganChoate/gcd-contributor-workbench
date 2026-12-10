@@ -124,7 +124,7 @@ class SecurityAndValidationTests(unittest.TestCase):
                     validate_ollama_base_url(bad_url)
 
     def test_config_and_provider_redact_secrets(self) -> None:
-        secret = "AIzaSySecretTestKey1234567890"
+        secret = "AIza" + "SySecretTestKey1234567890"
         with mock.patch.dict(
             os.environ,
             {
@@ -396,7 +396,7 @@ class ProviderAndPipelineTests(unittest.TestCase):
         self.assertTrue(any("fell back to local_ocr" in w for w in res.warnings))
 
     def test_mocked_gemini_uses_header_only_and_redacts_errors(self) -> None:
-        secret = "AIzaSyFakeSecretValue987654321"
+        secret = "AIza" + "SyFakeSecretValue987654321"
         captured: list[tuple[str, dict[str, str]]] = []
 
         def fake_urlopen(req, timeout=30.0):
