@@ -93,6 +93,16 @@ describe("WorkbenchView", () => {
       screen.getByRole("button", { name: /Download issue\.tsv/i }),
     ).toBeInTheDocument();
 
+    // New Issue Metadata editor fields & comics.org upload tip banner
+    expect(screen.getByLabelText(/Variant Name/i)).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(/Age Guidelines \(Rating\)/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(/Indicia printer not printed/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/comics\.org import tip:/i)).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: /^json$/i }));
     expect(
       await screen.findByRole("button", { name: /Download issue\.json/i }),

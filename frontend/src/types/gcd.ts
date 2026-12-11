@@ -1,3 +1,12 @@
+import type { IssueDraft as SharedIssueDraft } from "@shared/schemas/types";
+
+export interface IssueDraft extends SharedIssueDraft {
+  variant_name?: string;
+  rating?: string;
+  no_rating?: boolean;
+  indicia_printer_not_printed?: boolean;
+}
+
 export type {
   AuditSnapshotHistoryPoint,
   AuditSnapshotSummary,
@@ -28,7 +37,6 @@ export type {
   GcdIndexStatusBreakdown,
   GcdSearchResult,
   ImpactTarget,
-  IssueDraft,
   MatchCandidate,
   MatchStatus,
   MatchTier,
@@ -99,7 +107,7 @@ export interface UploadedScanImage {
 }
 
 export interface WorkbenchLaunchPayload {
-  draft: import("@shared/schemas/types").IssueDraft;
+  draft: IssueDraft;
   images?: UploadedScanImage[];
   confidences?: import("@shared/schemas/types").FieldConfidence[];
   detectedBarcodes?: string[];

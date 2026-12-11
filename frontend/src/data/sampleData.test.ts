@@ -72,4 +72,36 @@ describe("sampleData offline exporters", () => {
     expect(yamlBundle.issue_content).toContain('page_count: "36"');
     expect(yamlBundle.sequences_content).toContain("story_set:");
   });
+
+  it("enforces GCD-SEQ-008 offline and exports 17-col TSV + canonical story types", () => {
+    const draft = structuredClone(SAMPLE_ISSUE_DRAFT);
+    draft.rating = "RATED T / TEEN";
+    draft.indicia_printer_not_printed = true;
+    draft.sequences.push({
+      ...structuredClone(SAMPLE_ISSUE_DRAFT.sequences[0]),
+      sequence_number: 3,
+      story_type: "credits, title page",
+      feature: "Should Fail",
+    });
+    draft.sequences.push({
+      ...structuredClone(SAMPLE_ISSUE_DRAFT.sequences[0]),
+      sequence_number: 4,
+      story_type: "pinup",
+      feature: "Iron Man",
+    });
+
+    const report = validateDraftOffline(draft);
+    expect(report.is_valid).toBe(false);
+    expect(report.issues.some((i) => i.rule_id === "GCD-SEQ-008")).toBe(true);
+
+    const tsv = generateOfflineTsvBundle(draft, report);
+    const lines = tsv.issue_tsv_content.trimEnd().split("\n");
+    const issueCols = lines[0].split("\t");
+    expect(issueCols).toHaveLength(17);
+    expect(issueCols[15]).toBe("none");
+    expect(issueCols[16]).toBe("RATED T / TEEN");
+
+    const seqLines = tsv.sequences_tsv_content.trimEnd().split("\n");
+    expect(seqLines[4].split("\t")[1]).toBe("illustration");
+  });
 });

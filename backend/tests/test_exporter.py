@@ -325,6 +325,69 @@ class StructuredExporterAndImporterTests(unittest.TestCase):
             import_structured_to_draft("{not valid json", fmt="json")
         self.assertEqual(bad_json.exception.code, "INVALID_STRUCTURED_PAYLOAD")
 
+    def test_17_col_tsv_roundtrip_with_rating_and_indicia_printer_and_pinup_mapping(self) -> None:
+        draft = _sample_draft()
+        draft.rating = "RATED T / TEEN"
+        draft.indicia_printer_not_printed = True
+        draft.variant_name = "Cover A"
+        draft.sequences.append(
+            SequenceDraft(
+                sequence_number=2,
+                story_type=StoryType.PINUP,
+                feature="Cosmic Rangers",
+                page_count=1.0,
+                pencils="Samira Chen",
+            )
+        )
+
+        bundle = export_issue_tsv_bundle(draft)
+        lines = bundle.issue_tsv_content.rstrip("\n").split("\n")
+        issue_cols = lines[0].split("\t")
+        self.assertEqual(len(issue_cols), 17)
+        self.assertEqual(issue_cols[14], "")
+        self.assertEqual(issue_cols[15], "none")
+        self.assertEqual(issue_cols[16], "RATED T / TEEN")
+
+        # Canonical story type mapping: pinup -> illustration
+        pinup_cols = lines[3].split("\t")
+        self.assertEqual(pinup_cols[1], "illustration")
+
+        imported = import_tsv_to_draft(bundle.issue_tsv_content)
+        self.assertEqual(imported.rating, "RATED T / TEEN")
+        self.assertFalse(imported.no_rating)
+        self.assertTrue(imported.indicia_printer_not_printed)
+        self.assertEqual(imported.sequences[2].story_type, StoryType.ILLUSTRATION)
+
+        # no_rating=True exports "none" in col 16
+        draft_no_rating = _sample_draft()
+        draft_no_rating.no_rating = True
+        bundle_no_rating = export_issue_tsv_bundle(draft_no_rating)
+        cols_no_rating = bundle_no_rating.issue_tsv_content.rstrip("\n").split("\n")[0].split("\t")
+        self.assertEqual(len(cols_no_rating), 17)
+        self.assertEqual(cols_no_rating[15], "")
+        self.assertEqual(cols_no_rating[16], "none")
+        imported_no_rating = import_tsv_to_draft(bundle_no_rating.issue_tsv_content)
+        self.assertTrue(imported_no_rating.no_rating)
+        self.assertEqual(imported_no_rating.rating, "")
+
+    def test_structured_json_yaml_rating_indicia_printer_and_no_variant_name(self) -> None:
+        draft = _sample_draft()
+        draft.rating = "RATED T+"
+        draft.indicia_printer_not_printed = True
+        draft.variant_name = "Cover A"
+
+        for fmt in ("json", "yaml"):
+            bundle = export_issue_structured_bundle(draft, fmt=fmt)  # type: ignore[arg-type]
+            parsed = json.loads(bundle.issue_content) if fmt == "json" else yaml.safe_load(bundle.issue_content)
+            self.assertEqual(parsed["rating"], "RATED T+")
+            self.assertEqual(parsed["indicia_printer"], "none")
+            self.assertNotIn("variant_name", parsed)
+
+            imported = import_structured_to_draft(bundle.issue_content, fmt=fmt)  # type: ignore[arg-type]
+            self.assertEqual(imported.rating, "RATED T+")
+            self.assertFalse(imported.no_rating)
+            self.assertTrue(imported.indicia_printer_not_printed)
+
 
 if __name__ == "__main__":
     unittest.main()

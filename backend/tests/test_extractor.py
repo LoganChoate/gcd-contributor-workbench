@@ -1082,6 +1082,64 @@ class ProviderAndPipelineTests(unittest.TestCase):
         self.assertEqual(res.draft.indicia_publisher, "Starlight Publishing Group, Inc.")
         self.assertTrue(any("10002" in w for w in res.warnings))
 
+    def test_extracts_variant_rating_printer_flag_and_clears_credits_blank_feature(self) -> None:
+        vlm_payload = json.dumps(
+            {
+                "series_name": "Seven To Eternity",
+                "number": "14",
+                "variant_name": "Cover A",
+                "rating": "RATED T / TEEN",
+                "no_rating": False,
+                "indicia_printer_not_printed": True,
+                "sequences": [
+                    {
+                        "sequence_number": 0,
+                        "story_type": "cover",
+                        "feature": "Seven To Eternity",
+                        "pencils": "Jerome Opeña",
+                        "no_script": True,
+                        "no_letters": True,
+                    },
+                    {
+                        "sequence_number": 1,
+                        "story_type": "credits, title page",
+                        "feature": "Seven To Eternity",
+                        "title": "Credits",
+                    },
+                    {
+                        "sequence_number": 2,
+                        "story_type": "comic story",
+                        "feature": "Seven To Eternity",
+                        "script": "Rick Remender",
+                    },
+                    {
+                        "sequence_number": 3,
+                        "story_type": "blank page(s)",
+                        "feature": "Seven To Eternity",
+                    },
+                ],
+            }
+        )
+        parsed = _parse_vlm_json_payload(
+            vlm_payload,
+            provider_type=ExtractorProvider.GEMINI,
+        )
+        self.assertEqual(parsed.draft.variant_name, "Cover A")
+        self.assertEqual(parsed.draft.rating, "RATED T / TEEN")
+        self.assertFalse(parsed.draft.no_rating)
+        self.assertTrue(parsed.draft.indicia_printer_not_printed)
+        self.assertEqual(parsed.draft.sequences[0].feature, "Seven To Eternity")
+        self.assertEqual(parsed.draft.sequences[1].story_type, StoryType.CREDITS_TITLE_PAGE)
+        self.assertEqual(parsed.draft.sequences[1].feature, "")
+        self.assertEqual(parsed.draft.sequences[2].feature, "Seven To Eternity")
+        self.assertEqual(parsed.draft.sequences[3].story_type, StoryType.BLANK_PAGES)
+        self.assertEqual(parsed.draft.sequences[3].feature, "")
+        conf_paths = {c.field_path for c in parsed.confidences}
+        self.assertIn("issue.variant_name", conf_paths)
+        self.assertIn("issue.rating", conf_paths)
+        self.assertNotIn("sequences[1].feature", conf_paths)
+        self.assertNotIn("sequences[3].feature", conf_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

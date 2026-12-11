@@ -65,11 +65,19 @@ _VLM_EXTRACTION_PROMPT = (
     "and never duplicate a colorist into pencils.\n"
     "- Issue flags & editing: Set no_volume=true if the indicia does NOT print a volume number; "
     "set no_isbn=true if the comic has a UPC barcode and NO printed ISBN; extract printed "
-    "issue-level editor(s) into issue.editing (semicolon-separated) when visible on the credits page.\n\n"
+    "issue-level editor(s) into issue.editing (semicolon-separated) when visible on the credits page. "
+    "Extract printed cover variant labels (e.g. \"Cover A\") into variant_name, printed publisher "
+    "age ratings near the barcode/cover (e.g. \"RATED T / TEEN\") into rating (or set no_rating=true "
+    "if explicitly unrated/none), and set indicia_printer_not_printed=true if the indicia does not "
+    "name a printing company.\n"
+    "- Credits/Title & Blank Pages: NEVER set feature on \"credits, title page\" or \"blank page(s)\" "
+    "sequences (always leave feature: \"\" on those sequence types — comics.org rejects them otherwise!).\n\n"
     "Return ONLY a single valid JSON object with keys: "
-    "series_name, publisher_name, number, volume, no_volume (bool), indicia_publisher, brand, "
-    "publication_date, key_date, indicia_frequency, price, page_count (number or null), editing, "
-    "no_editing (bool), barcode, no_barcode (bool), isbn, no_isbn (bool), raw_indicia_text, "
+    "series_name, publisher_name, number, volume, no_volume (bool), variant_name, "
+    "indicia_publisher, brand, publication_date, key_date, indicia_frequency, price, "
+    "page_count (number or null), editing, no_editing (bool), barcode, no_barcode (bool), "
+    "isbn, no_isbn (bool), rating, no_rating (bool), indicia_printer_not_printed (bool), "
+    "raw_indicia_text, "
     "sequences (array of {sequence_number, story_type, title, title_inferred, feature, page_count, "
     "script, pencils, inks, colors, letters, editing, no_script, no_pencils, no_inks, no_colors, "
     "no_letters, no_editing, characters, genre}), and confidences (object mapping field_path to "
@@ -81,19 +89,28 @@ _ISSUE_STRING_FIELDS = (
     "publisher_name",
     "number",
     "volume",
+    "variant_name",
     "indicia_publisher",
     "brand",
     "publication_date",
     "key_date",
     "indicia_frequency",
     "price",
+    "rating",
     "editing",
     "barcode",
     "isbn",
     "on_sale_date",
     "notes",
 )
-_ISSUE_BOOL_FLAGS = ("no_volume", "no_editing", "no_barcode", "no_isbn")
+_ISSUE_BOOL_FLAGS = (
+    "no_volume",
+    "no_editing",
+    "no_barcode",
+    "no_isbn",
+    "no_rating",
+    "indicia_printer_not_printed",
+)
 _SEQUENCE_BOOL_FLAGS = (
     "title_inferred",
     "no_script",
@@ -386,6 +403,11 @@ def _parse_vlm_json_payload(
             )
 
             _merge_sequence_fields(existing_seq, seq_item)
+            if existing_seq.story_type in (
+                StoryType.CREDITS_TITLE_PAGE,
+                StoryType.BLANK_PAGES,
+            ):
+                existing_seq.feature = ""
             for role in ("title", "feature", "script", "pencils", "inks", "colors", "letters", "editing", "genre", "characters"):
                 val = getattr(existing_seq, role)
                 if val:

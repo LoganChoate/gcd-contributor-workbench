@@ -104,6 +104,10 @@ def export_issue_structured_bundle(
         "notes": draft.notes,
         "story_set": story_set,
     }
+    if draft.indicia_printer_not_printed:
+        issue_payload["indicia_printer"] = "none"
+    if draft.rating.strip() or draft.no_rating:
+        issue_payload["rating"] = _format_structured_flag(draft.rating, draft.no_rating)
     sequences_payload: dict[str, Any] = {"story_set": story_set}
 
     validation_report = validate_issue_draft(draft)
@@ -310,6 +314,8 @@ def import_structured_to_draft(
     editing, no_editing = _parse_nullable_flag_field(_as_str(parsed.get("editing")))
     barcode, no_barcode = _parse_nullable_flag_field(_as_str(parsed.get("barcode")))
     isbn, no_isbn = _parse_nullable_flag_field(_as_str(parsed.get("isbn")))
+    indicia_printer_not_printed = _as_str(parsed.get("indicia_printer")).strip().lower() == "none"
+    rating, no_rating = _parse_nullable_flag_field(_as_str(parsed.get("rating")))
     issue_page_count, issue_page_uncertain = _parse_page_count(
         _as_str(parsed.get("page_count")),
         "issue.page_count",
@@ -341,5 +347,8 @@ def import_structured_to_draft(
         no_isbn=no_isbn,
         on_sale_date=_as_str(parsed.get("on_sale_date")),
         notes=_as_str(parsed.get("notes")),
+        rating=rating,
+        no_rating=no_rating,
+        indicia_printer_not_printed=indicia_printer_not_printed,
         sequences=sequences,
     )

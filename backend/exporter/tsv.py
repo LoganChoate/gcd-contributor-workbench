@@ -170,6 +170,14 @@ def export_issue_tsv_bundle(draft: IssueDraft) -> TsvExportBundle:
         _format_nullable_flag_field(draft.barcode, draft.no_barcode, "issue.barcode"),
         _sanitize_export_cell(draft.on_sale_date, "issue.on_sale_date"),
     ]
+    if draft.rating.strip() or draft.no_rating or draft.indicia_printer_not_printed:
+        issue_row.extend(
+            [
+                "",  # col 14: title
+                "none" if draft.indicia_printer_not_printed else "",  # col 15: indicia_printer
+                _format_nullable_flag_field(draft.rating, draft.no_rating, "issue.rating"),  # col 16: rating
+            ]
+        )
 
     ordered_sequences = sorted(draft.sequences, key=lambda s: s.sequence_number)
     sequence_rows: list[list[str]] = []
@@ -446,6 +454,8 @@ def import_tsv_to_draft(
     editing, no_editing = _parse_nullable_flag_field(issue_map["editing"])
     isbn, no_isbn = _parse_nullable_flag_field(issue_map["isbn"])
     barcode, no_barcode = _parse_nullable_flag_field(issue_map["barcode"])
+    indicia_printer_not_printed = issue_map["indicia_printer"].strip().lower() == "none"
+    rating, no_rating = _parse_nullable_flag_field(issue_map["rating"])
     issue_page_count, issue_page_uncertain = _parse_page_count(
         issue_map["page_count"], "issue.page_count", 1
     )
@@ -478,5 +488,8 @@ def import_tsv_to_draft(
         barcode=barcode,
         no_barcode=no_barcode,
         on_sale_date=issue_map["on_sale_date"].strip(),
+        rating=rating,
+        no_rating=no_rating,
+        indicia_printer_not_printed=indicia_printer_not_printed,
         sequences=sequences,
     )

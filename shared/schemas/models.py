@@ -156,6 +156,10 @@ class IssueDraft(BaseModel):
     isbn: str = ""
     no_isbn: bool = False
     on_sale_date: str = ""
+    variant_name: str = ""
+    rating: str = ""
+    no_rating: bool = False
+    indicia_printer_not_printed: bool = False
     notes: str = ""
     sequences: list[SequenceDraft] = Field(default_factory=list)
     updated_at: datetime | None = None

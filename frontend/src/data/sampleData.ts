@@ -513,6 +513,7 @@ export const SAMPLE_ISSUE_DRAFT: IssueDraft = {
   series_name: "Tales of Suspense",
   publisher_name: "Marvel",
   number: "64",
+  variant_name: "",
   volume: "",
   no_volume: true,
   indicia_publisher: "Vista Publications, Inc.",
@@ -530,6 +531,9 @@ export const SAMPLE_ISSUE_DRAFT: IssueDraft = {
   isbn: "",
   no_isbn: true,
   on_sale_date: "1965-01-12",
+  rating: "",
+  no_rating: false,
+  indicia_printer_not_printed: false,
   notes: "Cover price 12 cents.",
   sequences: [
     {
@@ -633,6 +637,7 @@ export function buildSampleDraftForTarget(target: ImpactTarget): IssueDraft {
     series_name: target.series_name,
     publisher_name: target.publisher_name,
     number: target.issue_number,
+    variant_name: "",
     volume: "",
     no_volume: true,
     indicia_publisher: "",
@@ -650,6 +655,9 @@ export function buildSampleDraftForTarget(target: ImpactTarget): IssueDraft {
     isbn: "",
     no_isbn: true,
     on_sale_date: "",
+    rating: "",
+    no_rating: false,
+    indicia_printer_not_printed: false,
     notes: `Loaded from Offline Preview target #${target.gcd_issue_id}.`,
     sequences: [createEmptySequence(0), createEmptySequence(1)],
     updated_at: new Date().toISOString(),
@@ -740,14 +748,26 @@ function sanitizeTsvCell(value: string | number | boolean | null | undefined): s
   return String(value).replace(/[\t\r\n]+/g, " ").trim();
 }
 
+const CANONICAL_STORY_TYPE_MAP: Record<string, string> = {
+  pinup: "illustration",
+  "cover reprint": "cover reprint (on interior page)",
+  other: "filler",
+};
+
+function mapCanonicalStoryType(storyType: string): string {
+  return CANONICAL_STORY_TYPE_MAP[storyType] ?? storyType;
+}
+
 export function generateOfflineTsvBundle(
   draft: IssueDraft,
   validationReport: ValidationReport,
 ): TsvExportBundle {
   // Exact upstream GrandComicsDatabase/gcd-django apps/oi/import_export.py headerless layout:
-  // Issue (14 cols): number, volume ("" = no_volume), indicia_publisher, brand_emblem,
+  // Issue (14 cols, or 17 cols when rating / no_rating / indicia_printer_not_printed is set):
+  // number, volume ("" = no_volume), indicia_publisher, brand_emblem,
   // publication_date, key_date, indicia_frequency, price, page_count, editing, isbn, notes, barcode, on_sale_date
-  const issueRow = [
+  // [, title, indicia_printer, rating]
+  const issueCells: Array<string | number | boolean | null | undefined> = [
     draft.number,
     draft.no_volume ? "" : draft.volume,
     draft.indicia_publisher,
@@ -764,9 +784,20 @@ export function generateOfflineTsvBundle(
     draft.notes,
     draft.no_barcode ? "none" : draft.barcode,
     draft.on_sale_date,
-  ]
-    .map(sanitizeTsvCell)
-    .join("\t");
+  ];
+
+  const hasExtendedCols = Boolean(
+    draft.rating?.trim() || draft.no_rating || draft.indicia_printer_not_printed,
+  );
+  if (hasExtendedCols) {
+    issueCells.push(
+      "",
+      draft.indicia_printer_not_printed ? "none" : "",
+      draft.no_rating ? "none" : draft.rating ?? "",
+    );
+  }
+
+  const issueRow = issueCells.map(sanitizeTsvCell).join("\t");
 
   // Sequences (16 cols): title, type, feature, page_count, script, pencils, inks, colors,
   // letters, editing, genre, characters, job_number, reprint_notes, synopsis, notes
@@ -775,7 +806,7 @@ export function generateOfflineTsvBundle(
     .map((seq) =>
       [
         seq.title_inferred && seq.title ? `[${seq.title}]` : seq.title,
-        seq.story_type,
+        mapCanonicalStoryType(seq.story_type),
         seq.feature,
         seq.page_count !== null && seq.page_count !== undefined
           ? `${seq.page_count}${seq.page_count_uncertain ? "?" : ""}`
@@ -867,7 +898,7 @@ export function generateOfflineStructuredBundle(
     .sort((a, b) => a.sequence_number - b.sequence_number)
     .map((seq) => ({
       title: seq.title_inferred && seq.title ? `[${seq.title}]` : seq.title,
-      type: seq.story_type,
+      type: mapCanonicalStoryType(seq.story_type),
       feature: seq.feature,
       page_count:
         seq.page_count !== null && seq.page_count !== undefined
@@ -902,6 +933,10 @@ export function generateOfflineStructuredBundle(
     barcode: draft.no_barcode ? "none" : draft.barcode,
     on_sale_date: draft.on_sale_date,
     notes: draft.notes,
+    ...(draft.indicia_printer_not_printed ? { indicia_printer: "none" } : {}),
+    ...(draft.rating?.trim() || draft.no_rating
+      ? { rating: draft.no_rating ? "none" : draft.rating ?? "" }
+      : {}),
     story_set: storySet,
   };
 
@@ -1012,6 +1047,23 @@ export function validateDraftOffline(draft: IssueDraft): ValidationReport {
   }
 
   draft.sequences.forEach((seq, idx) => {
+    if (
+      (seq.story_type === "credits, title page" ||
+        seq.story_type === "blank page(s)") &&
+      seq.feature.trim()
+    ) {
+      issues.push({
+        rule_id: "GCD-SEQ-008",
+        severity: "error",
+        field_path: `sequences[${idx}].feature`,
+        message: `Sequence type '${seq.story_type}' cannot have a feature on comics.org.`,
+        coach_tip:
+          "Clear the Feature field on credits/title pages and blank pages — comics.org rejects submissions if feature is populated on those sequence types.",
+        example_fix: "",
+        doc_reference: "docs/gcd_reference_spec.md#3",
+      });
+    }
+
     if (seq.story_type === "comic story") {
       const roles = ["script", "pencils", "inks", "colors", "letters"] as const;
       for (const role of roles) {

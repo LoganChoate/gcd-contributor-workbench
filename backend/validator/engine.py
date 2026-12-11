@@ -311,7 +311,7 @@ def _validate_sequences(draft: IssueDraft, issues: list[ValidationIssue]) -> Non
         if seq.story_type not in StoryType:
             issues.append(
                 ValidationIssue(
-                    rule_id="GCD-SEQ-008",
+                    rule_id="GCD-SEQ-009",
                     severity=ValidationSeverity.ERROR,
                     field_path=f"sequences[{idx}].story_type",
                     message=f"Invalid story type '{seq.story_type}'.",
@@ -358,6 +358,22 @@ def _validate_sequences(draft: IssueDraft, issues: list[ValidationIssue]) -> Non
                     coach_tip="Record the page count for every sequence so the issue total reconciles.",
                     example_fix="1",
                     doc_reference="https://docs.comics.org/wiki/Page_Count",
+                )
+            )
+
+        if seq.story_type in (StoryType.CREDITS_TITLE_PAGE, StoryType.BLANK_PAGES) and seq.feature.strip():
+            issues.append(
+                ValidationIssue(
+                    rule_id="GCD-SEQ-008",
+                    severity=ValidationSeverity.ERROR,
+                    field_path=f"sequences[{idx}].feature",
+                    message=f"Sequence type '{seq.story_type.value}' cannot have a feature on comics.org.",
+                    coach_tip=(
+                        "Clear the Feature field on credits/title pages and blank pages — "
+                        "comics.org rejects submissions if feature is populated on those sequence types."
+                    ),
+                    example_fix="",
+                    doc_reference="https://docs.comics.org/wiki/Feature",
                 )
             )
 

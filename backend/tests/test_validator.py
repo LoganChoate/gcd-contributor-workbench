@@ -203,6 +203,32 @@ class ValidatorTests(unittest.TestCase):
         self.assertIn("GCD-TSV-002", rule_ids)
         self.assertIn("GCD-TSV-003", rule_ids)
 
+    def test_gcd_seq_008_disallows_feature_on_credits_and_blank_pages(self) -> None:
+        for story_type in (StoryType.CREDITS_TITLE_PAGE, StoryType.BLANK_PAGES):
+            draft = _valid_draft()
+            draft.sequences.append(
+                SequenceDraft(
+                    sequence_number=2,
+                    story_type=story_type,
+                    feature="Cosmic Rangers",
+                    page_count=1.0,
+                )
+            )
+            draft.page_count = 37.0
+            report = validate_issue_draft(draft)
+            self.assertFalse(report.is_valid)
+            seq8_issues = [i for i in report.issues if i.rule_id == "GCD-SEQ-008"]
+            self.assertEqual(len(seq8_issues), 1)
+            self.assertEqual(seq8_issues[0].severity, ValidationSeverity.ERROR)
+            self.assertEqual(seq8_issues[0].field_path, "sequences[2].feature")
+            self.assertEqual(seq8_issues[0].example_fix, "")
+
+            # Passes when feature is blank
+            draft.sequences[2].feature = ""
+            clean_report = validate_issue_draft(draft)
+            self.assertTrue(clean_report.is_valid)
+            self.assertNotIn("GCD-SEQ-008", {i.rule_id for i in clean_report.issues})
+
 
 if __name__ == "__main__":
     unittest.main()
