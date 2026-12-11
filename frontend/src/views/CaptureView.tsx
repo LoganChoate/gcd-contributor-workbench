@@ -58,6 +58,47 @@ interface ExtraScanPhoto extends UploadedScanImage {
   label: string;
 }
 
+async function rotateImageFile90(file: File): Promise<{ file: File; url: string }> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not decode image for rotation."));
+      el.src = objectUrl;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalHeight || img.height;
+    canvas.height = img.naturalWidth || img.width;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Canvas 2D context unavailable.");
+    }
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(img, -img.width / 2, -img.height / 2);
+
+    const mime =
+      file.type === "image/png" || file.type === "image/webp"
+        ? file.type
+        : "image/jpeg";
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error("Failed to encode rotated image."))),
+        mime,
+        0.92,
+      );
+    });
+    const rotatedFile = new File([blob], file.name, {
+      type: mime,
+      lastModified: Date.now(),
+    });
+    return { file: rotatedFile, url: URL.createObjectURL(rotatedFile) };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export function CaptureView({
   offlinePreview,
   onLaunchWorkbench,
@@ -132,11 +173,60 @@ export function CaptureView({
     });
   };
 
+  const handleRotateCore = async (slot: CaptureSlotId) => {
+    const existing = photos[slot];
+    if (!existing?.file) return;
+    try {
+      const rotated = await rotateImageFile90(existing.file);
+      setPhotos((prev) => {
+        const current = prev[slot];
+        if (!current) {
+          URL.revokeObjectURL(rotated.url);
+          return prev;
+        }
+        if (current.url.startsWith("blob:")) {
+          URL.revokeObjectURL(current.url);
+        }
+        return {
+          ...prev,
+          [slot]: {
+            ...current,
+            file: rotated.file,
+            url: rotated.url,
+          },
+        };
+      });
+    } catch {
+      setStatusMessage("Unable to rotate image in this browser.");
+    }
+  };
+
+  const handleRotateExtra = async (id: string) => {
+    const existing = extraPhotos.find((p) => p.id === id);
+    if (!existing?.file) return;
+    try {
+      const rotated = await rotateImageFile90(existing.file);
+      setExtraPhotos((prev) =>
+        prev.map((p) => {
+          if (p.id !== id) return p;
+          if (p.url.startsWith("blob:")) {
+            URL.revokeObjectURL(p.url);
+          }
+          return { ...p, file: rotated.file, url: rotated.url };
+        }),
+      );
+    } catch {
+      setStatusMessage("Unable to rotate image in this browser.");
+    }
+  };
+
   const handleAddExtraPages = (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+    // Snapshot live DOM FileList synchronously BEFORE caller resets input.value = ""!
+    const snapshot = fileList ? Array.from(fileList) : [];
+    if (snapshot.length === 0) return;
     setExtraPhotos((prev) => {
       const remaining = Math.max(0, MAX_EXTRA_PAGES - prev.length);
-      const selected = Array.from(fileList).slice(0, remaining);
+      const selected = snapshot.slice(0, remaining);
       const added: ExtraScanPhoto[] = selected.map((file, idx) => ({
         id: `extra-${Date.now()}-${idx}`,
         name: file.name,
@@ -468,6 +558,14 @@ export function CaptureView({
                         {captured.name}
                       </span>
                       <div className="flex shrink-0 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleRotateCore(slot.id)}
+                          title="Rotate 90° clockwise"
+                          className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          ↻ 90°
+                        </button>
                         <label className="cursor-pointer rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                           Retake
                           <input
@@ -475,9 +573,10 @@ export function CaptureView({
                             accept="image/*"
                             capture="environment"
                             className="sr-only"
-                            onChange={(e) =>
-                              handleFileChange(slot.id, e.target.files)
-                            }
+                            onChange={(e) => {
+                              handleFileChange(slot.id, e.target.files);
+                              e.target.value = "";
+                            }}
                           />
                         </label>
                         <button
@@ -596,6 +695,14 @@ export function CaptureView({
                       </option>
                     ))}
                   </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleRotateExtra(extra.id)}
+                    title="Rotate 90° clockwise"
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    ↻ 90°
+                  </button>
                   <button
                     type="button"
                     onClick={() => handleRemoveExtra(extra.id)}
