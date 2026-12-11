@@ -519,7 +519,7 @@ class ProviderAndPipelineTests(unittest.TestCase):
             ollama_base_url="http://localhost:11434",
             ollama_vision_model="qwen2.5vl",
             gemini_api_key=secret,
-            gemini_model="gemini-3.5-flash-lite",
+            gemini_model="gemini-3.5-flash",
         )
         status = get_extractor_status(config=cfg)
         self.assertEqual(status.default_provider, ExtractorProvider.GEMINI)
@@ -528,7 +528,7 @@ class ProviderAndPipelineTests(unittest.TestCase):
         self.assertTrue(status.ollama_configured)
         self.assertEqual(status.ollama_model, "qwen2.5vl")
         self.assertTrue(status.gemini_server_key_configured)
-        self.assertEqual(status.gemini_model, "gemini-3.5-flash-lite")
+        self.assertEqual(status.gemini_model, "gemini-3.5-flash")
         self.assertTrue(status.gemini_byok_supported)
         serialized = status.model_dump_json()
         self.assertNotIn(secret, serialized)
@@ -539,7 +539,7 @@ class ProviderAndPipelineTests(unittest.TestCase):
         server_cfg = ExtractorConfig(
             provider=ExtractorProvider.LOCAL_OCR,
             gemini_api_key="",
-            gemini_model="gemini-3.5-flash-lite",
+            gemini_model="gemini-3.5-flash",
         )
         captured: list[tuple[str, dict[str, str]]] = []
 

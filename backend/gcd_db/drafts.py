@@ -42,7 +42,11 @@ def _map_story_type(name: str | None) -> StoryType:
 
 
 def _str(val: Any) -> str:
-    return "" if val is None else str(val)
+    if val is None:
+        return ""
+    text = str(val).replace("\x00", "")
+    # GCD TSV requires single-line cells without raw tabs or newlines.
+    return re.sub(r"[\r\n\t]+", " ", text).strip()
 
 
 def _bool(val: Any) -> bool:

@@ -29,7 +29,7 @@ describe("CaptureView", () => {
       ollama_configured: false,
       ollama_model: "qwen2.5vl",
       gemini_server_key_configured: true,
-      gemini_model: "gemini-3.5-flash-lite",
+      gemini_model: "gemini-3.5-flash",
       gemini_byok_supported: true,
     });
 
@@ -57,7 +57,7 @@ describe("CaptureView", () => {
       ollama_configured: true,
       ollama_model: "qwen2.5vl",
       gemini_server_key_configured: false,
-      gemini_model: "gemini-3.5-flash-lite",
+      gemini_model: "gemini-3.5-flash",
       gemini_byok_supported: true,
     });
 
@@ -124,7 +124,7 @@ describe("CaptureView", () => {
       ollama_configured: false,
       ollama_model: "qwen2.5vl",
       gemini_server_key_configured: true,
-      gemini_model: "gemini-3.5-flash-lite",
+      gemini_model: "gemini-3.5-flash",
       gemini_byok_supported: true,
     });
 

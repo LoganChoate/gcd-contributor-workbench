@@ -102,7 +102,7 @@ class Settings:
     ollama_base_url: str = "http://localhost:11434"
     ollama_vision_model: str = "qwen2.5vl"
     gemini_api_key: str = field(default="", repr=False)
-    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_model: str = "gemini-3.5-flash"
     gcd_sync_enabled: bool = False
     allowed_origins: tuple[str, ...] = (
         "http://localhost:5173",
@@ -148,8 +148,8 @@ class Settings:
             or "http://localhost:11434",
             ollama_vision_model=get_var("OLLAMA_VISION_MODEL", "qwen2.5vl") or "qwen2.5vl",
             gemini_api_key=get_var("GEMINI_API_KEY", "") or "",
-            gemini_model=get_var("GEMINI_MODEL", "gemini-3.5-flash-lite")
-            or "gemini-3.5-flash-lite",
+            gemini_model=get_var("GEMINI_MODEL", "gemini-3.5-flash")
+            or "gemini-3.5-flash",
             gcd_sync_enabled=_parse_bool(get_var("GCD_SYNC_ENABLED"), False),
             allowed_origins=_parse_origins(get_var("ALLOWED_ORIGINS")),
         )

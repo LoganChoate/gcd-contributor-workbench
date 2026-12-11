@@ -75,6 +75,82 @@ function downloadUtf8File(
 
 const OFFLINE_DRAFTS_KEY = "gcd_workbench_offline_drafts_v1";
 
+function createEmptyIssueDraft(): IssueDraft {
+  return {
+    draft_id: null,
+    gcd_issue_id: null,
+    gcd_series_id: null,
+    series_name: "",
+    publisher_name: "",
+    number: "",
+    volume: "",
+    no_volume: false,
+    indicia_publisher: "",
+    brand: "",
+    publication_date: "",
+    key_date: "",
+    indicia_frequency: "",
+    price: "",
+    page_count: null,
+    page_count_uncertain: false,
+    editing: "",
+    no_editing: false,
+    barcode: "",
+    no_barcode: false,
+    isbn: "",
+    no_isbn: false,
+    on_sale_date: "",
+    notes: "",
+    sequences: [],
+    updated_at: null,
+  };
+}
+
+async function rotateImageFile90(
+  file: File,
+): Promise<{ file: File; url: string }> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () =>
+        reject(new Error("Could not decode image for rotation."));
+      el.src = objectUrl;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalHeight || img.height;
+    canvas.height = img.naturalWidth || img.width;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Canvas 2D context unavailable.");
+    }
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(img, -img.width / 2, -img.height / 2);
+
+    const mime =
+      file.type === "image/png" || file.type === "image/webp"
+        ? file.type
+        : "image/jpeg";
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) =>
+          b ? resolve(b) : reject(new Error("Failed to encode rotated image.")),
+        mime,
+        0.92,
+      );
+    });
+    const rotatedFile = new File([blob], file.name, {
+      type: mime,
+      lastModified: Date.now(),
+    });
+    return { file: rotatedFile, url: URL.createObjectURL(rotatedFile) };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 function readOfflineDrafts(): IssueDraft[] {
   try {
     const raw = window.localStorage.getItem(OFFLINE_DRAFTS_KEY);
@@ -134,7 +210,11 @@ export function WorkbenchView({
   offlinePreview,
 }: WorkbenchViewProps) {
   const [draft, setDraft] = useState<IssueDraft>(
-    () => initialPayload?.draft ?? structuredClone(SAMPLE_ISSUE_DRAFT),
+    () =>
+      initialPayload?.draft ??
+      (offlinePreview
+        ? structuredClone(SAMPLE_ISSUE_DRAFT)
+        : createEmptyIssueDraft()),
   );
   const [images, setImages] = useState<UploadedScanImage[]>(
     () => initialPayload?.images ?? [],
@@ -246,6 +326,24 @@ export function WorkbenchView({
   useEffect(() => {
     void refreshSavedDrafts();
   }, [refreshSavedDrafts]);
+
+  useEffect(() => {
+    if (offlinePreview) return;
+    let cancelled = false;
+    apiClient
+      .getExtractorStatus()
+      .then((status) => {
+        if (!cancelled && status.default_provider) {
+          setProvider(status.default_provider);
+        }
+      })
+      .catch(() => {
+        // Ignore if backend unreachable; keep default dropdown value
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [offlinePreview]);
 
   const confidenceByPath = useMemo(() => {
     const map = new Map<string, FieldConfidence>();
@@ -390,6 +488,35 @@ export function WorkbenchView({
     });
   };
 
+  const handleRotateActiveImage = async () => {
+    const current = images[activeImageIdx];
+    if (!current?.file) return;
+    try {
+      const { file: rotatedFile, url: rotatedUrl } = await rotateImageFile90(
+        current.file,
+      );
+      setImages((prev) =>
+        prev.map((img, i) =>
+          i === activeImageIdx
+            ? { ...img, file: rotatedFile, url: rotatedUrl }
+            : img,
+        ),
+      );
+      setActionStatus(`Rotated "${current.name}" 90° clockwise.`);
+    } catch {
+      setActionStatus(`Could not rotate "${current.name}".`);
+    }
+  };
+
+  const handleRemoveActiveImage = () => {
+    if (images.length === 0) return;
+    setImages((prev) => {
+      const next = prev.filter((_, i) => i !== activeImageIdx);
+      setActiveImageIdx((cur) => Math.max(0, Math.min(cur, next.length - 1)));
+      return next;
+    });
+  };
+
   const handleExtractFromViewer = async () => {
     const files = images
       .map((img) => img.file)
@@ -421,9 +548,13 @@ export function WorkbenchView({
         return;
       }
 
+      const imageLabels = images
+        .filter((img) => Boolean(img.file))
+        .map((img) => img.slot || img.name);
       const res = await apiClient.extractFromImages(files, {
         gcdIssueId: draft.gcd_issue_id ?? null,
         provider,
+        imageLabels,
       });
       setDraft(res.draft);
       setConfidences(res.confidences);
@@ -761,10 +892,37 @@ export function WorkbenchView({
           }`}
         >
           <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2.5">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-              Scan & Photo Viewer
-            </h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                Scan & Photo Viewer
+              </h2>
+              {images.length > 0 && (
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 tabular-nums">
+                  {activeImageIdx + 1} / {images.length}
+                </span>
+              )}
+            </div>
             <div className="flex items-center gap-1">
+              {activeImage?.file && (
+                <button
+                  type="button"
+                  onClick={() => void handleRotateActiveImage()}
+                  className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                  title="Rotate current photo 90° clockwise"
+                >
+                  ↻ 90°
+                </button>
+              )}
+              {activeImage && (
+                <button
+                  type="button"
+                  onClick={handleRemoveActiveImage}
+                  className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] font-semibold text-rose-600 hover:bg-rose-50"
+                  title="Remove current photo"
+                >
+                  ✕
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setZoom((z) => Math.max(0.5, z - 0.25))}
@@ -857,7 +1015,10 @@ export function WorkbenchView({
                   accept="image/*"
                   multiple
                   className="sr-only"
-                  onChange={(e) => addFilesToViewer(e.target.files)}
+                  onChange={(e) => {
+                    addFilesToViewer(e.target.files);
+                    e.target.value = "";
+                  }}
                 />
               </label>
             )}
@@ -890,7 +1051,10 @@ export function WorkbenchView({
                   accept="image/*"
                   multiple
                   className="sr-only"
-                  onChange={(e) => addFilesToViewer(e.target.files)}
+                  onChange={(e) => {
+                    addFilesToViewer(e.target.files);
+                    e.target.value = "";
+                  }}
                 />
               </label>
             </div>
