@@ -49,6 +49,8 @@ from shared.schemas.models import (
     ImpactTarget,
     IssueDraft,
     SavedDraftSummary,
+    SequenceDraft,
+    StoryType,
     StructuredExportBundle,
     TsvExportBundle,
     ValidationReport,
@@ -554,11 +556,56 @@ def extract_status() -> ExtractorStatus:
     return status_fn(config=extractor_cfg)
 
 
+def _seed_base_draft_from_previous(
+    base_draft: IssueDraft, prev_draft: IssueDraft
+) -> IssueDraft:
+    """Seed only blank recurring fields from prev_draft onto base_draft."""
+    updates: dict[str, Any] = {}
+    for field_name in ("indicia_publisher", "brand", "indicia_frequency"):
+        if not getattr(base_draft, field_name) and getattr(prev_draft, field_name):
+            updates[field_name] = getattr(prev_draft, field_name)
+    if not base_draft.no_volume and not base_draft.volume and prev_draft.volume:
+        updates["volume"] = prev_draft.volume
+    if not base_draft.no_editing and not base_draft.editing and prev_draft.editing:
+        updates["editing"] = prev_draft.editing
+
+    has_comic_story = any(
+        seq.story_type == StoryType.COMIC_STORY for seq in base_draft.sequences
+    )
+    if not has_comic_story:
+        prev_story = next(
+            (
+                seq
+                for seq in prev_draft.sequences
+                if seq.story_type == StoryType.COMIC_STORY
+                and (seq.feature or seq.genre)
+            ),
+            None,
+        )
+        if prev_story is not None:
+            next_seq = (
+                max((s.sequence_number for s in base_draft.sequences), default=0) + 1
+            )
+            updates["sequences"] = [
+                *base_draft.sequences,
+                SequenceDraft(
+                    sequence_number=next_seq,
+                    story_type=StoryType.COMIC_STORY,
+                    feature=prev_story.feature,
+                    genre=prev_story.genre,
+                ),
+            ]
+
+    return base_draft.model_copy(update=updates) if updates else base_draft
+
+
 @app.post("/api/extract", response_model=ExtractionResult)
 async def extract_draft(
     images: list[UploadFile] = File(...),
     gcd_issue_id: int | None = Form(default=None),
     provider: ExtractorProvider | None = Form(default=None),
+    image_labels: list[str] | None = Form(default=None),
+    seed_from_previous: bool = Form(default=False),
     x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-Api-Key")] = None,
 ) -> ExtractionResult:
     cfg = _active_settings()
@@ -573,10 +620,11 @@ async def extract_draft(
         filename = upload.filename or f"image_{idx}.jpg"
         image_tuples.append((filename, await upload.read()))
 
+    dump_path = _active_dump_path(cfg)
+    has_dump = dump_path.is_file()
     base_draft: IssueDraft | None = None
     if gcd_issue_id is not None:
-        dump_path = _active_dump_path(cfg)
-        if dump_path.is_file():
+        if has_dump:
             try:
                 load_draft = _load_symbol("backend.gcd_db", "load_issue_draft")
                 base_draft = load_draft(dump_path, gcd_issue_id)
@@ -585,7 +633,20 @@ async def extract_draft(
         if base_draft is None:
             base_draft = IssueDraft(gcd_issue_id=gcd_issue_id)
 
-    byok_key = x_gemini_api_key.strip() if x_gemini_api_key and x_gemini_api_key.strip() else None
+        if seed_from_previous and has_dump:
+            try:
+                clone_fn = _load_symbol("backend.gcd_db", "clone_previous_issue_draft")
+                prev_draft = clone_fn(dump_path, gcd_issue_id)
+                if prev_draft is not None:
+                    base_draft = _seed_base_draft_from_previous(base_draft, prev_draft)
+            except Exception:
+                pass
+
+    byok_key = (
+        x_gemini_api_key.strip()
+        if x_gemini_api_key and x_gemini_api_key.strip()
+        else None
+    )
     extractor_cfg = _build_extractor_config(
         cfg,
         provider_override=selected_provider,
@@ -598,10 +659,15 @@ async def extract_draft(
         "config": extractor_cfg,
     }
     sig = inspect.signature(extract_fn)
-    if "api_key_override" in sig.parameters or any(
+    accepts_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    ):
+    )
+    if "api_key_override" in sig.parameters or accepts_var_kw:
         kwargs["api_key_override"] = byok_key
+    if "image_labels" in sig.parameters or accepts_var_kw:
+        kwargs["image_labels"] = image_labels
+    if "gcd_dump_path" in sig.parameters or accepts_var_kw:
+        kwargs["gcd_dump_path"] = dump_path if has_dump else None
 
     return extract_fn(image_tuples, **kwargs)
 

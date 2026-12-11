@@ -5,9 +5,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import tempfile
 import types
 import unittest
 import urllib.error
+from pathlib import Path
 from unittest import mock
 
 from backend.extractor import (
@@ -28,7 +30,9 @@ from backend.extractor import (
     validate_image_upload,
     validate_ollama_base_url,
 )
-from shared.schemas.models import ExtractorProvider, IssueDraft, StoryType
+from backend.extractor.providers import _parse_vlm_json_payload
+from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
+from shared.schemas.models import ExtractorProvider, IssueDraft, SequenceDraft, StoryType
 
 VALID_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
 VALID_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
@@ -617,6 +621,190 @@ class ProviderAndPipelineTests(unittest.TestCase):
         joined_warnings = "\n".join(fallback_res.warnings)
         self.assertNotIn(byok_key, joined_warnings)
         self.assertIn("[REDACTED]", joined_warnings)
+
+    def test_default_timeout_is_60_seconds(self) -> None:
+        self.assertEqual(ExtractorConfig().request_timeout_seconds, 60.0)
+        self.assertEqual(load_extractor_config().request_timeout_seconds, 60.0)
+        self.assertEqual(OllamaVisionProvider().timeout_seconds, 60.0)
+        self.assertEqual(GeminiVisionProvider(api_key="test-key").timeout_seconds, 60.0)
+
+    def test_cover_zero_protection_when_vlm_returns_story_at_seq_zero(self) -> None:
+        base_draft = IssueDraft(
+            series_name="Ascension",
+            number="4",
+            sequences=[
+                SequenceDraft(
+                    sequence_number=0,
+                    story_type=StoryType.COVER,
+                    pencils="Samira Chen",
+                    no_script=True,
+                    no_letters=True,
+                )
+            ],
+        )
+        vlm_payload = json.dumps(
+            {
+                "no_barcode": True,
+                "sequences": [
+                    {
+                        "sequence_number": 0,
+                        "story_type": "comic story",
+                        "title": "Arrival at Sector 9",
+                        "title_inferred": True,
+                        "script": "Alex Rivera",
+                        "pencils": "Samira Chen",
+                    }
+                ],
+            }
+        )
+        parsed = _parse_vlm_json_payload(
+            vlm_payload,
+            provider_type=ExtractorProvider.GEMINI,
+            base_draft=base_draft,
+        )
+        self.assertTrue(parsed.draft.no_barcode)
+        self.assertEqual(len(parsed.draft.sequences), 2)
+        cover_seq = parsed.draft.sequences[0]
+        story_seq = parsed.draft.sequences[1]
+        self.assertEqual(cover_seq.sequence_number, 0)
+        self.assertEqual(cover_seq.story_type, StoryType.COVER)
+        self.assertEqual(cover_seq.title, "")
+        self.assertTrue(cover_seq.no_script)
+        self.assertEqual(story_seq.sequence_number, 1)
+        self.assertEqual(story_seq.story_type, StoryType.COMIC_STORY)
+        self.assertEqual(story_seq.title, "Arrival at Sector 9")
+        self.assertTrue(story_seq.title_inferred)
+        self.assertEqual(story_seq.script, "Alex Rivera")
+
+    def test_gemini_includes_per_image_labels_and_base_draft_context(self) -> None:
+        secret = "AIza" + "SyLabelContextTestKey12345"
+        captured_bodies: list[dict[str, object]] = []
+
+        def fake_urlopen(req, timeout=60.0):
+            captured_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "price": "2.99 USD",
+                                                "sequences": [
+                                                    {
+                                                        "sequence_number": 1,
+                                                        "story_type": "comic story",
+                                                        "script": "Alex Rivera",
+                                                    }
+                                                ],
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        base_draft = IssueDraft(
+            series_name="Ascension",
+            number="4",
+            sequences=[SequenceDraft(sequence_number=0, story_type=StoryType.COVER)],
+        )
+        gemini = GeminiVisionProvider(api_key=secret, urlopen_fn=fake_urlopen)
+        extract_from_images(
+            [("cover.png", VALID_PNG), ("indicia.png", VALID_PNG)],
+            provider=ExtractorProvider.GEMINI,
+            base_draft=base_draft,
+            provider_instance=gemini,
+            image_labels=["Front Cover", "Indicia Box"],
+        )
+        parts = captured_bodies[0]["contents"][0]["parts"]  # type: ignore[index]
+        prompt_text = parts[0]["text"]  # type: ignore[index]
+        self.assertIn("STRICT NO-HALLUCINATION", prompt_text)
+        self.assertIn("Photo 1: Front Cover", prompt_text)
+        self.assertIn("Photo 2: Indicia Box", prompt_text)
+        self.assertIn("Already known in GCD: series=Ascension, #4", prompt_text)
+        self.assertEqual(parts[1], {"text": "Image 1 (Front Cover):"})
+        self.assertIn("inline_data", parts[2])
+        self.assertEqual(parts[3], {"text": "Image 2 (Indicia Box):"})
+        self.assertIn("inline_data", parts[4])
+
+    def test_exif_transpose_and_resize_preserve_full_res_barcode(self) -> None:
+        import PIL.Image
+        import zxingcpp
+
+        # Build a 2600x1300 image with EXIF Orientation=6 (90° CW -> becomes 1300x2600 -> resized to 1024x2048)
+        # while embedding a crisp UPC-A barcode on the full-resolution image.
+        bc_obj = zxingcpp.create_barcode("709853078012", zxingcpp.BarcodeFormat.UPCA)
+        bc_img = PIL.Image.fromarray(zxingcpp.write_barcode_to_image(bc_obj, scale=4)).convert("RGB")
+        canvas = PIL.Image.new("RGB", (2600, 1300), "white")
+        canvas.paste(bc_img, (100, 100))
+        exif = PIL.Image.Exif()
+        exif[0x0112] = 6
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", exif=exif, quality=95)
+        raw_jpeg = buf.getvalue()
+
+        seen_vlm_dims: list[tuple[int, int]] = []
+
+        class _InspectingGeminiProvider:
+            provider_type = ExtractorProvider.GEMINI
+
+            def extract(self, images, base_draft=None, image_labels=None):
+                for img in images:
+                    with PIL.Image.open(io.BytesIO(img.data)) as im:
+                        seen_vlm_dims.append(im.size)
+                return GeminiVisionProvider(
+                    api_key="AIza" + "SyDummyKeyForInspect12345",
+                    urlopen_fn=lambda req, timeout=60.0: _FakeHttpResponse(
+                        {
+                            "candidates": [
+                                {"content": {"parts": [{"text": json.dumps({"number": "4"})}]}}
+                            ]
+                        }
+                    ),
+                ).extract(images, base_draft=base_draft, image_labels=image_labels)
+
+        res = extract_from_images(
+            [("rotated_highres.jpg", raw_jpeg)],
+            provider=ExtractorProvider.GEMINI,
+            provider_instance=_InspectingGeminiProvider(),
+        )
+        # Original full-res decode still found the UPC-A barcode cleanly.
+        self.assertEqual(res.draft.barcode, "709853078012")
+        self.assertIn("709853078012", res.detected_barcodes)
+        # VLM received EXIF-transposed (portrait) and downscaled (max_edge=2048) image.
+        self.assertEqual(seen_vlm_dims, [(1024, 2048)])
+
+    def test_gcd_sqlite_snapping_indicia_publisher_and_brand(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = build_sample_gcd_sqlite(Path(tmpdir) / "sample_gcd.db")
+            vlm_json = {
+                "indicia_publisher": "Starlight Publishing Group Inc",
+                "brand": "Starlight Delux",
+                "price": "0.75 USD",
+            }
+            ollama = OllamaVisionProvider(
+                urlopen_fn=lambda req, timeout=60.0: _FakeHttpResponse(
+                    {"message": {"content": json.dumps(vlm_json)}}
+                )
+            )
+            res = extract_from_images(
+                [("indicia.png", VALID_PNG)],
+                provider=ExtractorProvider.OLLAMA,
+                base_draft=IssueDraft(gcd_series_id=1000),
+                provider_instance=ollama,
+                gcd_dump_path=db_path,
+            )
+
+        self.assertEqual(res.draft.indicia_publisher, "Starlight Publishing Group, Inc.")
+        self.assertEqual(res.draft.brand, "Starlight Deluxe")
+        self.assertTrue(any("Normalized indicia_publisher" in w for w in res.warnings))
+        self.assertTrue(any("Normalized brand" in w for w in res.warnings))
 
 
 if __name__ == "__main__":

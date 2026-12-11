@@ -114,4 +114,86 @@ describe("CaptureView", () => {
     expect(window.localStorage.length).toBe(0);
     expect(onLaunch).toHaveBeenCalledTimes(1);
   });
+
+  it("uploads additional pages with labels, toggles seedFromPrevious, and forwards both to extractFromImages", async () => {
+    vi.spyOn(apiClient, "getExtractorStatus").mockResolvedValue({
+      default_provider: "gemini",
+      barcode_layer_ready: true,
+      barcode_backend: "zxing-cpp",
+      local_ocr_ready: true,
+      ollama_configured: false,
+      ollama_model: "qwen2.5vl",
+      gemini_server_key_configured: true,
+      gemini_model: "gemini-2.5-flash",
+      gemini_byok_supported: true,
+    });
+
+    const extractSpy = vi
+      .spyOn(apiClient, "extractFromImages")
+      .mockResolvedValue({
+        provider: "gemini",
+        draft: SAMPLE_ISSUE_DRAFT,
+        confidences: [],
+        detected_barcodes: [],
+        warnings: [],
+      });
+    const onLaunch = vi.fn();
+
+    const { container } = render(
+      <CaptureView offlinePreview={false} onLaunchWorkbench={onLaunch} />,
+    );
+
+    await screen.findByText(/Server Key Ready/i);
+
+    // Enter GCD Issue ID and check seedFromPrevious
+    const issueIdInput = screen.getByLabelText(/Optional GCD Issue ID/i);
+    fireEvent.change(issueIdInput, { target: { value: "41892" } });
+
+    const seedCheckbox = screen.getByLabelText(
+      /Seed recurring series defaults from previous issue/i,
+    );
+    fireEvent.click(seedCheckbox);
+
+    // Upload Front Cover
+    const coverInput = container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    const coverFile = new File(["cover"], "cover.jpg", { type: "image/jpeg" });
+    fireEvent.change(coverInput, { target: { files: [coverFile] } });
+
+    // Upload Additional Page and change its label to Letters Page
+    const extraInput = screen.getByLabelText(/Add Additional Pages/i);
+    const extraFile = new File(["letters"], "letters.jpg", {
+      type: "image/jpeg",
+    });
+    fireEvent.change(extraInput, { target: { files: [extraFile] } });
+
+    const labelSelect = await screen.findByLabelText(/Label for letters\.jpg/i);
+    fireEvent.change(labelSelect, { target: { value: "Letters Page" } });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Extract Draft & Open in Workbench/i }),
+    );
+
+    await waitFor(() => {
+      expect(extractSpy).toHaveBeenCalledWith(
+        [coverFile, extraFile],
+        expect.objectContaining({
+          gcdIssueId: 41892,
+          provider: "gemini",
+          imageLabels: ["Front Cover", "Letters Page"],
+          seedFromPrevious: true,
+        }),
+      );
+    });
+
+    expect(onLaunch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        images: expect.arrayContaining([
+          expect.objectContaining({ name: "cover.jpg" }),
+          expect.objectContaining({ name: "letters.jpg" }),
+        ]),
+      }),
+    );
+  });
 });

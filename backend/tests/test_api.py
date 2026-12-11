@@ -82,6 +82,8 @@ from shared.schemas.models import (
     MatchStatus,
     MatchTier,
     SavedDraftSummary,
+    SequenceDraft,
+    StoryType,
     StructuredExportBundle,
     ValidationReport,
 )
@@ -932,6 +934,124 @@ class ExtractStatusAndByokTests(unittest.TestCase):
         self.assertEqual(captured["config_key"], byok_secret)
         self.assertEqual(captured["api_key_override"], byok_secret)
         self.assertNotIn(byok_secret, result.model_dump_json())
+
+    def test_extract_forwards_image_labels_dump_path_and_seeds_from_previous(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dump_path,
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+                extractor_provider="none",
+            )
+            test_app = create_app(cfg)
+
+            target_draft = IssueDraft(
+                gcd_issue_id=10002,
+                series_name="Cosmic Rangers",
+                number="2",
+                brand="Existing Brand",
+                sequences=[
+                    SequenceDraft(
+                        sequence_number=0,
+                        story_type=StoryType.COVER,
+                        feature="Cosmic Rangers",
+                        page_count=1.0,
+                    )
+                ],
+            )
+            prev_draft = IssueDraft(
+                gcd_issue_id=10001,
+                series_name="Cosmic Rangers",
+                number="1",
+                indicia_publisher="Starlight Publishing Co.",
+                brand="Prev Brand Should Not Clobber",
+                indicia_frequency="monthly",
+                volume="1",
+                editing="Pat Editor",
+                sequences=[
+                    SequenceDraft(
+                        sequence_number=1,
+                        story_type=StoryType.COMIC_STORY,
+                        feature="Cosmic Rangers",
+                        genre="science fiction; superhero",
+                    )
+                ],
+            )
+
+            captured: dict[str, Any] = {}
+
+            def fake_extract(
+                images: list[tuple[str, bytes]],
+                provider: ExtractorProvider | None = None,
+                base_draft: IssueDraft | None = None,
+                config: Any = None,
+                api_key_override: str | None = None,
+                image_labels: list[str] | None = None,
+                gcd_dump_path: Path | None = None,
+            ) -> ExtractionResult:
+                captured["image_labels"] = image_labels
+                captured["gcd_dump_path"] = gcd_dump_path
+                captured["base_draft"] = base_draft
+                return ExtractionResult(
+                    provider=provider or ExtractorProvider.NONE,
+                    draft=base_draft or IssueDraft(),
+                )
+
+            def fake_loader(module_path: str, symbol_name: str) -> Any:
+                if module_path == "backend.gcd_db" and symbol_name == "load_issue_draft":
+                    return lambda _dp, _id: target_draft
+                if (
+                    module_path == "backend.gcd_db"
+                    and symbol_name == "clone_previous_issue_draft"
+                ):
+                    return lambda _dp, _id: prev_draft
+                if module_path == "backend.extractor" and symbol_name == "extract_from_images":
+                    return fake_extract
+                raise AssertionError(f"{module_path}.{symbol_name}")
+
+            fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+            uploads = [
+                _FakeUploadFile("cover.png", fake_png),
+                _FakeUploadFile("indicia.png", fake_png),
+            ]
+            labels = ["Front Cover", "Indicia Box"]
+
+            with patch.object(api_main, "app", test_app), patch(
+                "backend.api.main._load_symbol", side_effect=fake_loader
+            ):
+                _run_coro(
+                    extract_draft(
+                        images=uploads,  # type: ignore[arg-type]
+                        gcd_issue_id=10002,
+                        provider=ExtractorProvider.NONE,
+                        image_labels=labels,
+                        seed_from_previous=True,
+                    )
+                )
+
+            self.assertEqual(captured["image_labels"], labels)
+            self.assertEqual(captured["gcd_dump_path"], dump_path)
+            seeded: IssueDraft = captured["base_draft"]
+            # Existing target fields must NOT be clobbered
+            self.assertEqual(seeded.brand, "Existing Brand")
+            # Blank recurring fields ARE seeded from previous issue
+            self.assertEqual(seeded.indicia_publisher, "Starlight Publishing Co.")
+            self.assertEqual(seeded.indicia_frequency, "monthly")
+            self.assertEqual(seeded.volume, "1")
+            self.assertEqual(seeded.editing, "Pat Editor")
+            # Cover 0 preserved and template comic story 1 seeded with feature & genre
+            self.assertEqual(len(seeded.sequences), 2)
+            self.assertEqual(seeded.sequences[0].story_type, StoryType.COVER)
+            self.assertEqual(seeded.sequences[1].story_type, StoryType.COMIC_STORY)
+            self.assertEqual(seeded.sequences[1].sequence_number, 1)
+            self.assertEqual(seeded.sequences[1].feature, "Cosmic Rangers")
+            self.assertEqual(seeded.sequences[1].genre, "science fiction; superhero")
 
 
 class BackupScriptSafetyTests(unittest.TestCase):

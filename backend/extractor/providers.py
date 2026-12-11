@@ -21,6 +21,7 @@ from backend.extractor.security import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_OLLAMA_BASE_URL,
     DEFAULT_OLLAMA_VISION_MODEL,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
     ExtractorConfig,
     ValidatedImage,
     redact_secret,
@@ -35,14 +36,30 @@ from shared.schemas.models import (
 )
 
 _VLM_EXTRACTION_PROMPT = (
-    "You are a Grand Comics Database (GCD) indexing assistant. Extract visible comic book "
-    "indicia, cover, barcode, and creator credits into a single JSON object with keys: "
-    "series_name, publisher_name, number, volume, indicia_publisher, brand, publication_date, "
-    "key_date, indicia_frequency, price (formatted as '<amount> <CURRENCY>' e.g. '4.99 USD'), "
-    "page_count (number or null), editing, barcode, isbn, raw_indicia_text, "
-    "sequences (array of {sequence_number, story_type, title, feature, page_count, script, "
-    "pencils, inks, colors, letters, editing, characters, genre}), and confidences (object mapping "
-    "field_path to float 0.0-1.0). Return ONLY valid JSON."
+    "You are a Grand Comics Database (GCD) indexing assistant.\n"
+    "STRICT NO-HALLUCINATION RULE (GCD Comic-in-Hand Policy): ONLY extract text, credits, dates, "
+    "prices, barcodes, and sequence details physically visible in the uploaded photos. NEVER invent "
+    "synopses or plot summaries from memory, NEVER guess unprinted creator credits (use \"\" or \"?\" "
+    "only if a role is expected but unreadable/uncredited), and NEVER fabricate page counts unless "
+    "explicitly printed or directly verifiable from the photographed pages.\n\n"
+    "STRICT GCD INDEXING STANDARDS:\n"
+    "- Multi-creator separation: use semicolon + space (\"; \") e.g. \"Stan Lee; Jack Kirby\".\n"
+    "- Cover prices: ISO 4217 currency formatting e.g. \"2.50 USD; 3.50 CAD\", \"0.60 USD\", \"none\".\n"
+    "- Genres: use official GCD English lowercase genre terms only where applicable: superhero, "
+    "science fiction, fantasy, adventure, action, horror, crime, humor, mystery, drama, western, "
+    "war, romance, martial arts, spy, historical, non-fiction.\n"
+    "- Sequences: Cover is ALWAYS sequence_number 0 with story_type \"cover\" (typically page_count 1; "
+    "set no_script=true and no_letters=true if no script/letters appear on the cover). Main comic "
+    "story starts at sequence_number 1 with story_type \"comic story\". Include \"letters page\", "
+    "\"pinup\", \"credits, title page\", or additional \"comic story\" sequences ONLY if photographed.\n\n"
+    "Return ONLY a single valid JSON object with keys: "
+    "series_name, publisher_name, number, volume, no_volume (bool), indicia_publisher, brand, "
+    "publication_date, key_date, indicia_frequency, price, page_count (number or null), editing, "
+    "no_editing (bool), barcode, no_barcode (bool), isbn, no_isbn (bool), raw_indicia_text, "
+    "sequences (array of {sequence_number, story_type, title, title_inferred, feature, page_count, "
+    "script, pencils, inks, colors, letters, editing, no_script, no_pencils, no_inks, no_colors, "
+    "no_letters, no_editing, characters, genre}), and confidences (object mapping field_path to "
+    "float 0.0-1.0). Return ONLY valid JSON."
 )
 
 _ISSUE_STRING_FIELDS = (
@@ -62,6 +79,69 @@ _ISSUE_STRING_FIELDS = (
     "on_sale_date",
     "notes",
 )
+_ISSUE_BOOL_FLAGS = ("no_volume", "no_editing", "no_barcode", "no_isbn")
+_SEQUENCE_BOOL_FLAGS = (
+    "title_inferred",
+    "no_script",
+    "no_pencils",
+    "no_inks",
+    "no_colors",
+    "no_letters",
+    "no_editing",
+)
+
+
+def _resolve_photo_label(idx: int, image: ValidatedImage, image_labels: list[str] | None) -> str:
+    if image_labels and idx < len(image_labels):
+        label = image_labels[idx].strip()
+        if label:
+            return label
+    return image.filename
+
+
+def _build_vlm_prompt(
+    images: list[ValidatedImage],
+    image_labels: list[str] | None = None,
+    base_draft: IssueDraft | None = None,
+) -> str:
+    """Assemble the strict GCD extraction prompt with per-photo labels and base_draft context."""
+    sections = [_VLM_EXTRACTION_PROMPT]
+
+    if images:
+        photo_lines = [
+            f"- Photo {idx + 1}: {_resolve_photo_label(idx, img, image_labels)}"
+            for idx, img in enumerate(images)
+        ]
+        sections.append("UPLOADED PHOTOS:\n" + "\n".join(photo_lines))
+
+    if base_draft is not None:
+        known_parts: list[str] = []
+        if base_draft.series_name:
+            known_parts.append(f"series={base_draft.series_name}")
+        if base_draft.number:
+            known_parts.append(f"#{base_draft.number}")
+        if base_draft.publisher_name:
+            known_parts.append(f"publisher={base_draft.publisher_name}")
+        if base_draft.indicia_publisher:
+            known_parts.append(f"indicia_publisher={base_draft.indicia_publisher}")
+        if base_draft.brand:
+            known_parts.append(f"brand={base_draft.brand}")
+        if base_draft.publication_date:
+            known_parts.append(f"publication_date={base_draft.publication_date}")
+        if base_draft.sequences:
+            seq_summary = ", ".join(
+                f"{seq.sequence_number}: {seq.story_type.value}" for seq in base_draft.sequences
+            )
+            known_parts.append(f"existing sequences=[{seq_summary}]")
+        if known_parts:
+            sections.append(
+                "EXISTING DRAFT CONTEXT:\n"
+                f"Already known in GCD: {', '.join(known_parts)}. "
+                "Focus on filling missing fields and adding missing sequences without overwriting "
+                "existing Cover 0 or already-populated fields."
+            )
+
+    return "\n\n".join(sections)
 
 
 @dataclass
@@ -86,6 +166,7 @@ class BaseExtractorProvider(Protocol):
         self,
         images: list[ValidatedImage],
         base_draft: IssueDraft | None = None,
+        image_labels: list[str] | None = None,
     ) -> ProviderExtractionOutput:
         """Extract GCD metadata and confidence scores from validated images."""
 
@@ -138,6 +219,62 @@ def _merge_sequence_fields(target: SequenceDraft, payload: dict[str, Any]) -> No
         pg = _coerce_float(payload.get("page_count"))
         if pg is not None:
             target.page_count = pg
+    for flag in _SEQUENCE_BOOL_FLAGS:
+        if payload.get(flag) is True:
+            setattr(target, flag, True)
+
+
+def _find_or_create_target_sequence(
+    draft: IssueDraft,
+    story_type: StoryType,
+    requested_num: int | None,
+) -> tuple[SequenceDraft, int]:
+    """Match an existing sequence safely without overwriting Cover 0 with a non-cover story."""
+    if story_type == StoryType.COVER:
+        existing_cover = next(
+            (
+                s
+                for s in draft.sequences
+                if s.story_type == StoryType.COVER
+                and (requested_num is None or s.sequence_number == requested_num or s.sequence_number == 0)
+            ),
+            None,
+        )
+        if existing_cover is not None:
+            return existing_cover, draft.sequences.index(existing_cover)
+
+        used_nums = {s.sequence_number for s in draft.sequences}
+        if requested_num is not None and requested_num not in used_nums:
+            new_num = requested_num
+        elif 0 not in used_nums:
+            new_num = 0
+        else:
+            new_num = max(used_nums, default=0) + 1
+        new_seq = SequenceDraft(sequence_number=new_num, story_type=StoryType.COVER)
+        draft.sequences.append(new_seq)
+        return new_seq, len(draft.sequences) - 1
+
+    # Non-cover sequence: never overwrite a cover or sequence_number == 0 slot.
+    if requested_num is not None and requested_num > 0:
+        existing_same = next(
+            (
+                s
+                for s in draft.sequences
+                if s.story_type == story_type and s.sequence_number == requested_num
+            ),
+            None,
+        )
+        if existing_same is not None:
+            return existing_same, draft.sequences.index(existing_same)
+
+    used_nums = {s.sequence_number for s in draft.sequences}
+    if requested_num is not None and requested_num > 0 and requested_num not in used_nums:
+        assigned_num = requested_num
+    else:
+        assigned_num = max(used_nums, default=0) + 1
+    new_seq = SequenceDraft(sequence_number=assigned_num, story_type=story_type)
+    draft.sequences.append(new_seq)
+    return new_seq, len(draft.sequences) - 1
 
 
 def _parse_vlm_json_payload(
@@ -198,33 +335,33 @@ def _parse_vlm_json_payload(
                 )
             )
 
+    for bool_flag in _ISSUE_BOOL_FLAGS:
+        if payload.get(bool_flag) is True:
+            setattr(draft, bool_flag, True)
+
     raw_sequences = payload.get("sequences")
     if isinstance(raw_sequences, list) and raw_sequences:
-        for idx, seq_item in enumerate(raw_sequences):
+        for seq_item in raw_sequences:
             if not isinstance(seq_item, dict):
                 continue
-            seq_num = seq_item.get("sequence_number")
-            if not isinstance(seq_num, int) or isinstance(seq_num, bool) or seq_num < 0:
-                seq_num = idx
+            raw_seq_num = seq_item.get("sequence_number")
+            requested_num = (
+                raw_seq_num
+                if isinstance(raw_seq_num, int) and not isinstance(raw_seq_num, bool) and raw_seq_num >= 0
+                else None
+            )
             raw_type = str(seq_item.get("story_type") or StoryType.COMIC_STORY.value).strip().lower()
             try:
                 story_type = StoryType(raw_type)
             except ValueError:
                 story_type = StoryType.COMIC_STORY
 
-            existing_seq = next(
-                (s for s in draft.sequences if s.sequence_number == seq_num),
-                None,
+            existing_seq, seq_idx = _find_or_create_target_sequence(
+                draft, story_type, requested_num
             )
-            if existing_seq is None:
-                existing_seq = SequenceDraft(sequence_number=seq_num, story_type=story_type)
-                draft.sequences.append(existing_seq)
-                seq_idx = len(draft.sequences) - 1
-            else:
-                seq_idx = draft.sequences.index(existing_seq)
 
             _merge_sequence_fields(existing_seq, seq_item)
-            for role in ("title", "feature", "script", "pencils", "inks", "colors", "letters", "editing"):
+            for role in ("title", "feature", "script", "pencils", "inks", "colors", "letters", "editing", "genre", "characters"):
                 val = getattr(existing_seq, role)
                 if val:
                     path = f"sequences[{seq_idx}].{role}"
@@ -311,6 +448,7 @@ class NoOpProvider:
         self,
         images: list[ValidatedImage],
         base_draft: IssueDraft | None = None,
+        image_labels: list[str] | None = None,
     ) -> ProviderExtractionOutput:
         draft = base_draft.model_copy(deep=True) if base_draft is not None else IssueDraft()
         return ProviderExtractionOutput(
@@ -331,6 +469,7 @@ class LocalOcrProvider:
         self,
         images: list[ValidatedImage],
         base_draft: IssueDraft | None = None,
+        image_labels: list[str] | None = None,
     ) -> ProviderExtractionOutput:
         draft = base_draft.model_copy(deep=True) if base_draft is not None else IssueDraft()
         pil_image_mod = _optional_import("PIL.Image")
@@ -425,7 +564,7 @@ def _perform_json_post(
     payload: dict[str, Any],
     *,
     headers: dict[str, str] | None = None,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     urlopen_fn: Callable[..., Any] | None = None,
     secrets: tuple[str, ...] = (),
 ) -> dict[str, Any]:
@@ -479,7 +618,7 @@ class OllamaVisionProvider:
         base_url: str = DEFAULT_OLLAMA_BASE_URL,
         model: str = DEFAULT_OLLAMA_VISION_MODEL,
         *,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
         urlopen_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.base_url = validate_ollama_base_url(base_url)
@@ -491,9 +630,11 @@ class OllamaVisionProvider:
         self,
         images: list[ValidatedImage],
         base_draft: IssueDraft | None = None,
+        image_labels: list[str] | None = None,
     ) -> ProviderExtractionOutput:
         endpoint = f"{self.base_url}/api/chat"
         encoded_images = [base64.b64encode(img.data).decode("ascii") for img in images]
+        prompt = _build_vlm_prompt(images, image_labels=image_labels, base_draft=base_draft)
         payload = {
             "model": self.model,
             "stream": False,
@@ -501,7 +642,7 @@ class OllamaVisionProvider:
             "messages": [
                 {
                     "role": "user",
-                    "content": _VLM_EXTRACTION_PROMPT,
+                    "content": prompt,
                     "images": encoded_images,
                 }
             ],
@@ -534,7 +675,7 @@ class GeminiVisionProvider:
         api_key: str,
         model: str = DEFAULT_GEMINI_MODEL,
         *,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
         urlopen_fn: Callable[..., Any] | None = None,
     ) -> None:
         self._api_key = (api_key or "").strip()
@@ -556,6 +697,7 @@ class GeminiVisionProvider:
         self,
         images: list[ValidatedImage],
         base_draft: IssueDraft | None = None,
+        image_labels: list[str] | None = None,
     ) -> ProviderExtractionOutput:
         if not self._api_key:
             raise ProviderAuthError(
@@ -563,8 +705,11 @@ class GeminiVisionProvider:
             )
 
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        parts: list[dict[str, Any]] = [{"text": _VLM_EXTRACTION_PROMPT}]
-        for img in images:
+        prompt = _build_vlm_prompt(images, image_labels=image_labels, base_draft=base_draft)
+        parts: list[dict[str, Any]] = [{"text": prompt}]
+        for idx, img in enumerate(images):
+            label = _resolve_photo_label(idx, img, image_labels)
+            parts.append({"text": f"Image {idx + 1} ({label}):"})
             parts.append(
                 {
                     "inline_data": {

@@ -227,17 +227,27 @@ export const apiClient = {
       gcdIssueId?: number | null;
       provider?: ExtractorProvider;
       geminiApiKey?: string;
+      imageLabels?: string[];
+      seedFromPrevious?: boolean;
     } = {},
   ): Promise<ExtractionResult> {
     const form = new FormData();
     for (const file of files) {
       form.append("images", file);
     }
+    if (options.imageLabels) {
+      for (const label of options.imageLabels) {
+        form.append("image_labels", label);
+      }
+    }
     if (options.gcdIssueId !== undefined && options.gcdIssueId !== null) {
       form.append("gcd_issue_id", String(options.gcdIssueId));
     }
     if (options.provider) {
       form.append("provider", options.provider);
+    }
+    if (options.seedFromPrevious) {
+      form.append("seed_from_previous", "true");
     }
     const headers: Record<string, string> = {};
     if (options.geminiApiKey?.trim()) {
@@ -247,7 +257,7 @@ export const apiClient = {
       method: "POST",
       body: form,
       headers,
-      timeoutMs: 45000,
+      timeoutMs: 75000,
     });
   },
 

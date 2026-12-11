@@ -17,6 +17,7 @@ DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_VISION_MODEL = "qwen2.5vl"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 
 ALLOWED_IMAGE_FORMATS: frozenset[str] = frozenset({"jpeg", "png", "webp"})
 ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
@@ -213,7 +214,7 @@ class ExtractorConfig:
     gemini_api_key: str = field(default="", repr=False)
     gemini_model: str = DEFAULT_GEMINI_MODEL
     max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES
-    request_timeout_seconds: float = 30.0
+    request_timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS
 
     def to_safe_dict(self) -> dict[str, object]:
         """Return a JSON-safe representation with sensitive credentials redacted."""

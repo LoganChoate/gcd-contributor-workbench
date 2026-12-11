@@ -43,6 +43,21 @@ const CAPTURE_SLOTS: CaptureCardSpec[] = [
   },
 ];
 
+const EXTRA_PAGE_LABELS = [
+  "Back Cover",
+  "Letters Page",
+  "Backup Story",
+  "Pinup",
+  "Extra Credits",
+  "Other Page",
+] as const;
+
+const MAX_EXTRA_PAGES = 6;
+
+interface ExtraScanPhoto extends UploadedScanImage {
+  label: string;
+}
+
 export function CaptureView({
   offlinePreview,
   onLaunchWorkbench,
@@ -50,7 +65,9 @@ export function CaptureView({
   const [photos, setPhotos] = useState<
     Partial<Record<CaptureSlotId, UploadedScanImage>>
   >({});
+  const [extraPhotos, setExtraPhotos] = useState<ExtraScanPhoto[]>([]);
   const [gcdIssueIdInput, setGcdIssueIdInput] = useState("");
+  const [seedFromPrevious, setSeedFromPrevious] = useState(false);
   const [provider, setProvider] = useState<ExtractorProvider>("local_ocr");
   const [extractorStatus, setExtractorStatus] =
     useState<ExtractorStatus | null>(null);
@@ -115,12 +132,58 @@ export function CaptureView({
     });
   };
 
-  const capturedList = Object.values(photos).filter(
-    (p): p is UploadedScanImage => Boolean(p),
+  const handleAddExtraPages = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setExtraPhotos((prev) => {
+      const remaining = Math.max(0, MAX_EXTRA_PAGES - prev.length);
+      const selected = Array.from(fileList).slice(0, remaining);
+      const added: ExtraScanPhoto[] = selected.map((file, idx) => ({
+        id: `extra-${Date.now()}-${idx}`,
+        name: file.name,
+        url: URL.createObjectURL(file),
+        file,
+        label: "Back Cover",
+      }));
+      return [...prev, ...added];
+    });
+    setStatusMessage(null);
+  };
+
+  const handleExtraLabelChange = (id: string, label: string) => {
+    setExtraPhotos((prev) =>
+      prev.map((p) => (p.id === id ? { ...p, label } : p)),
+    );
+  };
+
+  const handleRemoveExtra = (id: string) => {
+    setExtraPhotos((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target?.url.startsWith("blob:")) {
+        URL.revokeObjectURL(target.url);
+      }
+      return prev.filter((p) => p.id !== id);
+    });
+  };
+
+  const coreCapturedEntries = CAPTURE_SLOTS.map((slot) => ({
+    slot,
+    image: photos[slot.id],
+  })).filter(
+    (entry): entry is { slot: CaptureCardSpec; image: UploadedScanImage } =>
+      Boolean(entry.image),
   );
 
+  const allCapturedImages: UploadedScanImage[] = [
+    ...coreCapturedEntries.map((e) => e.image),
+    ...extraPhotos,
+  ];
+  const allImageLabels: string[] = [
+    ...coreCapturedEntries.map((e) => e.slot.title),
+    ...extraPhotos.map((e) => e.label),
+  ];
+
   const handleExtractAndOpen = async () => {
-    const files = capturedList
+    const files = allCapturedImages
       .map((p) => p.file)
       .filter((f): f is File => Boolean(f));
 
@@ -132,6 +195,8 @@ export function CaptureView({
     const parsedIssueId = gcdIssueIdInput.trim()
       ? Number.parseInt(gcdIssueIdInput.trim(), 10)
       : null;
+    const hasValidIssueId =
+      parsedIssueId !== null && !Number.isNaN(parsedIssueId);
 
     setExtracting(true);
     setStatusMessage(null);
@@ -139,48 +204,50 @@ export function CaptureView({
       if (offlinePreview) {
         const fallback = buildSampleExtractionResult(
           provider,
-          Number.isNaN(parsedIssueId as number) ? null : parsedIssueId,
+          hasValidIssueId ? parsedIssueId : null,
         );
         onLaunchWorkbench({
           draft: fallback.draft,
-          images: capturedList,
+          images: allCapturedImages,
           confidences: fallback.confidences,
           detectedBarcodes: fallback.detected_barcodes,
           warnings: fallback.warnings,
-          sourceLabel: `Captured Offline Preview (${capturedList.length} photos)`,
+          sourceLabel: `Captured Offline Preview (${allCapturedImages.length} photos)`,
         });
         return;
       }
 
       const result = await apiClient.extractFromImages(files, {
-        gcdIssueId: Number.isNaN(parsedIssueId as number) ? null : parsedIssueId,
+        gcdIssueId: hasValidIssueId ? parsedIssueId : null,
         provider,
         geminiApiKey:
           provider === "gemini" && geminiApiKey.trim()
             ? geminiApiKey.trim()
             : undefined,
+        imageLabels: allImageLabels,
+        seedFromPrevious: hasValidIssueId && seedFromPrevious,
       });
       onLaunchWorkbench({
         draft: result.draft,
-        images: capturedList,
+        images: allCapturedImages,
         confidences: result.confidences,
         detectedBarcodes: result.detected_barcodes,
         warnings: result.warnings,
-        sourceLabel: `Captured (${capturedList.length} photos · ${result.provider})`,
+        sourceLabel: `Captured (${allCapturedImages.length} photos · ${result.provider})`,
       });
     } catch (err) {
       if (err instanceof ApiClientError && err.isNetworkError) {
         const fallback = buildSampleExtractionResult(
           provider,
-          Number.isNaN(parsedIssueId as number) ? null : parsedIssueId,
+          hasValidIssueId ? parsedIssueId : null,
         );
         onLaunchWorkbench({
           draft: fallback.draft,
-          images: capturedList,
+          images: allCapturedImages,
           confidences: fallback.confidences,
           detectedBarcodes: fallback.detected_barcodes,
           warnings: fallback.warnings,
-          sourceLabel: `Captured Offline Preview (${capturedList.length} photos)`,
+          sourceLabel: `Captured Offline Preview (${allCapturedImages.length} photos)`,
         });
       } else {
         setStatusMessage(
@@ -208,7 +275,8 @@ export function CaptureView({
             </p>
           </div>
           <span className="inline-flex shrink-0 items-center rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700">
-            {capturedList.length} / 4 captured
+            {coreCapturedEntries.length} / 4 core
+            {extraPhotos.length > 0 ? ` + ${extraPhotos.length} extra` : ""}
           </span>
         </div>
 
@@ -229,6 +297,27 @@ export function CaptureView({
               placeholder="e.g. 41892"
               className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-amber-500 focus:outline-none"
             />
+            <label
+              className={`mt-2 flex items-start gap-2 text-[11px] ${
+                gcdIssueIdInput.trim()
+                  ? "cursor-pointer text-slate-700"
+                  : "cursor-not-allowed text-slate-400"
+              }`}
+            >
+              <input
+                type="checkbox"
+                disabled={!gcdIssueIdInput.trim()}
+                checked={seedFromPrevious}
+                onChange={(e) => setSeedFromPrevious(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300"
+              />
+              <span>
+                <strong>Seed recurring series defaults from previous issue (review before submitting)</strong>
+                <span className="block text-[10px] text-slate-500">
+                  Only fills blank recurring fields (indicia_publisher, brand, frequency, feature, genre) without overwriting existing GCD data.
+                </span>
+              </span>
+            </label>
           </div>
 
           <div>
@@ -446,6 +535,81 @@ export function CaptureView({
         })}
       </div>
 
+      {/* Additional Pages (Optional) */}
+      <section
+        aria-label="Additional Pages"
+        className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">
+              Additional Pages (Optional: Back Cover, Letters Page, Backup Story, Pinup — up to {MAX_EXTRA_PAGES} extra photos)
+            </h2>
+            <p className="text-xs text-slate-500">
+              Attach extra interior or back-cover pages so multi-sequence credits and pinups are extracted together.
+            </p>
+          </div>
+          {extraPhotos.length < MAX_EXTRA_PAGES && (
+            <label className="cursor-pointer rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100">
+              + Add Extra Pages ({extraPhotos.length}/{MAX_EXTRA_PAGES})
+              <input
+                type="file"
+                multiple
+                accept="image/*"
+                aria-label="Add Additional Pages"
+                className="sr-only"
+                onChange={(e) => {
+                  handleAddExtraPages(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+          )}
+        </div>
+
+        {extraPhotos.length > 0 && (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
+            {extraPhotos.map((extra) => (
+              <div
+                key={extra.id}
+                className="flex flex-col gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3"
+              >
+                <div className="aspect-[4/3] overflow-hidden rounded-lg border border-slate-200 bg-white">
+                  <img
+                    src={extra.url}
+                    alt={extra.label}
+                    className="h-full w-full object-contain"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label={`Label for ${extra.name}`}
+                    value={extra.label}
+                    onChange={(e) =>
+                      handleExtraLabelChange(extra.id, e.target.value)
+                    }
+                    className="flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800"
+                  >
+                    {EXTRA_PAGE_LABELS.map((lbl) => (
+                      <option key={lbl} value={lbl}>
+                        {lbl}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveExtra(extra.id)}
+                    className="rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+                  >
+                    Remove
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {statusMessage && (
         <div
           role="alert"
@@ -462,7 +626,7 @@ export function CaptureView({
         <button
           type="button"
           onClick={() => void handleExtractAndOpen()}
-          disabled={extracting || capturedList.length === 0}
+          disabled={extracting || allCapturedImages.length === 0}
           className="w-full rounded-xl bg-slate-900 px-5 py-3 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 sm:w-auto"
         >
           {extracting
