@@ -381,7 +381,13 @@ def extract_from_images(
 
     # 1. Deterministic native barcode scan on FULL-RESOLUTION originals FIRST.
     native_barcode_res = decode_barcodes_from_images(validated_images)
-    if native_barcode_res.primary_barcode and not working_draft.barcode:
+    if native_barcode_res.primary_barcode and (
+        not working_draft.barcode
+        or (
+            len(native_barcode_res.primary_barcode) > len(working_draft.barcode)
+            and native_barcode_res.primary_barcode.startswith(working_draft.barcode)
+        )
+    ):
         working_draft.barcode = native_barcode_res.primary_barcode
     if native_barcode_res.primary_isbn and not working_draft.isbn:
         working_draft.isbn = native_barcode_res.primary_isbn
@@ -447,7 +453,13 @@ def extract_from_images(
             if code and code not in detected_barcodes:
                 detected_barcodes.append(code)
 
-    if not final_draft.barcode and text_barcode_res and text_barcode_res.primary_barcode:
+    if text_barcode_res and text_barcode_res.primary_barcode and (
+        not final_draft.barcode
+        or (
+            len(text_barcode_res.primary_barcode) > len(final_draft.barcode)
+            and text_barcode_res.primary_barcode.startswith(final_draft.barcode)
+        )
+    ):
         final_draft.barcode = text_barcode_res.primary_barcode
     if not final_draft.isbn and text_barcode_res and text_barcode_res.primary_isbn:
         final_draft.isbn = text_barcode_res.primary_isbn

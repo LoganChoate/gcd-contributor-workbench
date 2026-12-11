@@ -51,7 +51,11 @@ _VLM_EXTRACTION_PROMPT = (
     "- Sequences: Cover is ALWAYS sequence_number 0 with story_type \"cover\" (typically page_count 1; "
     "set no_script=true and no_letters=true if no script/letters appear on the cover). Main comic "
     "story starts at sequence_number 1 with story_type \"comic story\". Include \"letters page\", "
-    "\"pinup\", \"credits, title page\", or additional \"comic story\" sequences ONLY if photographed.\n\n"
+    "\"pinup\", \"credits, title page\", \"promo (ad from the publisher)\", \"advertisement\", or "
+    "additional \"comic story\" sequences ONLY if photographed.\n"
+    "- Issue flags & editing: Set no_volume=true if the indicia does NOT print a volume number; "
+    "set no_isbn=true if the comic has a UPC barcode and NO printed ISBN; extract printed "
+    "issue-level editor(s) into issue.editing (semicolon-separated) when visible on the credits page.\n\n"
     "Return ONLY a single valid JSON object with keys: "
     "series_name, publisher_name, number, volume, no_volume (bool), indicia_publisher, brand, "
     "publication_date, key_date, indicia_frequency, price, page_count (number or null), editing, "
@@ -307,7 +311,14 @@ def _parse_vlm_json_payload(
         raw_val = payload.get(field_name)
         if isinstance(raw_val, str) and raw_val.strip():
             cleaned_val = raw_val.strip()
-            if not getattr(draft, field_name):
+            existing_val = getattr(draft, field_name)
+            should_upgrade_barcode = (
+                field_name == "barcode"
+                and bool(existing_val)
+                and len(cleaned_val) > len(existing_val)
+                and cleaned_val.startswith(existing_val)
+            )
+            if not existing_val or should_upgrade_barcode:
                 setattr(draft, field_name, cleaned_val)
                 conf = _coerce_confidence(raw_conf_map, f"issue.{field_name}")
                 confidences.append(

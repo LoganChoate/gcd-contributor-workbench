@@ -863,7 +863,7 @@ class ExtractStatusAndByokTests(unittest.TestCase):
         cfg = Settings(
             extractor_provider="gemini",
             gemini_api_key=server_secret,
-            gemini_model="gemini-2.5-flash",
+            gemini_model="gemini-3.5-flash-lite",
         )
         test_app = create_app(cfg)
 
@@ -890,7 +890,7 @@ class ExtractStatusAndByokTests(unittest.TestCase):
         self.assertEqual(status.default_provider, ExtractorProvider.GEMINI)
         self.assertTrue(status.barcode_layer_ready)
         self.assertTrue(status.gemini_server_key_configured)
-        self.assertEqual(status.gemini_model, "gemini-2.5-flash")
+        self.assertEqual(status.gemini_model, "gemini-3.5-flash-lite")
         self.assertNotIn(server_secret, status.model_dump_json())
 
     def test_extract_forwards_byok_header_without_leaking(self) -> None:

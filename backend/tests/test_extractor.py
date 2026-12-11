@@ -519,7 +519,7 @@ class ProviderAndPipelineTests(unittest.TestCase):
             ollama_base_url="http://localhost:11434",
             ollama_vision_model="qwen2.5vl",
             gemini_api_key=secret,
-            gemini_model="gemini-2.5-flash",
+            gemini_model="gemini-3.5-flash-lite",
         )
         status = get_extractor_status(config=cfg)
         self.assertEqual(status.default_provider, ExtractorProvider.GEMINI)
@@ -528,7 +528,7 @@ class ProviderAndPipelineTests(unittest.TestCase):
         self.assertTrue(status.ollama_configured)
         self.assertEqual(status.ollama_model, "qwen2.5vl")
         self.assertTrue(status.gemini_server_key_configured)
-        self.assertEqual(status.gemini_model, "gemini-2.5-flash")
+        self.assertEqual(status.gemini_model, "gemini-3.5-flash-lite")
         self.assertTrue(status.gemini_byok_supported)
         serialized = status.model_dump_json()
         self.assertNotIn(secret, serialized)
@@ -539,7 +539,7 @@ class ProviderAndPipelineTests(unittest.TestCase):
         server_cfg = ExtractorConfig(
             provider=ExtractorProvider.LOCAL_OCR,
             gemini_api_key="",
-            gemini_model="gemini-2.5-flash",
+            gemini_model="gemini-3.5-flash-lite",
         )
         captured: list[tuple[str, dict[str, str]]] = []
 
@@ -805,6 +805,60 @@ class ProviderAndPipelineTests(unittest.TestCase):
         self.assertEqual(res.draft.brand, "Starlight Deluxe")
         self.assertTrue(any("Normalized indicia_publisher" in w for w in res.warnings))
         self.assertTrue(any("Normalized brand" in w for w in res.warnings))
+
+    def test_barcode_addon_read_and_upgrades_12_digit_to_17_digit(self) -> None:
+        class _FakeAddOnEnum:
+            Read = "READ_ADD_ON"
+
+        class _FakeHit:
+            def __init__(self, text: str) -> None:
+                self.text = text
+
+        seen_kwargs: list[dict[str, object]] = []
+        call_count = 0
+
+        class _FakeZxing:
+            EanAddOnSymbol = _FakeAddOnEnum
+
+            @staticmethod
+            def read_barcodes(pil_img, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                seen_kwargs.append(kwargs)
+                if call_count == 1:
+                    return [_FakeHit("0709853022251")]
+                return [_FakeHit("070985302225101411")]
+
+        class _FakePilImage:
+            @staticmethod
+            def open(buf):
+                return object()
+
+        def _fake_optional_import(name: str):
+            if name == "PIL.Image":
+                return _FakePilImage
+            if name == "zxingcpp":
+                return _FakeZxing
+            return None
+
+        with unittest.mock.patch(
+            "backend.extractor.barcode._optional_import",
+            side_effect=_fake_optional_import,
+        ):
+            images = [
+                validate_image_upload("cover.png", VALID_PNG),
+                validate_image_upload("barcode.png", VALID_PNG),
+            ]
+            res = decode_barcodes_from_images(images)
+
+        self.assertEqual(res.primary_barcode, "70985302225101411")
+        self.assertIn("70985302225101411", res.detected_barcodes)
+        self.assertTrue(
+            all(kw.get("ean_add_on_symbol") == "READ_ADD_ON" for kw in seen_kwargs)
+        )
+        bc_confs = [c for c in res.confidences if c.field_path == "issue.barcode"]
+        self.assertEqual(len(bc_confs), 1)
+        self.assertEqual(bc_confs[0].value, "70985302225101411")
 
 
 if __name__ == "__main__":

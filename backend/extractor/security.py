@@ -16,7 +16,7 @@ from shared.schemas.models import ExtractorProvider
 DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_OLLAMA_VISION_MODEL = "qwen2.5vl"
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 60.0
 
 ALLOWED_IMAGE_FORMATS: frozenset[str] = frozenset({"jpeg", "png", "webp"})

@@ -238,7 +238,11 @@ def decode_barcodes_from_images(
             raw_candidates: list[str] = []
             if zxingcpp_mod is not None:
                 try:
-                    for hit in zxingcpp_mod.read_barcodes(pil_img):
+                    read_kwargs: dict[str, object] = {}
+                    ean_add_on_enum = getattr(zxingcpp_mod, "EanAddOnSymbol", None)
+                    if ean_add_on_enum is not None and hasattr(ean_add_on_enum, "Read"):
+                        read_kwargs["ean_add_on_symbol"] = ean_add_on_enum.Read
+                    for hit in zxingcpp_mod.read_barcodes(pil_img, **read_kwargs):
                         text_val = getattr(hit, "text", None)
                         if text_val:
                             raw_candidates.append(str(text_val))
@@ -285,17 +289,29 @@ def decode_barcodes_from_images(
                             )
                         )
                 else:
-                    if not result.primary_barcode:
+                    should_upgrade = (
+                        bool(result.primary_barcode)
+                        and len(normalized) > len(result.primary_barcode)
+                        and normalized.startswith(result.primary_barcode)
+                    )
+                    if not result.primary_barcode or should_upgrade:
                         result.primary_barcode = normalized
-                        result.confidences.append(
-                            FieldConfidence(
-                                field_path="issue.barcode",
-                                value=normalized,
-                                confidence=0.98,
-                                source="barcode",
-                                needs_review=False,
+                        updated_conf = False
+                        for conf in result.confidences:
+                            if conf.field_path == "issue.barcode":
+                                conf.value = normalized
+                                updated_conf = True
+                                break
+                        if not updated_conf:
+                            result.confidences.append(
+                                FieldConfidence(
+                                    field_path="issue.barcode",
+                                    value=normalized,
+                                    confidence=0.98,
+                                    source="barcode",
+                                    needs_review=False,
+                                )
                             )
-                        )
 
     if ocr_texts:
         combined_text = "\n".join(t for t in ocr_texts if t)
