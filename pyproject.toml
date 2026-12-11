@@ -13,6 +13,8 @@ dependencies = [
     "python-multipart>=0.0.12",
     "rapidfuzz>=3.10.0",
     "pyyaml>=6.0.2",
+    "pillow>=10.4.0",
+    "zxing-cpp>=2.2.0",
 ]
 
 [project.optional-dependencies]
@@ -22,7 +24,7 @@ dev = [
     "httpx>=0.28.0",
 ]
 ocr = [
-    "pillow>=10.4.0",
+    "pytesseract>=0.3.13",
 ]
 
 [tool.setuptools.packages.find]

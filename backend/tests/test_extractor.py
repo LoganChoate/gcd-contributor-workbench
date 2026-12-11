@@ -21,6 +21,7 @@ from backend.extractor import (
     decode_barcodes_from_images,
     extract_barcodes_from_text,
     extract_from_images,
+    get_extractor_status,
     load_extractor_config,
     parse_indicia_and_credits,
     redact_secret,
@@ -129,11 +130,13 @@ class SecurityAndValidationTests(unittest.TestCase):
                 "OLLAMA_BASE_URL": "http://localhost:11434",
                 "OLLAMA_VISION_MODEL": "qwen2.5vl",
                 "GEMINI_API_KEY": secret,
+                "GEMINI_MODEL": "gemini-2.5-pro",
             },
             clear=False,
         ):
             cfg = load_extractor_config()
             self.assertEqual(cfg.provider, ExtractorProvider.GEMINI)
+            self.assertEqual(cfg.gemini_model, "gemini-2.5-pro")
             self.assertNotIn(secret, repr(cfg))
             self.assertNotIn(secret, str(cfg))
             self.assertEqual(cfg.to_safe_dict()["gemini_api_key"], "[REDACTED]")
@@ -183,6 +186,35 @@ class BarcodeTests(unittest.TestCase):
         self.assertEqual(res.primary_barcode, "75960608999400111")
         self.assertEqual(res.confidences[0].source, "barcode")
         self.assertFalse(res.confidences[0].needs_review)
+
+    def test_real_zxingcpp_end_to_end_upca_decode(self) -> None:
+        import PIL.Image
+        import zxingcpp
+
+        barcode_obj = zxingcpp.create_barcode("709853078012", zxingcpp.BarcodeFormat.UPCA)
+        barcode_img = zxingcpp.write_barcode_to_image(barcode_obj, scale=3)
+        buf = io.BytesIO()
+        PIL.Image.fromarray(barcode_img).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        validated = validate_image_upload("real_barcode.png", png_bytes)
+        decoded = decode_barcodes_from_images([validated])
+        self.assertEqual(decoded.primary_barcode, "709853078012")
+        self.assertEqual(decoded.detected_barcodes, ["709853078012"])
+        self.assertEqual(decoded.confidences[0].confidence, 0.98)
+        self.assertEqual(decoded.confidences[0].source, "barcode")
+        self.assertFalse(decoded.confidences[0].needs_review)
+
+        extracted = extract_from_images(
+            [("real_barcode.png", png_bytes)],
+            provider=ExtractorProvider.NONE,
+        )
+        self.assertEqual(extracted.draft.barcode, "709853078012")
+        self.assertEqual(extracted.detected_barcodes, ["709853078012"])
+        barcode_confs = [c for c in extracted.confidences if c.field_path == "issue.barcode"]
+        self.assertEqual(len(barcode_confs), 1)
+        self.assertEqual(barcode_confs[0].confidence, 0.98)
+        self.assertEqual(barcode_confs[0].source, "barcode")
 
 
 class IndiciaParserTests(unittest.TestCase):
@@ -475,6 +507,116 @@ class ProviderAndPipelineTests(unittest.TestCase):
         gemini = GeminiVisionProvider(api_key="")
         with self.assertRaises(ProviderAuthError):
             gemini.extract([validate_image_upload("cover.jpg", VALID_JPEG)])
+
+    def test_get_extractor_status_reports_capabilities_without_secret_leak(self) -> None:
+        secret = "AIza" + "SyStatusSecretTestKey12345"
+        cfg = ExtractorConfig(
+            provider=ExtractorProvider.GEMINI,
+            ollama_base_url="http://localhost:11434",
+            ollama_vision_model="qwen2.5vl",
+            gemini_api_key=secret,
+            gemini_model="gemini-2.5-flash",
+        )
+        status = get_extractor_status(config=cfg)
+        self.assertEqual(status.default_provider, ExtractorProvider.GEMINI)
+        self.assertTrue(status.barcode_layer_ready)
+        self.assertEqual(status.barcode_backend, "zxing-cpp")
+        self.assertTrue(status.ollama_configured)
+        self.assertEqual(status.ollama_model, "qwen2.5vl")
+        self.assertTrue(status.gemini_server_key_configured)
+        self.assertEqual(status.gemini_model, "gemini-2.5-flash")
+        self.assertTrue(status.gemini_byok_supported)
+        serialized = status.model_dump_json()
+        self.assertNotIn(secret, serialized)
+        self.assertNotIn("AIza", serialized)
+
+    def test_per_request_byok_api_key_override_and_redaction(self) -> None:
+        byok_key = "AIza" + "SyByokOverrideTestKey98765"
+        server_cfg = ExtractorConfig(
+            provider=ExtractorProvider.LOCAL_OCR,
+            gemini_api_key="",
+            gemini_model="gemini-2.5-flash",
+        )
+        captured: list[tuple[str, dict[str, str]]] = []
+
+        def fake_urlopen(req, timeout=30.0):
+            headers = {k.lower(): v for k, v in req.header_items()}
+            captured.append((req.full_url, headers))
+            return _FakeHttpResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "series_name": "BYOK Comics",
+                                                "number": "1",
+                                                "price": "4.99 USD",
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False), mock.patch(
+            "urllib.request.urlopen", side_effect=fake_urlopen
+        ):
+            res = extract_from_images(
+                [("cover.png", VALID_PNG)],
+                provider=ExtractorProvider.GEMINI,
+                config=server_cfg,
+                api_key_override=byok_key,
+            )
+            self.assertEqual(os.environ.get("GEMINI_API_KEY", ""), "")
+
+        self.assertEqual(server_cfg.gemini_api_key, "")
+        self.assertEqual(res.provider, ExtractorProvider.GEMINI)
+        self.assertEqual(res.draft.series_name, "BYOK Comics")
+        self.assertEqual(captured[0][1].get("x-goog-api-key"), byok_key)
+        self.assertNotIn("key=", captured[0][0])
+
+        # Verify BYOK key is redacted on simulated auth error.
+        def auth_fail_urlopen(req, timeout=30.0):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                403,
+                "Forbidden",
+                hdrs=None,
+                fp=io.BytesIO(f"Rejected key {byok_key}".encode("utf-8")),
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=auth_fail_urlopen):
+            with self.assertRaises(ProviderAuthError) as ctx:
+                extract_from_images(
+                    [("cover.png", VALID_PNG)],
+                    provider=ExtractorProvider.GEMINI,
+                    config=server_cfg,
+                    api_key_override=byok_key,
+                )
+        self.assertNotIn(byok_key, str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+        # Verify BYOK key is redacted in fallback warnings when Gemini is unavailable.
+        def net_fail_urlopen(req, timeout=30.0):
+            raise urllib.error.URLError(f"Downstream timeout with {byok_key}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=net_fail_urlopen):
+            fallback_res = extract_from_images(
+                [("cover.png", VALID_PNG)],
+                provider=ExtractorProvider.GEMINI,
+                config=server_cfg,
+                api_key_override=byok_key,
+            )
+        self.assertEqual(fallback_res.provider, ExtractorProvider.LOCAL_OCR)
+        joined_warnings = "\n".join(fallback_res.warnings)
+        self.assertNotIn(byok_key, joined_warnings)
+        self.assertIn("[REDACTED]", joined_warnings)
 
 
 if __name__ == "__main__":

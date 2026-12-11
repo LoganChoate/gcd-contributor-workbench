@@ -20,6 +20,7 @@ export type {
   ExtractedBoundingBox,
   ExtractionResult,
   ExtractorProvider,
+  ExtractorStatus,
   FieldConfidence,
   FieldGapMetric,
   ForumVerificationRequest,

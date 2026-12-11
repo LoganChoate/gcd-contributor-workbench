@@ -259,8 +259,16 @@ def decode_barcodes_from_images(
                     )
 
             for raw_code in raw_candidates:
-                classified = classify_barcode_candidate(raw_code)
-                normalized = classified[1] if classified else _normalize_code(raw_code)
+                normalized_raw = _normalize_code(raw_code)
+                if (
+                    len(normalized_raw) in (13, 15, 18)
+                    and normalized_raw.startswith("0")
+                    and is_valid_upc_a(normalized_raw[1:13])
+                ):
+                    # zxing-cpp emits UPC-A as EAN-13 with a leading '0'; restore 12-digit (+add-on) UPC-A.
+                    normalized_raw = normalized_raw[1:]
+                classified = classify_barcode_candidate(normalized_raw)
+                normalized = classified[1] if classified else normalized_raw
                 if not normalized:
                     continue
                 _append_unique(result.detected_barcodes, normalized)

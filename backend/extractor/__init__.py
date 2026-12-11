@@ -18,7 +18,7 @@ from backend.extractor.indicia_parser import (
     IndiciaParseResult,
     parse_indicia_and_credits,
 )
-from backend.extractor.pipeline import extract_from_images
+from backend.extractor.pipeline import extract_from_images, get_extractor_status
 from backend.extractor.providers import (
     BaseExtractorProvider,
     GeminiVisionProvider,
@@ -59,6 +59,7 @@ __all__ = [
     "decode_barcodes_from_images",
     "extract_barcodes_from_text",
     "extract_from_images",
+    "get_extractor_status",
     "load_extractor_config",
     "parse_indicia_and_credits",
     "redact_secret",

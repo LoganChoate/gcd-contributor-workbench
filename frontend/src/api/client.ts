@@ -13,6 +13,7 @@ import type {
   DumpStatusResponse,
   ExtractionResult,
   ExtractorProvider,
+  ExtractorStatus,
   ForumVerificationRequest,
   GcdSearchResult,
   HealthResponse,
@@ -216,9 +217,17 @@ export const apiClient = {
     });
   },
 
+  getExtractorStatus(): Promise<ExtractorStatus> {
+    return requestJson<ExtractorStatus>("/extract/status");
+  },
+
   extractFromImages(
     files: File[],
-    options: { gcdIssueId?: number | null; provider?: ExtractorProvider } = {},
+    options: {
+      gcdIssueId?: number | null;
+      provider?: ExtractorProvider;
+      geminiApiKey?: string;
+    } = {},
   ): Promise<ExtractionResult> {
     const form = new FormData();
     for (const file of files) {
@@ -230,9 +239,14 @@ export const apiClient = {
     if (options.provider) {
       form.append("provider", options.provider);
     }
+    const headers: Record<string, string> = {};
+    if (options.geminiApiKey?.trim()) {
+      headers["X-Gemini-Api-Key"] = options.geminiApiKey.trim();
+    }
     return requestJson<ExtractionResult>("/extract", {
       method: "POST",
       body: form,
+      headers,
       timeoutMs: 45000,
     });
   },

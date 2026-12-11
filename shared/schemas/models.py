@@ -321,6 +321,20 @@ class ExtractionResult(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class ExtractorStatus(BaseModel):
+    """Safe, secret-free readiness diagnostics for deterministic barcode, local OCR, Ollama, and Gemini."""
+
+    default_provider: ExtractorProvider = ExtractorProvider.LOCAL_OCR
+    barcode_layer_ready: bool = False
+    barcode_backend: str = ""
+    local_ocr_ready: bool = False
+    ollama_configured: bool = False
+    ollama_model: str = ""
+    gemini_server_key_configured: bool = False
+    gemini_model: str = ""
+    gemini_byok_supported: bool = True
+
+
 # ---------------------------------------------------------------------------
 # Search & TSV Export
 # ---------------------------------------------------------------------------

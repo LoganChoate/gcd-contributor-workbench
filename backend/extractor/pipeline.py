@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import importlib
+import shutil
+from dataclasses import replace
+
 from backend.extractor.barcode import decode_barcodes_from_images, extract_barcodes_from_text
-from backend.extractor.errors import ProviderUnavailableError
+from backend.extractor.errors import (
+    ExtractionParseError,
+    ProviderAuthError,
+    ProviderUnavailableError,
+)
 from backend.extractor.providers import (
     BaseExtractorProvider,
     LocalOcrProvider,
@@ -19,6 +27,7 @@ from backend.extractor.security import (
 from shared.schemas.models import (
     ExtractionResult,
     ExtractorProvider,
+    ExtractorStatus,
     FieldConfidence,
     IssueDraft,
 )
@@ -49,6 +58,47 @@ def _merge_confidences(
     return list(by_path.values())
 
 
+def _can_import(module_name: str) -> bool:
+    try:
+        return importlib.import_module(module_name) is not None
+    except ImportError:
+        return False
+
+
+def get_extractor_status(config: ExtractorConfig | None = None) -> ExtractorStatus:
+    """Return safe, secret-free readiness diagnostics for barcode, local OCR, Ollama, and Gemini."""
+    cfg = config or load_extractor_config()
+
+    pil_ready = _can_import("PIL.Image")
+    zxing_ready = pil_ready and _can_import("zxingcpp")
+    pyzbar_ready = pil_ready and _can_import("pyzbar.pyzbar")
+
+    if zxing_ready:
+        barcode_backend = "zxing-cpp"
+    elif pyzbar_ready:
+        barcode_backend = "pyzbar"
+    else:
+        barcode_backend = ""
+
+    local_ocr_ready = (
+        pil_ready
+        and _can_import("pytesseract")
+        and shutil.which("tesseract") is not None
+    )
+
+    return ExtractorStatus(
+        default_provider=cfg.provider,
+        barcode_layer_ready=bool(barcode_backend),
+        barcode_backend=barcode_backend,
+        local_ocr_ready=local_ocr_ready,
+        ollama_configured=bool(cfg.ollama_base_url.strip()),
+        ollama_model=cfg.ollama_vision_model,
+        gemini_server_key_configured=bool(cfg.gemini_api_key.strip()),
+        gemini_model=cfg.gemini_model,
+        gemini_byok_supported=True,
+    )
+
+
 def extract_from_images(
     images: list[tuple[str, bytes]],
     provider: ExtractorProvider | None = None,
@@ -57,9 +107,17 @@ def extract_from_images(
     fallback_on_unavailable: bool = True,
     provider_instance: BaseExtractorProvider | None = None,
     config: ExtractorConfig | None = None,
+    api_key_override: str | None = None,
 ) -> ExtractionResult:
     """Validate uploaded images, scan barcodes, run OCR/VLM extraction, and return ExtractionResult."""
-    cfg = config or load_extractor_config()
+    base_cfg = config or load_extractor_config()
+    override_key = api_key_override.strip() if isinstance(api_key_override, str) else ""
+    cfg = (
+        replace(base_cfg, gemini_api_key=override_key)
+        if override_key
+        else base_cfg
+    )
+    secrets_to_redact = (base_cfg.gemini_api_key, override_key)
     effective_provider = provider if provider is not None else cfg.provider
 
     validated_images = validate_images_batch(images, max_bytes=cfg.max_image_bytes)
@@ -87,8 +145,10 @@ def extract_from_images(
             ExtractorProvider.OLLAMA,
             ExtractorProvider.GEMINI,
         ):
-            raise
-        safe_reason = redact_secret(str(exc), cfg.gemini_api_key)
+            raise ProviderUnavailableError(
+                redact_secret(str(exc), *secrets_to_redact)
+            ) from exc
+        safe_reason = redact_secret(str(exc), *secrets_to_redact)
         provider_warnings.append(
             f"Provider '{effective_provider.value}' unavailable ({safe_reason}); "
             "fell back to local_ocr."
@@ -96,6 +156,10 @@ def extract_from_images(
         fallback_impl = LocalOcrProvider()
         actual_provider = fallback_impl.provider_type
         provider_out = fallback_impl.extract(validated_images, base_draft=working_draft)
+    except ProviderAuthError as exc:
+        raise ProviderAuthError(redact_secret(str(exc), *secrets_to_redact)) from exc
+    except ExtractionParseError as exc:
+        raise ExtractionParseError(redact_secret(str(exc), *secrets_to_redact)) from exc
 
     final_draft = provider_out.draft
 
@@ -129,7 +193,7 @@ def extract_from_images(
 
     all_warnings = _dedupe_preserve_order(
         native_barcode_res.warnings + provider_warnings + provider_out.warnings,
-        cfg.gemini_api_key,
+        *secrets_to_redact,
     )
 
     return ExtractionResult(

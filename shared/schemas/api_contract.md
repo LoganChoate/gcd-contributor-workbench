@@ -33,7 +33,8 @@ All endpoints live under `/api` on the FastAPI backend (`backend/api/`) and use 
 - `POST /api/validate` (body: `IssueDraft`) -> `ValidationReport`
 
 ## Pluggable OCR / Barcode / VLM Extraction (`backend/extractor`)
-- `POST /api/extract` (multipart images + optional `gcd_issue_id` + `provider`) -> `ExtractionResult`
+- `GET /api/extract/status` -> `ExtractorStatus` (secret-free readiness for always-on `zxing-cpp` barcode layer, local Tesseract OCR, Ollama, server `.env` Gemini key, and BYOK Gemini)
+- `POST /api/extract` (multipart `images` + optional `gcd_issue_id` + `provider` + optional `X-Gemini-Api-Key` per-request BYOK header) -> `ExtractionResult`
 
 ## TSV & Structured JSON/YAML Import / Export (`backend/exporter`)
 - `POST /api/export/tsv` (body: `IssueDraft`) -> `TsvExportBundle` (upstream `gcd-django` headerless TSV)

@@ -14,6 +14,7 @@ from fastapi import (
     FastAPI,
     File,
     Form,
+    Header,
     Query,
     Request,
     Response,
@@ -42,6 +43,7 @@ from shared.schemas.models import (
     CollectionSyncResult,
     ExtractionResult,
     ExtractorProvider,
+    ExtractorStatus,
     ForumVerificationRequest,
     GcdSearchResult,
     ImpactTarget,
@@ -518,11 +520,46 @@ def validate_draft(draft: IssueDraft) -> ValidationReport:
 # ---------------------------------------------------------------------------
 
 
+def _build_extractor_config(
+    cfg: Settings,
+    *,
+    provider_override: ExtractorProvider | None = None,
+    gemini_api_key_override: str | None = None,
+) -> Any:
+    """Build ExtractorConfig directly from Settings (and optional per-request BYOK key)."""
+    try:
+        security_mod = importlib.import_module("backend.extractor.security")
+    except ImportError:
+        return None
+    extractor_cfg_cls = getattr(security_mod, "ExtractorConfig", None)
+    if extractor_cfg_cls is None:
+        return None
+
+    selected_provider = provider_override or ExtractorProvider(cfg.extractor_provider)
+    byok_key = (gemini_api_key_override or "").strip()
+    return extractor_cfg_cls(
+        provider=selected_provider,
+        ollama_base_url=cfg.ollama_base_url,
+        ollama_vision_model=cfg.ollama_vision_model,
+        gemini_api_key=byok_key or cfg.gemini_api_key,
+        gemini_model=cfg.gemini_model,
+    )
+
+
+@app.get("/api/extract/status", response_model=ExtractorStatus)
+def extract_status() -> ExtractorStatus:
+    cfg = _active_settings()
+    status_fn = _load_symbol("backend.extractor", "get_extractor_status")
+    extractor_cfg = _build_extractor_config(cfg)
+    return status_fn(config=extractor_cfg)
+
+
 @app.post("/api/extract", response_model=ExtractionResult)
 async def extract_draft(
     images: list[UploadFile] = File(...),
     gcd_issue_id: int | None = Form(default=None),
     provider: ExtractorProvider | None = Form(default=None),
+    x_gemini_api_key: Annotated[str | None, Header(alias="X-Gemini-Api-Key")] = None,
 ) -> ExtractionResult:
     cfg = _active_settings()
     extract_fn = _load_symbol("backend.extractor", "extract_from_images")
@@ -548,26 +585,25 @@ async def extract_draft(
         if base_draft is None:
             base_draft = IssueDraft(gcd_issue_id=gcd_issue_id)
 
-    extractor_cfg = None
-    try:
-        security_mod = importlib.import_module("backend.extractor.security")
-        extractor_cfg_cls = getattr(security_mod, "ExtractorConfig", None)
-        if extractor_cfg_cls is not None:
-            extractor_cfg = extractor_cfg_cls(
-                provider=selected_provider,
-                ollama_base_url=cfg.ollama_base_url,
-                ollama_vision_model=cfg.ollama_vision_model,
-                gemini_api_key=cfg.gemini_api_key,
-            )
-    except ImportError:
-        extractor_cfg = None
-
-    return extract_fn(
-        image_tuples,
-        provider=selected_provider,
-        base_draft=base_draft,
-        config=extractor_cfg,
+    byok_key = x_gemini_api_key.strip() if x_gemini_api_key and x_gemini_api_key.strip() else None
+    extractor_cfg = _build_extractor_config(
+        cfg,
+        provider_override=selected_provider,
+        gemini_api_key_override=byok_key,
     )
+
+    kwargs: dict[str, Any] = {
+        "provider": selected_provider,
+        "base_draft": base_draft,
+        "config": extractor_cfg,
+    }
+    sig = inspect.signature(extract_fn)
+    if "api_key_override" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    ):
+        kwargs["api_key_override"] = byok_key
+
+    return extract_fn(image_tuples, **kwargs)
 
 
 # ---------------------------------------------------------------------------

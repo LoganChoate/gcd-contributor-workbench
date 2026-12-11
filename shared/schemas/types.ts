@@ -254,6 +254,18 @@ export interface ExtractionResult {
   warnings: string[];
 }
 
+export interface ExtractorStatus {
+  default_provider: ExtractorProvider;
+  barcode_layer_ready: boolean;
+  barcode_backend: string;
+  local_ocr_ready: boolean;
+  ollama_configured: boolean;
+  ollama_model: string;
+  gemini_server_key_configured: boolean;
+  gemini_model: string;
+  gemini_byok_supported: boolean;
+}
+
 export interface GcdSearchResult {
   entity_type:
     | "publisher"

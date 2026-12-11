@@ -263,10 +263,12 @@ def load_extractor_config() -> ExtractorConfig:
         ollama_vision_model = DEFAULT_OLLAMA_VISION_MODEL
 
     gemini_api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    gemini_model = (os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
 
     return ExtractorConfig(
         provider=provider,
         ollama_base_url=ollama_base_url,
         ollama_vision_model=ollama_vision_model,
         gemini_api_key=gemini_api_key,
+        gemini_model=gemini_model,
     )

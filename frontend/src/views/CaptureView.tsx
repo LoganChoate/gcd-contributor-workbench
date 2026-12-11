@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { apiClient, ApiClientError } from "../api/client";
 import { buildSampleExtractionResult } from "../data/sampleData";
 import type {
   CaptureSlotId,
   ExtractorProvider,
+  ExtractorStatus,
   UploadedScanImage,
   WorkbenchLaunchPayload,
 } from "../types/gcd";
@@ -51,8 +52,30 @@ export function CaptureView({
   >({});
   const [gcdIssueIdInput, setGcdIssueIdInput] = useState("");
   const [provider, setProvider] = useState<ExtractorProvider>("local_ocr");
+  const [extractorStatus, setExtractorStatus] =
+    useState<ExtractorStatus | null>(null);
+  const [geminiApiKey, setGeminiApiKey] = useState("");
+  const [showCustomByok, setShowCustomByok] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (offlinePreview) return;
+    let active = true;
+    apiClient
+      .getExtractorStatus()
+      .then((status) => {
+        if (!active) return;
+        setExtractorStatus(status);
+        setProvider(status.default_provider);
+      })
+      .catch(() => {
+        // Ignore status probe failures gracefully
+      });
+    return () => {
+      active = false;
+    };
+  }, [offlinePreview]);
 
   const handleFileChange = (
     slot: CaptureSlotId,
@@ -132,6 +155,10 @@ export function CaptureView({
       const result = await apiClient.extractFromImages(files, {
         gcdIssueId: Number.isNaN(parsedIssueId as number) ? null : parsedIssueId,
         provider,
+        geminiApiKey:
+          provider === "gemini" && geminiApiKey.trim()
+            ? geminiApiKey.trim()
+            : undefined,
       });
       onLaunchWorkbench({
         draft: result.draft,
@@ -224,6 +251,95 @@ export function CaptureView({
             </select>
           </div>
         </div>
+
+        {/* Extractor Readiness Strip */}
+        {extractorStatus && (
+          <div
+            aria-label="Extractor Readiness"
+            className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px]"
+          >
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
+                extractorStatus.barcode_layer_ready
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : "border-slate-200 bg-white text-slate-500"
+              }`}
+            >
+              Barcode:{" "}
+              {extractorStatus.barcode_layer_ready
+                ? `${extractorStatus.barcode_backend || "zxing-cpp"} Active`
+                : "Unavailable"}
+            </span>
+
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
+                extractorStatus.gemini_server_key_configured
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : "border-amber-200 bg-amber-50 text-amber-800"
+              }`}
+            >
+              Gemini Vision:{" "}
+              {extractorStatus.gemini_server_key_configured
+                ? "Server Key Ready"
+                : "BYOK Supported"}
+            </span>
+
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold ${
+                extractorStatus.local_ocr_ready
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : "border-slate-200 bg-white text-slate-600"
+              }`}
+            >
+              Local OCR:{" "}
+              {extractorStatus.local_ocr_ready
+                ? "Tesseract Ready"
+                : "Not Installed"}
+            </span>
+
+            {extractorStatus.ollama_configured && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 font-semibold text-slate-700">
+                Ollama: Self-Hosted ({extractorStatus.ollama_model})
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Session-only BYOK Gemini Key Input */}
+        {provider === "gemini" &&
+          (!extractorStatus?.gemini_server_key_configured || showCustomByok) && (
+            <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50/70 p-3">
+              <label
+                htmlFor="capture-byok-gemini"
+                className="block text-xs font-semibold text-amber-950"
+              >
+                Your Gemini API Key (BYOK — memory only, never saved to browser storage or server)
+              </label>
+              <input
+                id="capture-byok-gemini"
+                type="password"
+                autoComplete="off"
+                value={geminiApiKey}
+                onChange={(e) => setGeminiApiKey(e.target.value)}
+                placeholder="Enter Gemini API key for this request only..."
+                className="mt-1.5 w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+          )}
+
+        {provider === "gemini" &&
+          extractorStatus?.gemini_server_key_configured && (
+            <div className="mt-2 flex items-center justify-between text-[11px] text-slate-600">
+              <span>Server Gemini key configured ({extractorStatus.gemini_model}).</span>
+              <button
+                type="button"
+                onClick={() => setShowCustomByok((prev) => !prev)}
+                className="font-semibold text-amber-700 hover:underline"
+              >
+                {showCustomByok ? "Hide custom BYOK key" : "Use custom BYOK key"}
+              </button>
+            </div>
+          )}
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

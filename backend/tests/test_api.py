@@ -34,6 +34,7 @@ from backend.api.main import (
     export_structured,
     export_tsv,
     extract_draft,
+    extract_status,
     gcd_clone_previous,
     gcd_issue_draft,
     gcd_search,
@@ -74,7 +75,9 @@ from shared.schemas.models import (
     CollectionSourceFormat,
     CollectionSummary,
     CollectionSyncResult,
+    ExtractionResult,
     ExtractorProvider,
+    ExtractorStatus,
     IssueDraft,
     MatchStatus,
     MatchTier,
@@ -276,6 +279,7 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/gcd/issues/{gcd_issue_id}/clone-previous",
             "/api/validate",
             "/api/extract",
+            "/api/extract/status",
             "/api/export/tsv",
             "/api/import/tsv",
             "/api/export/structured",
@@ -849,6 +853,85 @@ class DraftsAndStructuredApiTests(unittest.TestCase):
                 _run_coro(import_structured(file=big_json))  # type: ignore[arg-type]
             self.assertEqual(big_ctx.exception.status_code, 413)
             self.assertEqual(big_ctx.exception.code, "PAYLOAD_TOO_LARGE")
+
+
+class ExtractStatusAndByokTests(unittest.TestCase):
+    def test_extract_status_reports_capabilities_without_leaking_key(self) -> None:
+        server_secret = "AIza" + "SyServerSecretKey1234567890"
+        cfg = Settings(
+            extractor_provider="gemini",
+            gemini_api_key=server_secret,
+            gemini_model="gemini-2.5-flash",
+        )
+        test_app = create_app(cfg)
+
+        def fake_status(config: Any = None) -> ExtractorStatus:
+            self.assertIsNotNone(config)
+            self.assertEqual(config.gemini_api_key, server_secret)
+            return ExtractorStatus(
+                default_provider=ExtractorProvider.GEMINI,
+                barcode_layer_ready=True,
+                barcode_backend="zxing-cpp",
+                local_ocr_ready=False,
+                ollama_configured=True,
+                ollama_model="qwen2.5vl",
+                gemini_server_key_configured=bool(config.gemini_api_key),
+                gemini_model=config.gemini_model,
+                gemini_byok_supported=True,
+            )
+
+        with patch.object(api_main, "app", test_app), patch(
+            "backend.api.main._load_symbol", return_value=fake_status
+        ):
+            status = extract_status()
+
+        self.assertEqual(status.default_provider, ExtractorProvider.GEMINI)
+        self.assertTrue(status.barcode_layer_ready)
+        self.assertTrue(status.gemini_server_key_configured)
+        self.assertEqual(status.gemini_model, "gemini-2.5-flash")
+        self.assertNotIn(server_secret, status.model_dump_json())
+
+    def test_extract_forwards_byok_header_without_leaking(self) -> None:
+        byok_secret = "AIza" + "SyByokHeaderTest1234567890"
+        cfg = Settings(extractor_provider="local_ocr", gemini_api_key="")
+        test_app = create_app(cfg)
+        captured: dict[str, Any] = {}
+
+        def fake_extract(
+            images: list[tuple[str, bytes]],
+            provider: ExtractorProvider | None = None,
+            base_draft: IssueDraft | None = None,
+            config: Any = None,
+            api_key_override: str | None = None,
+        ) -> ExtractionResult:
+            captured["images"] = images
+            captured["provider"] = provider
+            captured["config_key"] = getattr(config, "gemini_api_key", None)
+            captured["api_key_override"] = api_key_override
+            return ExtractionResult(
+                provider=provider or ExtractorProvider.GEMINI,
+                draft=base_draft or IssueDraft(),
+            )
+
+        fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        up = _FakeUploadFile("cover.png", fake_png)
+
+        with patch.object(api_main, "app", test_app), patch(
+            "backend.api.main._load_symbol", return_value=fake_extract
+        ):
+            result = _run_coro(
+                extract_draft(
+                    images=[up],  # type: ignore[list-item]
+                    gcd_issue_id=None,
+                    provider=ExtractorProvider.GEMINI,
+                    x_gemini_api_key=byok_secret,
+                )
+            )
+
+        self.assertEqual(captured["provider"], ExtractorProvider.GEMINI)
+        self.assertEqual(captured["config_key"], byok_secret)
+        self.assertEqual(captured["api_key_override"], byok_secret)
+        self.assertNotIn(byok_secret, result.model_dump_json())
 
 
 class BackupScriptSafetyTests(unittest.TestCase):
