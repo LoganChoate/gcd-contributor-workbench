@@ -81,6 +81,23 @@ UPSTREAM_SEQUENCE_EXTENDED_FIELDS: tuple[str, ...] = SEQUENCE_FIELDS + (
     "first_line",
 )
 
+# Canonical upstream `comics.org` gcd_story_type.name mappings for legacy aliases.
+UPSTREAM_GCD_STORY_TYPE_MAP: dict[str, str] = {
+    "pinup": "illustration",
+    "cover reprint": "cover reprint (on interior page)",
+    "other": "filler",
+}
+
+_IMPORT_STORY_TYPE_ALIASES: dict[str, StoryType] = {
+    "cover reprint (on interior page)": StoryType.COVER_REPRINT,
+    "filler": StoryType.OTHER,
+}
+
+
+def canonical_upstream_story_type(story_type: StoryType) -> str:
+    """Return a story type name guaranteed to exist in upstream comics.org gcd_story_type."""
+    return UPSTREAM_GCD_STORY_TYPE_MAP.get(story_type.value, story_type.value)
+
 
 def _sanitize_export_cell(value: str, field_path: str) -> str:
     if "\t" in value or "\n" in value or "\r" in value or "\x00" in value:
@@ -160,7 +177,10 @@ def export_issue_tsv_bundle(draft: IssueDraft) -> TsvExportBundle:
         sequence_rows.append(
             [
                 _format_sequence_title(seq, idx),
-                _sanitize_export_cell(seq.story_type.value, f"sequences[{idx}].story_type"),
+                _sanitize_export_cell(
+                    canonical_upstream_story_type(seq.story_type),
+                    f"sequences[{idx}].story_type",
+                ),
                 _sanitize_export_cell(seq.feature, f"sequences[{idx}].feature"),
                 _format_page_count(seq.page_count, seq.page_count_uncertain),
                 _format_nullable_flag_field(seq.script, seq.no_script, f"sequences[{idx}].script"),
@@ -343,15 +363,18 @@ def _parse_sequence_lines(
         seq_map = dict(zip(UPSTREAM_SEQUENCE_EXTENDED_FIELDS, padded))
 
         raw_type = seq_map["type"].strip().lower()
-        try:
-            story_type = StoryType(raw_type)
-        except ValueError as exc:
-            raise TsvImportError(
-                f"Invalid story type '{seq_map['type']}' at row {row_idx}.",
-                code="INVALID_STORY_TYPE",
-                field_path=f"sequences[{seq_index}].story_type",
-                row_number=row_idx,
-            ) from exc
+        if raw_type in _IMPORT_STORY_TYPE_ALIASES:
+            story_type = _IMPORT_STORY_TYPE_ALIASES[raw_type]
+        else:
+            try:
+                story_type = StoryType(raw_type)
+            except ValueError as exc:
+                raise TsvImportError(
+                    f"Invalid story type '{seq_map['type']}' at row {row_idx}.",
+                    code="INVALID_STORY_TYPE",
+                    field_path=f"sequences[{seq_index}].story_type",
+                    row_number=row_idx,
+                ) from exc
 
         title, title_inferred = _parse_sequence_title(seq_map["title"])
         seq_pages, seq_pages_uncertain = _parse_page_count(

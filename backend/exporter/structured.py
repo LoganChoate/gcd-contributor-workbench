@@ -23,6 +23,7 @@ from .tsv import (
     _parse_nullable_flag_field,
     _parse_page_count,
     _parse_sequence_title,
+    canonical_upstream_story_type,
 )
 
 
@@ -43,7 +44,7 @@ def _format_structured_title(seq: SequenceDraft) -> str:
 def _sequence_to_upstream_dict(seq: SequenceDraft) -> dict[str, str]:
     return {
         "title": _format_structured_title(seq),
-        "type": seq.story_type.value,
+        "type": canonical_upstream_story_type(seq.story_type),
         "feature": seq.feature,
         "page_count": _format_page_count(seq.page_count, seq.page_count_uncertain),
         "script": _format_structured_flag(seq.script, seq.no_script),

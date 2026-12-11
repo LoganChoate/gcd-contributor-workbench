@@ -56,7 +56,8 @@ _VLM_EXTRACTION_PROMPT = (
     "sequence (sequence_number 1) whenever story credits (script/pencils/inks/colors/letters) appear "
     "on the cover or credits page, EVEN IF no interior story artwork page was photographed (use "
     "page_count: null if interior story page count is not visible). Include \"letters page\", "
-    "\"pinup\", \"credits, title page\", \"promo (ad from the publisher)\", \"advertisement\", or "
+    "\"illustration\" (use \"illustration\" for pinups — NEVER \"pinup\"), \"credits, title page\", "
+    "\"promo (ad from the publisher)\", \"advertisement\", or "
     "additional \"comic story\" sequences ONLY if photographed.\n"
     "- Letters pages & promos: On \"letters page\" sequences, set letters: \"typeset\" and NEVER "
     "misread editorial or printer instructions (e.g. \"MARK LETTERS OK TO PRINT\") as a letterer credit. "
@@ -373,6 +374,8 @@ def _parse_vlm_json_payload(
                 else None
             )
             raw_type = str(seq_item.get("story_type") or StoryType.COMIC_STORY.value).strip().lower()
+            if raw_type == "pinup":
+                raw_type = StoryType.ILLUSTRATION.value
             try:
                 story_type = StoryType(raw_type)
             except ValueError:
