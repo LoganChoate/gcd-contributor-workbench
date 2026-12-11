@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -37,6 +38,7 @@ from shared.schemas.models import (
 
 _EXIF_ORIENTATION_TAG = 0x0112
 _DEFAULT_VLM_MAX_EDGE = 2048
+_YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
 
 
 def _dedupe_preserve_order(items: list[str], *secrets: str | None) -> list[str]:
@@ -163,6 +165,8 @@ def _best_rapidfuzz_match(
     query_name: str,
     candidates: list[str],
     threshold: float = 80.0,
+    *,
+    allow_fuzzy: bool = True,
 ) -> str | None:
     cleaned_query = query_name.strip()
     if not cleaned_query or not candidates:
@@ -172,6 +176,9 @@ def _best_rapidfuzz_match(
     for candidate in candidates:
         if candidate.strip().lower() == lowered_query:
             return candidate
+
+    if not allow_fuzzy:
+        return None
 
     try:
         fuzz = importlib.import_module("rapidfuzz.fuzz")
@@ -188,53 +195,97 @@ def _best_rapidfuzz_match(
     return best_name
 
 
-def _fetch_gcd_scoped_names(
+def _fetch_indicia_publisher_names(
     conn,
     tables: set[str],
     get_table_columns,
-    table_name: str,
-    scope_col: str,
     publisher_id: int | None,
-    *,
-    via_brand_group: bool = False,
 ) -> list[str]:
-    if table_name not in tables:
+    if "gcd_indicia_publisher" not in tables:
         return []
-    cols = set(get_table_columns(conn, table_name))
+    cols = set(get_table_columns(conn, "gcd_indicia_publisher"))
     if "name" not in cols:
         return []
 
     deleted_clause = "deleted = 0" if "deleted" in cols else "1 = 1"
-
-    if publisher_id is not None and scope_col in cols:
+    if publisher_id is not None and "parent_id" in cols:
         rows = conn.execute(
-            f'SELECT DISTINCT name FROM "{table_name}" '
-            f'WHERE "{scope_col}" = ? AND {deleted_clause} AND name != ""',
+            f'SELECT DISTINCT name FROM "gcd_indicia_publisher" '
+            f'WHERE "parent_id" = ? AND {deleted_clause} AND name != ""',
             (publisher_id,),
         ).fetchall()
         scoped = [str(row["name"]).strip() for row in rows if str(row["name"]).strip()]
         if scoped:
             return scoped
 
-        if via_brand_group and "gcd_brand_group" in tables:
-            bg_cols = set(get_table_columns(conn, "gcd_brand_group"))
-            if "parent_id" in bg_cols and "id" in bg_cols:
-                bg_deleted = "bg.deleted = 0" if "deleted" in bg_cols else "1 = 1"
-                b_deleted = "b.deleted = 0" if "deleted" in cols else "1 = 1"
-                rows = conn.execute(
-                    f'SELECT DISTINCT b.name FROM "{table_name}" b '
-                    'JOIN gcd_brand_group bg ON b.group_id = bg.id '
-                    f'WHERE bg.parent_id = ? AND {bg_deleted} AND {b_deleted} AND b.name != ""',
-                    (publisher_id,),
-                ).fetchall()
-                bg_scoped = [str(row["name"]).strip() for row in rows if str(row["name"]).strip()]
-                if bg_scoped:
-                    return bg_scoped
-
     rows = conn.execute(
-        f'SELECT DISTINCT name FROM "{table_name}" WHERE {deleted_clause} AND name != ""'
+        f'SELECT DISTINCT name FROM "gcd_indicia_publisher" WHERE {deleted_clause} AND name != ""'
     ).fetchall()
     return [str(row["name"]).strip() for row in rows if str(row["name"]).strip()]
+
+
+def _fetch_brand_names(
+    conn,
+    tables: set[str],
+    get_table_columns,
+    publisher_id: int | None,
+) -> tuple[list[str], list[str]]:
+    """Return (publisher_scoped_brands, all_brands) defensively across GCD schema variants."""
+    if "gcd_brand" not in tables:
+        return [], []
+    brand_cols = set(get_table_columns(conn, "gcd_brand"))
+    if "name" not in brand_cols:
+        return [], []
+
+    b_deleted = "deleted = 0" if "deleted" in brand_cols else "1 = 1"
+    all_rows = conn.execute(
+        f'SELECT DISTINCT name FROM "gcd_brand" WHERE {b_deleted} AND name != ""'
+    ).fetchall()
+    all_brands = [str(row["name"]).strip() for row in all_rows if str(row["name"]).strip()]
+
+    if publisher_id is None:
+        return [], all_brands
+
+    scoped_brands: list[str] = []
+    b_alias_deleted = "b.deleted = 0" if "deleted" in brand_cols else "1 = 1"
+
+    # Real GCD schema: gcd_brand <- gcd_brand_emblem_group(brand_id, brandgroup_id) -> gcd_brand_group(id, parent_id)
+    if "gcd_brand_emblem_group" in tables and "gcd_brand_group" in tables:
+        beg_cols = set(get_table_columns(conn, "gcd_brand_emblem_group"))
+        bg_cols = set(get_table_columns(conn, "gcd_brand_group"))
+        if {"brand_id", "brandgroup_id"}.issubset(beg_cols) and {"id", "parent_id"}.issubset(bg_cols):
+            bg_deleted = "bg.deleted = 0" if "deleted" in bg_cols else "1 = 1"
+            rows = conn.execute(
+                'SELECT DISTINCT b.name FROM "gcd_brand" b '
+                'JOIN "gcd_brand_emblem_group" beg ON beg.brand_id = b.id '
+                'JOIN "gcd_brand_group" bg ON bg.id = beg.brandgroup_id '
+                f'WHERE bg.parent_id = ? AND {bg_deleted} AND {b_alias_deleted} AND b.name != ""',
+                (publisher_id,),
+            ).fetchall()
+            scoped_brands = [str(row["name"]).strip() for row in rows if str(row["name"]).strip()]
+
+    # Direct or legacy group_id column on gcd_brand (e.g. synthetic sample_gcd or gcd_brand_group.id)
+    if not scoped_brands and "group_id" in brand_cols:
+        if "gcd_brand_group" in tables:
+            bg_cols = set(get_table_columns(conn, "gcd_brand_group"))
+            if {"id", "parent_id"}.issubset(bg_cols):
+                bg_deleted = "bg.deleted = 0" if "deleted" in bg_cols else "1 = 1"
+                rows = conn.execute(
+                    'SELECT DISTINCT b.name FROM "gcd_brand" b '
+                    'JOIN "gcd_brand_group" bg ON b.group_id = bg.id '
+                    f'WHERE bg.parent_id = ? AND {bg_deleted} AND {b_alias_deleted} AND b.name != ""',
+                    (publisher_id,),
+                ).fetchall()
+                scoped_brands = [str(row["name"]).strip() for row in rows if str(row["name"]).strip()]
+        if not scoped_brands:
+            rows = conn.execute(
+                f'SELECT DISTINCT name FROM "gcd_brand" '
+                f'WHERE "group_id" = ? AND {b_deleted} AND name != ""',
+                (publisher_id,),
+            ).fetchall()
+            scoped_brands = [str(row["name"]).strip() for row in rows if str(row["name"]).strip()]
+
+    return scoped_brands, all_brands
 
 
 def _snap_indicia_and_brand_to_gcd(
@@ -298,12 +349,10 @@ def _snap_indicia_and_brand_to_gcd(
                     publisher_id = pub_map[matched_pub]
 
         if draft.indicia_publisher.strip():
-            indicia_candidates = _fetch_gcd_scoped_names(
+            indicia_candidates = _fetch_indicia_publisher_names(
                 conn,
                 tables,
                 get_table_columns,
-                "gcd_indicia_publisher",
-                "parent_id",
                 publisher_id,
             )
             matched_indicia = _best_rapidfuzz_match(
@@ -322,28 +371,40 @@ def _snap_indicia_and_brand_to_gcd(
                 )
 
         if draft.brand.strip():
-            brand_candidates = _fetch_gcd_scoped_names(
+            scoped_brands, all_brands = _fetch_brand_names(
                 conn,
                 tables,
                 get_table_columns,
-                "gcd_brand",
-                "group_id",
                 publisher_id,
-                via_brand_group=True,
             )
-            matched_brand = _best_rapidfuzz_match(
-                draft.brand,
-                brand_candidates,
-                threshold=80.0,
-            )
-            if matched_brand and matched_brand != draft.brand:
+            raw_tokens = [p.strip() for p in draft.brand.split(";") if p.strip()]
+            snapped_tokens: list[str] = []
+            for token in raw_tokens:
+                # 1. Exact case-insensitive match in publisher-scoped brands, then all brands.
+                matched_token = _best_rapidfuzz_match(
+                    token, scoped_brands, allow_fuzzy=False
+                ) or _best_rapidfuzz_match(token, all_brands, allow_fuzzy=False)
+                # 2. Strict RapidFuzz (>=90) ONLY within publisher-scoped brands when publisher is known.
+                if matched_token is None and scoped_brands:
+                    matched_token = _best_rapidfuzz_match(
+                        token,
+                        scoped_brands,
+                        threshold=90.0,
+                        allow_fuzzy=True,
+                    )
+                chosen = matched_token or token
+                if chosen not in snapped_tokens:
+                    snapped_tokens.append(chosen)
+
+            joined_brand = "; ".join(snapped_tokens)
+            if joined_brand and joined_brand != draft.brand:
                 old_val = draft.brand
-                draft.brand = matched_brand
+                draft.brand = joined_brand
                 for conf in confidences:
                     if conf.field_path == "issue.brand":
-                        conf.value = matched_brand
+                        conf.value = joined_brand
                 notes.append(
-                    f"Normalized brand '{old_val}' -> GCD exact '{matched_brand}'."
+                    f"Normalized brand '{old_val}' -> GCD exact '{joined_brand}'."
                 )
     except Exception:
         return notes
@@ -351,6 +412,126 @@ def _snap_indicia_and_brand_to_gcd(
         conn.close()
 
     return notes
+
+
+def _load_gcd_draft_helpers():
+    """Lazily load resolve_gcd_issue_from_signals and load_issue_draft from backend.gcd_db.drafts."""
+    try:
+        drafts_mod = importlib.import_module("backend.gcd_db.drafts")
+        resolve_fn = getattr(drafts_mod, "resolve_gcd_issue_from_signals", None)
+        load_fn = getattr(drafts_mod, "load_issue_draft", None)
+        if callable(resolve_fn) and callable(load_fn):
+            return resolve_fn, load_fn
+    except ImportError:
+        pass
+    return None, None
+
+
+def _parse_year_from_draft(draft: IssueDraft) -> int | None:
+    for raw in (draft.key_date, draft.publication_date):
+        if raw:
+            match = _YEAR_RE.search(raw)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _merge_inferred_gcd_draft(
+    target: IssueDraft,
+    loaded: IssueDraft,
+    *,
+    preserve_barcode: str = "",
+    merge_sequences: bool = False,
+) -> None:
+    """Fill blank metadata on target from a loaded GCD IssueDraft without clobbering extracted values."""
+    if target.gcd_issue_id is None and loaded.gcd_issue_id is not None:
+        target.gcd_issue_id = loaded.gcd_issue_id
+    if target.gcd_series_id is None and loaded.gcd_series_id is not None:
+        target.gcd_series_id = loaded.gcd_series_id
+
+    for field_name in (
+        "series_name",
+        "publisher_name",
+        "number",
+        "volume",
+        "indicia_publisher",
+        "brand",
+        "publication_date",
+        "key_date",
+        "indicia_frequency",
+        "price",
+        "editing",
+        "barcode",
+        "isbn",
+        "on_sale_date",
+        "notes",
+    ):
+        if not getattr(target, field_name):
+            val = getattr(loaded, field_name)
+            if val:
+                setattr(target, field_name, val)
+
+    if target.page_count is None and loaded.page_count is not None:
+        target.page_count = loaded.page_count
+        target.page_count_uncertain = loaded.page_count_uncertain
+
+    if preserve_barcode and (
+        not target.barcode
+        or (len(preserve_barcode) > len(target.barcode) and preserve_barcode.startswith(target.barcode))
+    ):
+        target.barcode = preserve_barcode
+
+    if merge_sequences and not target.sequences and loaded.sequences:
+        target.sequences = [seq.model_copy(deep=True) for seq in loaded.sequences]
+
+
+def _auto_infer_gcd_issue(
+    draft: IssueDraft,
+    gcd_dump_path: Path | str | None,
+    *,
+    barcode: str = "",
+    publication_year: int | None = None,
+    preserve_barcode: str = "",
+    merge_sequences: bool = False,
+) -> list[str]:
+    if draft.gcd_issue_id is not None or gcd_dump_path is None:
+        return []
+    dump_path = Path(gcd_dump_path)
+    if not dump_path.is_file():
+        return []
+
+    resolve_fn, load_fn = _load_gcd_draft_helpers()
+    if resolve_fn is None or load_fn is None:
+        return []
+
+    try:
+        inferred_id, match_note = resolve_fn(
+            dump_path,
+            barcode=barcode,
+            series_name=draft.series_name,
+            number=draft.number,
+            publisher_name=draft.publisher_name,
+            publication_year=publication_year,
+        )
+    except Exception:
+        return []
+
+    if inferred_id is None:
+        return []
+
+    try:
+        loaded = load_fn(dump_path, inferred_id)
+    except Exception:
+        draft.gcd_issue_id = inferred_id
+        return [match_note] if match_note else []
+
+    _merge_inferred_gcd_draft(
+        draft,
+        loaded,
+        preserve_barcode=preserve_barcode,
+        merge_sequences=merge_sequences,
+    )
+    return [match_note] if match_note else []
 
 
 def extract_from_images(
@@ -391,6 +572,19 @@ def extract_from_images(
         working_draft.barcode = native_barcode_res.primary_barcode
     if native_barcode_res.primary_isbn and not working_draft.isbn:
         working_draft.isbn = native_barcode_res.primary_isbn
+
+    # 1b. Pre-VLM auto-inference from decoded barcode against local GCD SQLite dump.
+    gcd_infer_notes: list[str] = []
+    if working_draft.gcd_issue_id is None and native_barcode_res.primary_barcode:
+        gcd_infer_notes.extend(
+            _auto_infer_gcd_issue(
+                working_draft,
+                gcd_dump_path,
+                barcode=native_barcode_res.primary_barcode,
+                preserve_barcode=native_barcode_res.primary_barcode,
+                merge_sequences=True,
+            )
+        )
 
     # 2. Run configured or explicit extractor provider with EXIF/resized VLM images & fallback.
     impl = provider_instance or build_provider(effective_provider, cfg)
@@ -470,6 +664,19 @@ def extract_from_images(
         provider_out.confidences,
     )
 
+    # 3b. Post-VLM auto-inference if gcd_issue_id is still unset.
+    if final_draft.gcd_issue_id is None:
+        gcd_infer_notes.extend(
+            _auto_infer_gcd_issue(
+                final_draft,
+                gcd_dump_path,
+                barcode=final_draft.barcode,
+                publication_year=_parse_year_from_draft(final_draft),
+                preserve_barcode=native_barcode_res.primary_barcode or final_draft.barcode,
+                merge_sequences=False,
+            )
+        )
+
     gcd_snap_notes = _snap_indicia_and_brand_to_gcd(
         final_draft,
         gcd_dump_path,
@@ -477,7 +684,11 @@ def extract_from_images(
     )
 
     all_warnings = _dedupe_preserve_order(
-        native_barcode_res.warnings + provider_warnings + provider_out.warnings + gcd_snap_notes,
+        native_barcode_res.warnings
+        + gcd_infer_notes
+        + provider_warnings
+        + provider_out.warnings
+        + gcd_snap_notes,
         *secrets_to_redact,
     )
 

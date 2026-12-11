@@ -145,8 +145,13 @@ describe("CaptureView", () => {
 
     await screen.findByText(/Server Key Ready/i);
 
+    // Verify auto-detected optional copy is visible
+    expect(
+      screen.getByText(/auto-detected from barcode\/cover/i),
+    ).toBeInTheDocument();
+
     // Enter GCD Issue ID and check seedFromPrevious
-    const issueIdInput = screen.getByLabelText(/Optional GCD Issue ID/i);
+    const issueIdInput = screen.getByLabelText(/Target GCD Issue ID/i);
     fireEvent.change(issueIdInput, { target: { value: "41892" } });
 
     const seedCheckbox = screen.getByLabelText(

@@ -7,7 +7,11 @@ from backend.gcd_db.connection import (
     open_workbench_db,
     validate_safe_path,
 )
-from backend.gcd_db.drafts import clone_previous_issue_draft, load_issue_draft
+from backend.gcd_db.drafts import (
+    clone_previous_issue_draft,
+    load_issue_draft,
+    resolve_gcd_issue_from_signals,
+)
 from backend.gcd_db.exceptions import (
     DumpNotFoundError,
     GcdDbError,
@@ -26,6 +30,7 @@ __all__ = [
     "search_gcd",
     "load_issue_draft",
     "clone_previous_issue_draft",
+    "resolve_gcd_issue_from_signals",
     "format_publisher_display_name",
     "validate_safe_path",
     "open_gcd_readonly",

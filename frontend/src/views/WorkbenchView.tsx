@@ -1061,7 +1061,7 @@ export function WorkbenchView({
           )}
 
           <div className="space-y-2.5 border-t border-slate-200 p-3">
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs">
               <label className="flex items-center gap-1.5 text-slate-700">
                 <input
                   type="checkbox"
@@ -1071,11 +1071,27 @@ export function WorkbenchView({
                 />
                 Confidence overlays
               </label>
-              {detectedBarcodes.length > 0 && (
-                <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
-                  UPC: {detectedBarcodes[0]}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5">
+                {draft.gcd_issue_id ? (
+                  <a
+                    href={`https://www.comics.org/issue/${draft.gcd_issue_id}/`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                  >
+                    GCD #{draft.gcd_issue_id} ↗
+                  </a>
+                ) : (
+                  <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-500">
+                    Unlinked Draft
+                  </span>
+                )}
+                {detectedBarcodes.length > 0 && (
+                  <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-800">
+                    UPC: {detectedBarcodes[0]}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="flex items-center gap-2">
@@ -1233,24 +1249,40 @@ export function WorkbenchView({
               </div>
             </div>
 
-            {(isDirty || lastSavedLabel) && (
-              <div className="flex items-center justify-between text-[11px]">
-                <span
-                  className={`font-medium ${
-                    isDirty ? "text-amber-700" : "text-emerald-700"
-                  }`}
-                >
-                  {isDirty
-                    ? "Unsaved changes"
-                    : lastSavedLabel ?? "Saved"}
-                </span>
-                {draft.draft_id && (
-                  <span className="font-mono text-[10px] text-slate-400">
-                    ID: {draft.draft_id.slice(0, 12)}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2">
+                {draft.gcd_issue_id ? (
+                  <a
+                    href={`https://www.comics.org/issue/${draft.gcd_issue_id}/`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800 hover:bg-emerald-100"
+                  >
+                    GCD #{draft.gcd_issue_id} ↗
+                  </a>
+                ) : (
+                  <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 font-medium text-slate-500">
+                    Unlinked Draft
+                  </span>
+                )}
+                {(isDirty || lastSavedLabel) && (
+                  <span
+                    className={`font-medium ${
+                      isDirty ? "text-amber-700" : "text-emerald-700"
+                    }`}
+                  >
+                    {isDirty
+                      ? "Unsaved changes"
+                      : lastSavedLabel ?? "Saved"}
                   </span>
                 )}
               </div>
-            )}
+              {draft.draft_id && (
+                <span className="font-mono text-[10px] text-slate-400">
+                  ID: {draft.draft_id.slice(0, 12)}
+                </span>
+              )}
+            </div>
 
             {draftsOpen && (
               <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-2.5">

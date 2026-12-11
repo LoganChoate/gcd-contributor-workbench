@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import types
 import unittest
@@ -30,6 +31,7 @@ from backend.extractor import (
     validate_image_upload,
     validate_ollama_base_url,
 )
+from backend.extractor.pipeline import _snap_indicia_and_brand_to_gcd
 from backend.extractor.providers import _parse_vlm_json_payload
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
 from shared.schemas.models import ExtractorProvider, IssueDraft, SequenceDraft, StoryType
@@ -859,6 +861,226 @@ class ProviderAndPipelineTests(unittest.TestCase):
         bc_confs = [c for c in res.confidences if c.field_path == "issue.barcode"]
         self.assertEqual(len(bc_confs), 1)
         self.assertEqual(bc_confs[0].value, "70985302225101411")
+
+    def test_multi_brand_snapping_uses_emblem_group_and_avoids_cross_publisher_fuzzy_leak(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "real_brand_schema.db"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE gcd_publisher (id INTEGER PRIMARY KEY, name TEXT, deleted INTEGER DEFAULT 0);
+                    CREATE TABLE gcd_series (id INTEGER PRIMARY KEY, name TEXT, publisher_id INTEGER, deleted INTEGER DEFAULT 0);
+                    CREATE TABLE gcd_brand_group (id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER, deleted INTEGER DEFAULT 0);
+                    CREATE TABLE gcd_brand (id INTEGER PRIMARY KEY, name TEXT, deleted INTEGER DEFAULT 0);
+                    CREATE TABLE gcd_brand_emblem_group (id INTEGER PRIMARY KEY, brand_id INTEGER, brandgroup_id INTEGER);
+                    """
+                )
+                conn.executemany(
+                    "INSERT INTO gcd_publisher (id, name) VALUES (?, ?)",
+                    [(14, "Image"), (99, "Other Publisher")],
+                )
+                conn.execute(
+                    "INSERT INTO gcd_series (id, name, publisher_id) VALUES (?, ?, ?)",
+                    (106740, "Test Image Series", 14),
+                )
+                conn.executemany(
+                    "INSERT INTO gcd_brand_group (id, name, parent_id) VALUES (?, ?, ?)",
+                    [(50, "Image Group", 14), (90, "Other Group", 99)],
+                )
+                conn.executemany(
+                    "INSERT INTO gcd_brand (id, name) VALUES (?, ?)",
+                    [(1, "Image"), (2, "Image Deluxe"), (3, "Generation Comics")],
+                )
+                conn.executemany(
+                    "INSERT INTO gcd_brand_emblem_group (id, brand_id, brandgroup_id) VALUES (?, ?, ?)",
+                    [(1, 1, 50), (2, 2, 50), (3, 3, 90)],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Unmatched token "Giant Generator" must NEVER fuzzy-snap across unrelated publishers to "Generation Comics".
+            draft_unmatched = IssueDraft(
+                gcd_series_id=106740,
+                publisher_name="Image",
+                brand="Giant Generator; image",
+            )
+            notes = _snap_indicia_and_brand_to_gcd(draft_unmatched, db_path, [])
+            self.assertEqual(draft_unmatched.brand, "Giant Generator; Image")
+            self.assertTrue(any("Normalized brand" in n for n in notes))
+
+            # Publisher-scoped strict fuzzy match (>=90) still works cleanly.
+            draft_typo = IssueDraft(
+                gcd_series_id=106740,
+                publisher_name="Image",
+                brand="Image Delux; Image",
+            )
+            _snap_indicia_and_brand_to_gcd(draft_typo, db_path, [])
+            self.assertEqual(draft_typo.brand, "Image Deluxe; Image")
+
+    def test_guarantees_comic_story_at_seq_1_alongside_cover_and_backmatter(self) -> None:
+        vlm_payload = json.dumps(
+            {
+                "sequences": [
+                    {
+                        "sequence_number": 0,
+                        "story_type": "cover",
+                        "pencils": "Matteo Scalera",
+                        "no_script": True,
+                        "no_letters": True,
+                    },
+                    {
+                        "sequence_number": 1,
+                        "story_type": "letters page",
+                        "letters": "typeset",
+                    },
+                ],
+                "script": "Rick Remender",
+                "pencils": "Matteo Scalera",
+            }
+        )
+        parsed = _parse_vlm_json_payload(
+            vlm_payload,
+            provider_type=ExtractorProvider.GEMINI,
+        )
+        self.assertEqual(
+            [(s.sequence_number, s.story_type) for s in parsed.draft.sequences],
+            [
+                (0, StoryType.COVER),
+                (1, StoryType.COMIC_STORY),
+                (2, StoryType.LETTERS_PAGE),
+            ],
+        )
+        self.assertEqual(parsed.draft.sequences[1].script, "Rick Remender")
+        self.assertEqual(parsed.draft.sequences[1].pencils, "Matteo Scalera")
+        self.assertEqual(parsed.draft.sequences[2].letters, "typeset")
+        conf_by_path = {c.field_path: c.value for c in parsed.confidences}
+        self.assertEqual(conf_by_path["sequences[1].script"], "Rick Remender")
+        self.assertEqual(conf_by_path["sequences[2].letters"], "typeset")
+
+    def test_auto_infer_gcd_issue_id_pre_vlm_from_barcode(self) -> None:
+        import PIL.Image
+        import zxingcpp
+
+        bc_obj = zxingcpp.create_barcode("709853078012", zxingcpp.BarcodeFormat.UPCA)
+        bc_img = zxingcpp.write_barcode_to_image(bc_obj, scale=3)
+        buf = io.BytesIO()
+        PIL.Image.fromarray(bc_img).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "dummy_gcd.db"
+            sqlite3.connect(db_path).close()
+
+            seen_base_issue_ids: list[int | None] = []
+
+            class _InspectingProvider:
+                provider_type = ExtractorProvider.OLLAMA
+
+                def extract(self, images, base_draft=None, image_labels=None):
+                    seen_base_issue_ids.append(base_draft.gcd_issue_id if base_draft else None)
+                    return OllamaVisionProvider(
+                        urlopen_fn=lambda req, timeout=60.0: _FakeHttpResponse(
+                            {"message": {"content": json.dumps({"price": "3.99 USD"})}}
+                        )
+                    ).extract(images, base_draft=base_draft, image_labels=image_labels)
+
+            def fake_resolve(dump_path, **kwargs):
+                if kwargs.get("barcode") == "709853078012":
+                    return (2170806, "Auto-matched GCD Issue #2170806 by exact barcode.")
+                return (None, None)
+
+            def fake_load(dump_path, issue_id):
+                return IssueDraft(
+                    gcd_issue_id=issue_id,
+                    gcd_series_id=106740,
+                    series_name="Ascension",
+                    publisher_name="Image",
+                    number="4",
+                    barcode="709853078012",
+                )
+
+            with mock.patch(
+                "backend.extractor.pipeline._load_gcd_draft_helpers",
+                return_value=(fake_resolve, fake_load),
+            ):
+                res = extract_from_images(
+                    [("barcode.png", png_bytes)],
+                    provider=ExtractorProvider.OLLAMA,
+                    provider_instance=_InspectingProvider(),
+                    gcd_dump_path=db_path,
+                )
+
+        self.assertEqual(seen_base_issue_ids, [2170806])
+        self.assertEqual(res.draft.gcd_issue_id, 2170806)
+        self.assertEqual(res.draft.gcd_series_id, 106740)
+        self.assertEqual(res.draft.series_name, "Ascension")
+        self.assertEqual(res.draft.price, "3.99 USD")
+        self.assertTrue(any("2170806" in w for w in res.warnings))
+
+    def test_auto_infer_gcd_issue_id_post_vlm_from_series_and_number(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "dummy_gcd.db"
+            sqlite3.connect(db_path).close()
+
+            vlm_json = {
+                "series_name": "Cosmic Rangers",
+                "number": "2",
+                "publisher_name": "Starlight Comics",
+                "publication_date": "June 1985",
+                "price": "0.75 USD",
+            }
+            ollama = OllamaVisionProvider(
+                urlopen_fn=lambda req, timeout=60.0: _FakeHttpResponse(
+                    {"message": {"content": json.dumps(vlm_json)}}
+                )
+            )
+            captured_queries: list[dict[str, object]] = []
+
+            def fake_resolve(dump_path, **kwargs):
+                captured_queries.append(kwargs)
+                if (
+                    kwargs.get("series_name") == "Cosmic Rangers"
+                    and kwargs.get("number") == "2"
+                    and kwargs.get("publication_year") == 1985
+                ):
+                    return (10002, "Auto-matched GCD Issue #10002 from series+number.")
+                return (None, None)
+
+            def fake_load(dump_path, issue_id):
+                return IssueDraft(
+                    gcd_issue_id=10002,
+                    gcd_series_id=1000,
+                    series_name="Cosmic Rangers",
+                    publisher_name="Starlight Comics",
+                    number="2",
+                    publication_date="September 1985",
+                    page_count=36.0,
+                    indicia_publisher="Starlight Publishing Group, Inc.",
+                )
+
+            with mock.patch(
+                "backend.extractor.pipeline._load_gcd_draft_helpers",
+                return_value=(fake_resolve, fake_load),
+            ):
+                res = extract_from_images(
+                    [("cover.png", VALID_PNG)],
+                    provider=ExtractorProvider.OLLAMA,
+                    provider_instance=ollama,
+                    gcd_dump_path=db_path,
+                )
+
+        self.assertEqual(captured_queries[-1]["publication_year"], 1985)
+        self.assertEqual(res.draft.gcd_issue_id, 10002)
+        self.assertEqual(res.draft.gcd_series_id, 1000)
+        # VLM-extracted publication_date was NOT clobbered; blank page_count/indicia_publisher WERE filled.
+        self.assertEqual(res.draft.publication_date, "June 1985")
+        self.assertEqual(res.draft.page_count, 36.0)
+        self.assertEqual(res.draft.indicia_publisher, "Starlight Publishing Group, Inc.")
+        self.assertTrue(any("10002" in w for w in res.warnings))
 
 
 if __name__ == "__main__":

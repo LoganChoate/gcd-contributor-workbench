@@ -376,7 +376,7 @@ export function CaptureView({
               htmlFor="capture-issue-id"
               className="block text-xs font-semibold text-slate-700"
             >
-              Optional GCD Issue ID (for prefill)
+              Target GCD Issue ID (optional — auto-detected from barcode/cover)
             </label>
             <input
               id="capture-issue-id"
@@ -384,9 +384,12 @@ export function CaptureView({
               inputMode="numeric"
               value={gcdIssueIdInput}
               onChange={(e) => setGcdIssueIdInput(e.target.value)}
-              placeholder="e.g. 41892"
+              placeholder="Leave blank to auto-detect (e.g. 41892)"
               className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-amber-500 focus:outline-none"
             />
+            <p className="mt-1 text-[10px] text-slate-500">
+              Leave blank to auto-infer the GCD Issue ID from your barcode or cover photos using the local GCD dump.
+            </p>
             <label
               className={`mt-2 flex items-start gap-2 text-[11px] ${
                 gcdIssueIdInput.trim()

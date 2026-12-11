@@ -17,6 +17,7 @@ from backend.gcd_db import (
     inspect_dump_schema,
     load_issue_draft,
     open_gcd_readonly,
+    resolve_gcd_issue_from_signals,
     search_gcd,
 )
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
@@ -306,6 +307,91 @@ class GcdDbTests(unittest.TestCase):
             self.assertEqual(draft.sequences[0].inks, "Pen Name")
             roles = {c.role.value: c.gcd_creator_id for c in draft.sequences[0].linked_credits}
             self.assertEqual(roles, {"pencils": 90, "inks": 90})
+
+    def test_resolve_gcd_issue_from_signals_all_three_tiers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                ALTER TABLE gcd_issue ADD COLUMN variant_of_id INTEGER;
+                ALTER TABLE gcd_issue ADD COLUMN variant_name TEXT DEFAULT '';
+                INSERT INTO gcd_series
+                    (id, name, sort_name, year_began, year_ended, publisher_id, country_id, language_id, is_current, issue_count, deleted)
+                VALUES
+                    (3000, 'Seven To Eternity', 'Seven To Eternity', 2016, 2021, 10, 1, 1, 0, 17, 0),
+                    (3001, 'Starlight Anthology', 'Starlight Anthology', 1988, 1990, 10, 1, 1, 0, 5, 0),
+                    (3002, 'Starlight Anthology', 'Starlight Anthology', 2020, 2022, 10, 1, 1, 0, 5, 0);
+                INSERT INTO gcd_issue
+                    (id, series_id, number, publication_date, key_date, barcode, variant_of_id, variant_name, deleted)
+                VALUES
+                    (30001, 3000, '1', 'September 2016', '2016-09-00', '70985302225100111', NULL, '', 0),
+                    (30014, 3000, '14', 'July 2018', '2018-07-00', '', NULL, '', 0),
+                    (30015, 3000, '14', 'July 2018', '2018-07-00', '', 30014, 'Cover B', 0),
+                    (30101, 3001, '2', 'May 1988', '1988-05-00', '', NULL, '', 0),
+                    (30201, 3002, '2', 'May 2020', '2020-05-00', '', NULL, '', 0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            # Tier 1: Exact barcode match (normalized hyphens/whitespace)
+            gid1, msg1 = resolve_gcd_issue_from_signals(
+                db_path, barcode="709853-022251-00111"
+            )
+            self.assertEqual(gid1, 30001)
+            self.assertIsNotNone(msg1)
+            self.assertIn("exact barcode", str(msg1).lower())
+
+            # Tier 2: 12-digit UPC prefix + 5-digit add-on -> Cover A (variant_of_id IS NULL) vs Cover B
+            gid2a, msg2a = resolve_gcd_issue_from_signals(
+                db_path, barcode="70985302225101411"
+            )
+            self.assertEqual(gid2a, 30014)
+            self.assertIn("709853022251", str(msg2a))
+            self.assertIn("01411", str(msg2a))
+
+            gid2b, _ = resolve_gcd_issue_from_signals(
+                db_path, barcode="70985302225101421"
+            )
+            self.assertEqual(gid2b, 30015)
+
+            # Tier 3: Title + Number + Publisher + optional Year narrowing
+            gid3_ambig, _ = resolve_gcd_issue_from_signals(
+                db_path,
+                series_name="Starlight Anthology",
+                number="2",
+                publisher_name="Starlight Comics",
+            )
+            self.assertEqual((gid3_ambig, None)[0], None)
+
+            gid3_yr, msg3_yr = resolve_gcd_issue_from_signals(
+                db_path,
+                series_name="starlight anthology",
+                number="2",
+                publisher_name="Starlight",
+                publication_year=2020,
+            )
+            self.assertEqual(gid3_yr, 30201)
+            self.assertIsNotNone(msg3_yr)
+
+            # Sample fixture fallback: Cosmic Rangers #1 unambiguous via publisher
+            gid_cr, _ = resolve_gcd_issue_from_signals(
+                db_path,
+                series_name="Cosmic Rangers",
+                number="1",
+                publisher_name="Starlight Comics",
+            )
+            self.assertEqual(gid_cr, 10001)
+
+            # Unmatched returns (None, None)
+            self.assertEqual(
+                resolve_gcd_issue_from_signals(
+                    db_path, series_name="Nonexistent Series", number="99"
+                ),
+                (None, None),
+            )
 
 
 if __name__ == "__main__":

@@ -82,8 +82,12 @@ describe("WorkbenchView", () => {
     expect(listSpy).toHaveBeenCalled();
   });
 
-  it("switches between TSV, JSON, and YAML export tabs cleanly", async () => {
+  it("switches between TSV, JSON, and YAML export tabs cleanly and shows GCD Issue badge", async () => {
     render(<WorkbenchView offlinePreview={true} />);
+
+    expect(
+      screen.getAllByRole("link", { name: /GCD #41892/i }).length,
+    ).toBeGreaterThanOrEqual(2);
 
     expect(
       screen.getByRole("button", { name: /Download issue\.tsv/i }),

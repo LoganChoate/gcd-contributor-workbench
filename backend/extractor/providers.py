@@ -52,9 +52,16 @@ _VLM_EXTRACTION_PROMPT = (
     "war, romance, martial arts, spy, historical, non-fiction.\n"
     "- Sequences: Cover is ALWAYS sequence_number 0 with story_type \"cover\" (typically page_count 1; "
     "set no_script=true and no_letters=true if no script/letters appear on the cover). Main comic "
-    "story starts at sequence_number 1 with story_type \"comic story\". Include \"letters page\", "
+    "story starts at sequence_number 1 with story_type \"comic story\". ALWAYS emit a \"comic story\" "
+    "sequence (sequence_number 1) whenever story credits (script/pencils/inks/colors/letters) appear "
+    "on the cover or credits page, EVEN IF no interior story artwork page was photographed (use "
+    "page_count: null if interior story page count is not visible). Include \"letters page\", "
     "\"pinup\", \"credits, title page\", \"promo (ad from the publisher)\", \"advertisement\", or "
     "additional \"comic story\" sequences ONLY if photographed.\n"
+    "- Letters pages & promos: On \"letters page\" sequences, set letters: \"typeset\" and NEVER "
+    "misread editorial or printer instructions (e.g. \"MARK LETTERS OK TO PRINT\") as a letterer credit. "
+    "On \"promo (ad from the publisher)\" sequences, assign each creator only to their actual role "
+    "and never duplicate a colorist into pencils.\n"
     "- Issue flags & editing: Set no_volume=true if the indicia does NOT print a volume number; "
     "set no_isbn=true if the comic has a UPC barcode and NO printed ISBN; extract printed "
     "issue-level editor(s) into issue.editing (semicolon-separated) when visible on the credits page.\n\n"
@@ -352,6 +359,8 @@ def _parse_vlm_json_payload(
         if payload.get(bool_flag) is True:
             setattr(draft, bool_flag, True)
 
+    seq_conf_entries: list[tuple[SequenceDraft, str, float]] = []
+
     raw_sequences = payload.get("sequences")
     if isinstance(raw_sequences, list) and raw_sequences:
         for seq_item in raw_sequences:
@@ -379,64 +388,104 @@ def _parse_vlm_json_payload(
                 if val:
                     path = f"sequences[{seq_idx}].{role}"
                     conf = _coerce_confidence(raw_conf_map, path)
-                    confidences.append(
-                        FieldConfidence(
-                            field_path=path,
-                            value=val,
-                            confidence=conf,
-                            source="vlm",
-                            needs_review=conf < REVIEW_THRESHOLD,
-                        )
-                    )
-    else:
-        # Handle flat top-level credit keys if VLM didn't nest them under sequences.
-        flat_credits = {
-            role: str(payload[role]).strip()
-            for role in ("script", "pencils", "inks", "colors", "letters")
-            if isinstance(payload.get(role), str) and str(payload.get(role)).strip()
-        }
-        if flat_credits:
-            story_idx = next(
-                (i for i, s in enumerate(draft.sequences) if s.story_type == StoryType.COMIC_STORY),
-                None,
-            )
-            if story_idx is None:
-                draft.sequences.append(
-                    SequenceDraft(sequence_number=1, story_type=StoryType.COMIC_STORY)
-                )
-                story_idx = len(draft.sequences) - 1
-            target_seq = draft.sequences[story_idx]
-            for role, val in flat_credits.items():
-                if not getattr(target_seq, role):
-                    setattr(target_seq, role, val)
-                    path = f"sequences[{story_idx}].{role}"
-                    conf = _coerce_confidence(raw_conf_map, path)
-                    confidences.append(
-                        FieldConfidence(
-                            field_path=path,
-                            value=val,
-                            confidence=conf,
-                            source="vlm",
-                            needs_review=conf < REVIEW_THRESHOLD,
-                        )
-                    )
+                    seq_conf_entries.append((existing_seq, role, conf))
+
+    # Extract flat top-level story credits regardless of whether sequences list was present.
+    flat_credits: dict[str, tuple[str, float]] = {}
+    for role in ("script", "pencils", "inks", "colors", "letters"):
+        raw_role = payload.get(role)
+        if isinstance(raw_role, str) and raw_role.strip():
+            flat_credits[role] = (raw_role.strip(), 0.82)
 
     raw_indicia = payload.get("raw_indicia_text")
     detected_barcodes: list[str] = []
+    indicia_story_credits: dict[str, tuple[str, float]] = {}
     if isinstance(raw_indicia, str) and raw_indicia.strip():
         raw_texts.append(raw_indicia.strip())
         parsed_indicia = parse_indicia_and_credits(
             raw_indicia,
-            base_draft=draft,
+            base_draft=None,
             source="vlm",
         )
-        draft = parsed_indicia.draft
-        existing_paths = {c.field_path for c in confidences}
-        for conf_item in parsed_indicia.confidences:
-            if conf_item.field_path not in existing_paths:
-                confidences.append(conf_item)
-                existing_paths.add(conf_item.field_path)
+        # Merge issue-level fields parsed from raw_indicia_text without touching sequences yet.
+        indicia_issue_confs = {
+            c.field_path: c
+            for c in parsed_indicia.confidences
+            if c.field_path.startswith("issue.")
+        }
+        for field_name in _ISSUE_STRING_FIELDS:
+            ind_val = getattr(parsed_indicia.draft, field_name)
+            if ind_val and not getattr(draft, field_name):
+                setattr(draft, field_name, ind_val)
+                fpath = f"issue.{field_name}"
+                if fpath in indicia_issue_confs and all(c.field_path != fpath for c in confidences):
+                    confidences.append(indicia_issue_confs[fpath])
+
+        indicia_seq_confs = {
+            c.field_path: c.confidence
+            for c in parsed_indicia.confidences
+            if c.field_path.startswith("sequences[")
+        }
+        for idx, seq_item in enumerate(parsed_indicia.draft.sequences):
+            if seq_item.story_type == StoryType.COMIC_STORY:
+                for role in ("script", "pencils", "inks", "colors", "letters", "editing"):
+                    val = getattr(seq_item, role)
+                    if val and role not in indicia_story_credits:
+                        indicia_story_credits[role] = (
+                            val,
+                            indicia_seq_confs.get(f"sequences[{idx}].{role}", 0.85),
+                        )
         detected_barcodes.extend(parsed_indicia.detected_barcodes)
+
+    combined_story_credits: dict[str, tuple[str, float]] = {**indicia_story_credits, **flat_credits}
+    existing_story = next(
+        (s for s in draft.sequences if s.story_type == StoryType.COMIC_STORY),
+        None,
+    )
+    has_cover_credits = any(
+        s.story_type == StoryType.COVER
+        and any(getattr(s, r) for r in ("script", "pencils", "inks", "colors", "letters"))
+        for s in draft.sequences
+    )
+    should_ensure_story = bool(combined_story_credits) or (
+        bool(draft.editing) and has_cover_credits and bool(indicia_story_credits)
+    )
+
+    if existing_story is None and should_ensure_story:
+        for seq_obj in draft.sequences:
+            if seq_obj.story_type != StoryType.COVER and seq_obj.sequence_number >= 1:
+                seq_obj.sequence_number += 1
+        existing_story = SequenceDraft(sequence_number=1, story_type=StoryType.COMIC_STORY)
+        draft.sequences.append(existing_story)
+        draft.sequences.sort(key=lambda s: s.sequence_number)
+
+    if existing_story is not None and combined_story_credits:
+        for role, (val, default_conf) in combined_story_credits.items():
+            if not getattr(existing_story, role):
+                setattr(existing_story, role, val)
+                seq_conf_entries.append((existing_story, role, default_conf))
+
+    # Materialize sequence FieldConfidences using final sequence indices after any shift/sort.
+    seen_seq_paths: set[str] = set()
+    for seq_obj, role, fallback_conf in seq_conf_entries:
+        final_idx = draft.sequences.index(seq_obj)
+        path = f"sequences[{final_idx}].{role}"
+        if path in seen_seq_paths:
+            continue
+        seen_seq_paths.add(path)
+        val = getattr(seq_obj, role)
+        if not val:
+            continue
+        conf = _coerce_confidence(raw_conf_map, path, default=fallback_conf)
+        confidences.append(
+            FieldConfidence(
+                field_path=path,
+                value=val,
+                confidence=conf,
+                source="vlm",
+                needs_review=conf < REVIEW_THRESHOLD,
+            )
+        )
 
     for code in (draft.barcode, draft.isbn):
         if code and code not in detected_barcodes:

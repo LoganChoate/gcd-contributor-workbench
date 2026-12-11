@@ -517,3 +517,263 @@ def clone_previous_issue_draft(
         return target.model_copy(update=issue_updates)
     finally:
         conn.close()
+
+
+def _not_deleted_fast(alias: str, cols: set[str]) -> str:
+    if "deleted" in cols:
+        return f"+{alias}.deleted = 0"
+    return "1 = 1"
+
+
+def _extract_year_from_row(row: sqlite3.Row) -> int | None:
+    key_date = _str(row["key_date"])
+    if len(key_date) >= 4 and key_date[:4].isdigit():
+        return int(key_date[:4])
+    pub_date = _str(row["publication_date"])
+    m = re.search(r"\b(19\d{2}|20\d{2})\b", pub_date)
+    if m:
+        return int(m.group(1))
+    yb = row["year_began"]
+    if yb is not None:
+        return int(yb)
+    return None
+
+
+def _pick_variant_row(
+    rows: list[sqlite3.Row],
+    cover_digit: str,
+    has_variant_of: bool,
+) -> sqlite3.Row:
+    if not has_variant_of or len(rows) <= 1:
+        return rows[0]
+    base_rows = [r for r in rows if r["variant_of_id"] is None]
+    variant_rows = [r for r in rows if r["variant_of_id"] is not None]
+    if cover_digit == "1" or not cover_digit:
+        return base_rows[0] if base_rows else rows[0]
+    if cover_digit.isdigit() and int(cover_digit) >= 2 and variant_rows:
+        idx = int(cover_digit) - 2
+        if 0 <= idx < len(variant_rows):
+            return variant_rows[idx]
+        return variant_rows[0]
+    return base_rows[0] if base_rows else rows[0]
+
+
+def resolve_gcd_issue_from_signals(
+    dump_path: Path | str,
+    *,
+    barcode: str = "",
+    series_name: str = "",
+    number: str = "",
+    publisher_name: str = "",
+    publication_year: int | None = None,
+    base_dir: Path | str | None = None,
+) -> tuple[int | None, str | None]:
+    """Read-only 3-tier auto-inference of gcd_issue_id from barcode or issue signals."""
+    resolved = validate_safe_path(dump_path, base_dir=base_dir, must_exist=True)
+    conn = open_gcd_readonly(resolved, base_dir=base_dir)
+    try:
+        report = inspect_connection_schema(conn, dump_filename=resolved.name)
+        if not report["compatible"]:
+            raise SchemaCompatibilityError(
+                "GCD dump schema is incompatible for issue resolution.",
+                report=report,
+            )
+
+        iss_cols = get_usable_columns(report, "gcd_issue")
+        raw_iss_cols = set(report["tables"].get("gcd_issue", {}).get("columns", []))
+        ser_cols = get_usable_columns(report, "gcd_series")
+        pub_cols = get_usable_columns(report, "gcd_publisher")
+        has_variant_of = "variant_of_id" in raw_iss_cols
+        variant_order = (
+            "CASE WHEN i.variant_of_id IS NULL THEN 0 ELSE 1 END, "
+            if has_variant_of
+            else ""
+        )
+
+        norm_bc = re.sub(r"[\s-]+", "", (barcode or "").strip())
+
+        # Tier 1: Exact barcode match (>= 12 chars)
+        if norm_bc and len(norm_bc) >= 12 and "barcode" in iss_cols:
+            bc_cands = list(dict.fromkeys([norm_bc, (barcode or "").strip()]))
+            placeholders = ", ".join("?" for _ in bc_cands)
+            exact_row = conn.execute(
+                f"""
+                SELECT i.id
+                FROM gcd_issue i
+                WHERE {_not_deleted_fast('i', iss_cols)}
+                  AND i.barcode IN ({placeholders})
+                ORDER BY {variant_order}i.id ASC
+                LIMIT 1
+                """,
+                bc_cands,
+            ).fetchone()
+            if exact_row is None and norm_bc[:4].isdigit():
+                p4 = norm_bc[:4]
+                upper4 = p4[:-1] + chr(ord(p4[-1]) + 1)
+                exact_row = conn.execute(
+                    f"""
+                    SELECT i.id
+                    FROM gcd_issue i
+                    WHERE {_not_deleted_fast('i', iss_cols)}
+                      AND i.barcode >= ? AND i.barcode < ?
+                      AND REPLACE(REPLACE(i.barcode, '-', ''), ' ', '') = ?
+                    ORDER BY {variant_order}i.id ASC
+                    LIMIT 1
+                    """,
+                    (p4, upper4, norm_bc),
+                ).fetchone()
+            if exact_row is None and not norm_bc[:4].isdigit():
+                exact_row = conn.execute(
+                    f"""
+                    SELECT i.id
+                    FROM gcd_issue i
+                    WHERE {_not_deleted_fast('i', iss_cols)}
+                      AND REPLACE(REPLACE(i.barcode, '-', ''), ' ', '') = ?
+                    ORDER BY {variant_order}i.id ASC
+                    LIMIT 1
+                    """,
+                    (norm_bc,),
+                ).fetchone()
+            if exact_row is not None:
+                issue_id = int(exact_row["id"])
+                return issue_id, f"Auto-matched GCD Issue #{issue_id} by exact barcode."
+
+        # Tier 2: 12-digit US comic UPC series prefix + 5-digit (or 2-digit) add-on
+        if norm_bc and len(norm_bc) in (14, 17) and norm_bc.isdigit() and "barcode" in iss_cols:
+            prefix12 = norm_bc[:12]
+            addon = norm_bc[12:]
+            addon_issue_num = ""
+            cover_digit = ""
+            if len(addon) == 5 and addon[:3].isdigit():
+                issue_val = int(addon[:3])
+                if issue_val > 0:
+                    addon_issue_num = str(issue_val)
+                cover_digit = addon[3]
+            elif len(addon) == 2 and addon.isdigit():
+                issue_val = int(addon)
+                if issue_val > 0:
+                    addon_issue_num = str(issue_val)
+
+            target_num = (number or "").strip() or addon_issue_num
+            if target_num:
+                upper12 = prefix12[:-1] + chr(ord(prefix12[-1]) + 1)
+                ser_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT i.series_id
+                    FROM gcd_issue i
+                    WHERE {_not_deleted_fast('i', iss_cols)}
+                      AND i.barcode >= ? AND i.barcode < ?
+                    LIMIT 10
+                    """,
+                    (prefix12, upper12),
+                ).fetchall()
+                if not ser_rows:
+                    ser_rows = conn.execute(
+                        f"""
+                        SELECT DISTINCT i.series_id
+                        FROM gcd_issue i
+                        WHERE {_not_deleted_fast('i', iss_cols)}
+                          AND REPLACE(REPLACE(i.barcode, '-', ''), ' ', '') LIKE ?
+                        LIMIT 10
+                        """,
+                        (f"{prefix12}%",),
+                    ).fetchall()
+
+                variant_sel = "i.variant_of_id" if has_variant_of else "NULL AS variant_of_id"
+                for s_row in ser_rows:
+                    sid = int(s_row["series_id"])
+                    cand_rows = conn.execute(
+                        f"""
+                        SELECT i.id, {variant_sel}
+                        FROM gcd_issue i
+                        WHERE i.series_id = ?
+                          AND i.number = ?
+                          AND {_not_deleted_fast('i', iss_cols)}
+                        ORDER BY i.id ASC
+                        """,
+                        (sid, target_num),
+                    ).fetchall()
+                    if cand_rows:
+                        chosen = _pick_variant_row(cand_rows, cover_digit, has_variant_of)
+                        issue_id = int(chosen["id"])
+                        return (
+                            issue_id,
+                            f"Auto-matched GCD Issue #{issue_id} from UPC prefix {prefix12} + add-on {addon}.",
+                        )
+
+        # Tier 3: Title + Number + optional Publisher / Year fallback (strictly unambiguous)
+        clean_series = (series_name or "").strip()
+        clean_number = (number or "").strip()
+        if clean_series and clean_number:
+            t3_rows = conn.execute(
+                f"""
+                SELECT
+                    i.id,
+                    s.name AS series_name,
+                    p.name AS publisher_name,
+                    {_col('s', ser_cols, 'year_began', 'NULL')},
+                    {_col('i', iss_cols, 'key_date', "''")},
+                    {_col('i', iss_cols, 'publication_date', "''")},
+                    {_col('i', raw_iss_cols, 'variant_of_id', 'NULL')}
+                FROM gcd_series s
+                JOIN gcd_issue i ON i.series_id = s.id
+                LEFT JOIN gcd_publisher p
+                    ON p.id = s.publisher_id AND {_not_deleted_fast('p', pub_cols)}
+                WHERE LOWER(s.name) = LOWER(?)
+                  AND i.number = ?
+                  AND {_not_deleted_fast('s', ser_cols)}
+                  AND {_not_deleted_fast('i', iss_cols)}
+                ORDER BY i.id ASC
+                """,
+                (clean_series, clean_number),
+            ).fetchall()
+
+            candidates = list(t3_rows)
+            clean_pub = (publisher_name or "").strip().lower()
+            if clean_pub and candidates:
+                exact_pub = [
+                    r for r in candidates if _str(r["publisher_name"]).lower() == clean_pub
+                ]
+                if exact_pub:
+                    candidates = exact_pub
+                else:
+                    candidates = [
+                        r
+                        for r in candidates
+                        if _str(r["publisher_name"])
+                        and (
+                            clean_pub in _str(r["publisher_name"]).lower()
+                            or _str(r["publisher_name"]).lower() in clean_pub
+                        )
+                    ]
+
+            if publication_year is not None and len(candidates) > 1:
+                year_matched = [
+                    r
+                    for r in candidates
+                    if (
+                        _extract_year_from_row(r) == publication_year
+                        or (
+                            r["year_began"] is not None
+                            and int(r["year_began"]) == publication_year
+                        )
+                    )
+                ]
+                if year_matched:
+                    candidates = year_matched
+
+            if has_variant_of and candidates:
+                base_only = [r for r in candidates if r["variant_of_id"] is None]
+                if base_only:
+                    candidates = base_only
+
+            if len(candidates) == 1:
+                issue_id = int(candidates[0]["id"])
+                return (
+                    issue_id,
+                    f"Auto-matched GCD Issue #{issue_id} by series '{clean_series}' #{clean_number}.",
+                )
+
+        return None, None
+    finally:
+        conn.close()
