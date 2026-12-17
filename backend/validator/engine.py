@@ -22,6 +22,10 @@ _ISBN10_RE = re.compile(r"^\d{9}[\dXx]$")
 _ISBN13_RE = re.compile(r"^(?:978|979)\d{10}$")
 _SMART_QUOTES = frozenset({"\u2018", "\u2019", "\u201c", "\u201d"})
 _VALID_BARCODE_LENGTHS = frozenset({12, 13, 17, 18})
+_WHOLE_ISSUE_DESIGN_CREDIT_RE = re.compile(
+    r"\b(production\s+design|book\s+design|art\s+direction|logo\s+design|publication\s+design|graphic\s+design)\b",
+    re.IGNORECASE,
+)
 
 _ISSUE_STRING_FIELDS = (
     "series_name",
@@ -287,6 +291,29 @@ def _validate_issue_metadata(draft: IssueDraft, issues: list[ValidationIssue]) -
                 coach_tip="Use YYYY-MM-DD (with '00' for unknown month or day, e.g., '1985-05-00').",
                 example_fix="1985-05-00",
                 doc_reference="https://docs.comics.org/wiki/Key_Date",
+            )
+        )
+
+    notes_text = draft.notes.strip()
+    design_match = _WHOLE_ISSUE_DESIGN_CREDIT_RE.search(notes_text) if notes_text else None
+    if design_match:
+        role_label = re.sub(r"\s+", " ", design_match.group(1)).lower()
+        issues.append(
+            ValidationIssue(
+                rule_id="GCD-EDIT-002",
+                severity=ValidationSeverity.WARNING,
+                field_path="issue.notes",
+                message=(
+                    f"Whole-issue '{role_label}' credit found in issue.notes; "
+                    "move it to issue.editing."
+                ),
+                coach_tip=(
+                    "GCD treats whole-issue creative/design work (production design, book design, "
+                    "art direction, logo design) as an Issue Editing credit with a lowercase "
+                    "role description rather than an Issue Note."
+                ),
+                example_fix=f"Erika Schnatz ({role_label})",
+                doc_reference="https://docs.comics.org/wiki/Editing",
             )
         )
 

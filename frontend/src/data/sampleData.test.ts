@@ -104,4 +104,14 @@ describe("sampleData offline exporters", () => {
     const seqLines = tsv.sequences_tsv_content.trimEnd().split("\n");
     expect(seqLines[4].split("\t")[1]).toBe("illustration");
   });
+
+  it("warns via GCD-EDIT-002 when whole-issue design credit appears in issue.notes", () => {
+    const draft = structuredClone(SAMPLE_ISSUE_DRAFT);
+    draft.notes = "Production design by Erika Schnatz.";
+    const report = validateDraftOffline(draft);
+    const hit = report.issues.find((i) => i.rule_id === "GCD-EDIT-002");
+    expect(hit).toBeDefined();
+    expect(hit?.severity).toBe("warning");
+    expect(hit?.field_path).toBe("issue.notes");
+  });
 });

@@ -229,6 +229,22 @@ class ValidatorTests(unittest.TestCase):
             self.assertTrue(clean_report.is_valid)
             self.assertNotIn("GCD-SEQ-008", {i.rule_id for i in clean_report.issues})
 
+    def test_gcd_edit_002_warns_whole_issue_design_credit_in_notes(self) -> None:
+        draft = _valid_draft()
+        draft.notes = "Production design by Erika Schnatz."
+        report = validate_issue_draft(draft)
+        self.assertTrue(report.is_valid)
+        edit2_issues = [i for i in report.issues if i.rule_id == "GCD-EDIT-002"]
+        self.assertEqual(len(edit2_issues), 1)
+        self.assertEqual(edit2_issues[0].severity, ValidationSeverity.WARNING)
+        self.assertEqual(edit2_issues[0].field_path, "issue.notes")
+        self.assertIn("production design", edit2_issues[0].message)
+
+        draft.notes = ""
+        draft.editing = "Will Dennis; Erika Schnatz (production design)"
+        clean_report = validate_issue_draft(draft)
+        self.assertNotIn("GCD-EDIT-002", {i.rule_id for i in clean_report.issues})
+
 
 if __name__ == "__main__":
     unittest.main()

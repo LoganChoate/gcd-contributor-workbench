@@ -1013,6 +1013,25 @@ export function validateDraftOffline(draft: IssueDraft): ValidationReport {
     });
   }
 
+  const designCreditMatch = draft.notes
+    .trim()
+    .match(
+      /\b(production\s+design|book\s+design|art\s+direction|logo\s+design|publication\s+design|graphic\s+design)\b/i,
+    );
+  if (designCreditMatch) {
+    const roleLabel = designCreditMatch[1].replace(/\s+/g, " ").toLowerCase();
+    issues.push({
+      rule_id: "GCD-EDIT-002",
+      severity: "warning",
+      field_path: "issue.notes",
+      message: `Whole-issue '${roleLabel}' credit found in issue.notes; move it to issue.editing.`,
+      coach_tip:
+        "GCD treats whole-issue creative/design work (production design, book design, art direction, logo design) as an Issue Editing credit with a lowercase role description rather than an Issue Note.",
+      example_fix: `Erika Schnatz (${roleLabel})`,
+      doc_reference: "https://docs.comics.org/wiki/Editing",
+    });
+  }
+
   if (draft.sequences.length === 0) {
     issues.push({
       rule_id: "GCD-SEQ-001",
