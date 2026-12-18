@@ -1431,6 +1431,61 @@ class CreatorsPreviewAndBenchmarksTests(unittest.TestCase):
                 self.assertEqual(reconciled_row.approval_status, "approved")
                 self.assertEqual(reconciled_row.status_source, "dump_reconcile")
 
+                # 6. Precision edit on an already-indexed issue with OLDER dump modified timestamp
+                #    must NOT be falsely promoted to approved.
+                import sqlite3 as _sqlite3
+
+                old_dump = build_sample_gcd_sqlite(base / "old_gcd.db")
+                conn_mod = _sqlite3.connect(old_dump)
+                try:
+                    cols_info = {
+                        r[1]
+                        for r in conn_mod.execute(
+                            "PRAGMA table_info(gcd_issue)"
+                        ).fetchall()
+                    }
+                    if "modified" not in cols_info:
+                        conn_mod.execute(
+                            "ALTER TABLE gcd_issue ADD COLUMN modified TEXT DEFAULT ''"
+                        )
+                    conn_mod.execute(
+                        "UPDATE gcd_issue SET modified = '2020-01-01T00:00:00Z' WHERE id = 10001"
+                    )
+                    conn_mod.commit()
+                finally:
+                    conn_mod.close()
+
+                prec_entry = post_benchmark(
+                    BenchmarkCreateRequest(
+                        gcd_issue_id=10001,
+                        series_name="Cosmic Rangers",
+                        number="1",
+                        elapsed_seconds=40.0,
+                        approval_status="exported",
+                    )
+                )
+                from backend.benchmarks import reconcile_benchmarks_with_dump
+
+                old_rec = reconcile_benchmarks_with_dump(
+                    cfg.workbench_db_path, old_dump
+                )
+                self.assertNotIn(prec_entry.benchmark_id, old_rec.updated_benchmark_ids)
+
+                # Once a newer dump arrives with modified >= created_at, it promotes cleanly
+                conn_mod2 = _sqlite3.connect(old_dump)
+                try:
+                    conn_mod2.execute(
+                        "UPDATE gcd_issue SET modified = '2099-01-01T00:00:00Z' WHERE id = 10001"
+                    )
+                    conn_mod2.commit()
+                finally:
+                    conn_mod2.close()
+
+                new_rec = reconcile_benchmarks_with_dump(
+                    cfg.workbench_db_path, old_dump
+                )
+                self.assertIn(prec_entry.benchmark_id, new_rec.updated_benchmark_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,6 +143,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "last_updated": None,
         "last_error": None,
     }
+    if dump_exists and cfg.workbench_db_path.is_file():
+        try:
+            from backend.benchmarks import reconcile_benchmarks_with_dump
+
+            reconcile_benchmarks_with_dump(cfg.workbench_db_path, initial_dump)
+        except Exception:
+            pass
     return application
 
 

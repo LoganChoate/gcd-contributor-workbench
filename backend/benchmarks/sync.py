@@ -315,11 +315,28 @@ def sync_gcd_email_notification(
     )
 
 
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def reconcile_benchmarks_with_dump(
     db_path: Path | str,
     dump_path: Path | str,
 ) -> DumpReconcileResult:
-    """Promote non-approved benchmarks whose gcd_issue_id is now is_indexed == 10."""
+    """Promote non-approved benchmarks whose gcd_issue_id is now is_indexed == 10.
+
+    When gcd_issue.modified is available, requires modified >= benchmark.created_at
+    so Precision edits on already-indexed issues are not falsely promoted by an older dump.
+    """
     wb_path = Path(db_path)
     gcd_path = Path(dump_path)
     if not wb_path.is_file() or not gcd_path.is_file():
@@ -332,7 +349,7 @@ def reconcile_benchmarks_with_dump(
         _ensure_schema(wb_conn)
         pending_rows = wb_conn.execute(
             """
-            SELECT benchmark_id, gcd_issue_id
+            SELECT benchmark_id, gcd_issue_id, created_at
             FROM benchmark_logs
             WHERE gcd_issue_id IS NOT NULL
               AND approval_status != 'approved'
@@ -363,24 +380,34 @@ def reconcile_benchmarks_with_dump(
                 message="gcd_issue.is_indexed column not present in dump.",
             )
 
+        has_modified = "modified" in cols
         issue_ids = sorted({int(r["gcd_issue_id"]) for r in pending_rows})
-        indexed_ids: set[int] = set()
+        indexed_modified: dict[int, datetime | None] = {}
+        select_cols = "id, modified" if has_modified else "id"
         for start in range(0, len(issue_ids), 500):
             chunk = issue_ids[start : start + 500]
             placeholders = ",".join("?" for _ in chunk)
             rows = gcd_conn.execute(
-                f"SELECT id FROM gcd_issue WHERE id IN ({placeholders}) AND is_indexed = 10",
+                f"SELECT {select_cols} FROM gcd_issue WHERE id IN ({placeholders}) AND is_indexed = 10",
                 chunk,
             ).fetchall()
-            indexed_ids.update(int(r["id"]) for r in rows)
+            for r in rows:
+                mod_dt = _parse_iso_dt(r["modified"]) if has_modified else None
+                indexed_modified[int(r["id"])] = mod_dt
     finally:
         gcd_conn.close()
 
-    to_update = [
-        str(r["benchmark_id"])
-        for r in pending_rows
-        if int(r["gcd_issue_id"]) in indexed_ids
-    ]
+    to_update: list[str] = []
+    for r in pending_rows:
+        iss_id = int(r["gcd_issue_id"])
+        if iss_id not in indexed_modified:
+            continue
+        mod_dt = indexed_modified[iss_id]
+        created_dt = _parse_iso_dt(r["created_at"])
+        if mod_dt is not None and created_dt is not None and mod_dt < created_dt:
+            # Older dump snapshot pre-dates this benchmark; wait for a newer dump.
+            continue
+        to_update.append(str(r["benchmark_id"]))
 
     if to_update:
         now_iso = datetime.now(timezone.utc).isoformat()
