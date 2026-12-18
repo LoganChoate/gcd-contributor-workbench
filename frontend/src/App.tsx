@@ -3,6 +3,7 @@ import { apiClient } from "./api/client";
 import { AppShell, type AppRoute } from "./components/AppShell";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import type {
+  DumpStatusResponse,
   HealthResponse,
   IssueDraft,
   WorkbenchLaunchPayload,
@@ -31,6 +32,7 @@ export function App() {
     routeFromPathname(window.location.pathname),
   );
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [dumpStatus, setDumpStatus] = useState<DumpStatusResponse | null>(null);
   const [offlinePreview, setOfflinePreview] = useState(false);
   const [workbenchPayload, setWorkbenchPayload] =
     useState<WorkbenchLaunchPayload | null>(null);
@@ -40,8 +42,13 @@ export function App() {
       const res = await apiClient.getHealth();
       setHealth(res);
       setOfflinePreview(false);
+      apiClient
+        .getDumpStatus()
+        .then((status) => setDumpStatus(status))
+        .catch(() => {});
     } catch {
       setHealth(null);
+      setDumpStatus(null);
       setOfflinePreview(true);
     }
   }, []);
@@ -84,6 +91,7 @@ export function App() {
       activeRoute={route}
       onNavigate={navigate}
       health={health}
+      dumpStatus={dumpStatus}
       offlinePreview={offlinePreview}
       onRetryConnection={() => void checkHealth()}
     >

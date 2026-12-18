@@ -8,7 +8,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+import zipfile
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -54,6 +55,7 @@ from backend.api.main import (
     post_benchmark,
     preview_creators,
     reconcile_benchmarks_dump,
+    scan_dumps,
     sync_benchmark_email,
     sync_collection,
     update_saved_draft,
@@ -285,6 +287,7 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/health",
             "/api/dumps/ingest",
             "/api/dumps/status",
+            "/api/dumps/scan",
             "/api/audit/latest",
             "/api/audit/history",
             "/api/audit/targets",
@@ -1485,6 +1488,126 @@ class CreatorsPreviewAndBenchmarksTests(unittest.TestCase):
                     cfg.workbench_db_path, old_dump
                 )
                 self.assertIn(prec_entry.benchmark_id, new_rec.updated_benchmark_ids)
+
+
+class DumpWatcherAndFreshnessTests(unittest.TestCase):
+    def test_compute_dump_freshness(self) -> None:
+        from backend.core.dump_watcher import compute_dump_freshness
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dump = Path(tmpdir) / "2026-12-01.db"
+            dump.write_bytes(b"SQLite format 3\x00")
+
+            # Same month -> fresh
+            fresh = compute_dump_freshness(dump, today=date(2026, 12, 15))
+            self.assertFalse(fresh["update_due"])
+            self.assertEqual(fresh["dump_date"], "2026-12-01")
+            self.assertEqual(fresh["age_days"], 14)
+
+            # >= 30 days -> stale
+            day1 = compute_dump_freshness(dump, today=date(2027, 1, 1))
+            self.assertTrue(day1["update_due"])
+
+            # < 30 days but new month >= 2nd day -> update due
+            dump2 = Path(tmpdir) / "2026-12-20.db"
+            dump2.write_bytes(b"SQLite format 3\x00")
+            new_month_day2 = compute_dump_freshness(dump2, today=date(2027, 1, 2))
+            self.assertTrue(new_month_day2["update_due"])
+            self.assertEqual(
+                new_month_day2["download_url"], "https://www.comics.org/download/"
+            )
+
+    def test_extract_sqlite_from_zip_safe_guards_and_extraction(self) -> None:
+        from backend.core.dump_watcher import extract_sqlite_from_zip_safe
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            target = base / "dumps"
+            target.mkdir()
+
+            # 1. Zip-slip traversal rejected
+            evil_zip = base / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("../evil.db", b"SQLite format 3\x00")
+            with self.assertRaises(ValueError):
+                extract_sqlite_from_zip_safe(evil_zip, target)
+
+            # 2. Non-SQLite fake .db rejected
+            fake_zip = base / "fake.zip"
+            with zipfile.ZipFile(fake_zip, "w") as zf:
+                zf.writestr("not_sqlite.db", b"NOT_A_SQLITE_FILE")
+            with self.assertRaises(ValueError):
+                extract_sqlite_from_zip_safe(fake_zip, target)
+
+            # 3. Valid zipped SQLite extracts to YYYY-MM-DD.db
+            sample_db = build_sample_gcd_sqlite(base / "source.db")
+            valid_zip = base / "gcd-2026-12-01.zip"
+            with zipfile.ZipFile(valid_zip, "w") as zf:
+                zf.write(sample_db, arcname="2026-12-01.db")
+
+            extracted = extract_sqlite_from_zip_safe(valid_zip, target)
+            self.assertIsNotNone(extracted)
+            assert extracted is not None
+            self.assertEqual(extracted.name, "2026-12-01.db")
+            self.assertTrue(extracted.is_file())
+
+            # Second run skips already-extracted dump
+            skipped = extract_sqlite_from_zip_safe(valid_zip, target)
+            self.assertIsNone(skipped)
+
+    def test_dumps_scan_and_status_auto_extract_and_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dumps_dir = base / "dumps"
+            uploads_dir = base / "uploads"
+            dumps_dir.mkdir()
+            uploads_dir.mkdir()
+
+            sample_db = build_sample_gcd_sqlite(base / "source.db")
+            zip_path = dumps_dir / "2026-12-01.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.write(sample_db, arcname="2026-12-01.db")
+
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=base / "gcd.db",
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=dumps_dir,
+                user_uploads_dir=uploads_dir,
+            )
+            test_app = create_app(cfg)
+
+            with patch.object(api_main, "app", test_app), patch(
+                "backend.api.main._trigger_background_dump_pipeline"
+            ):
+                sub = post_benchmark(
+                    BenchmarkCreateRequest(
+                        gcd_issue_id=10001,
+                        series_name="Cosmic Rangers",
+                        number="1",
+                        elapsed_seconds=30.0,
+                        approval_status="submitted",
+                    )
+                )
+
+                scan_res = scan_dumps()
+                self.assertTrue(scan_res["dump_loaded"])
+                self.assertEqual(scan_res["dump_filename"], "2026-12-01.db")
+                self.assertEqual(scan_res["dump_date"], "2026-12-01")
+                self.assertIn("update_due", scan_res)
+                self.assertEqual(
+                    scan_res["download_url"], "https://www.comics.org/download/"
+                )
+
+                status_res = dump_status()
+                self.assertTrue(status_res["dump_loaded"])
+                self.assertEqual(status_res["dump_date"], "2026-12-01")
+
+                refreshed = get_benchmarks()
+                row = next(
+                    e for e in refreshed.entries if e.benchmark_id == sub.benchmark_id
+                )
+                self.assertEqual(row.approval_status, "approved")
 
 
 if __name__ == "__main__":

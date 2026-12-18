@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
@@ -24,6 +25,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from backend.core.config import Settings, get_settings, resolve_safe_path
+from backend.core.dump_watcher import (
+    compute_dump_freshness,
+    scan_watch_dir_for_dumps,
+)
 from backend.core.errors import (
     BadRequestError,
     NotFoundError,
@@ -131,6 +136,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.add_middleware(SecurityHeadersMiddleware)
 
     application.state.settings = cfg
+    try:
+        scan_watch_dir_for_dumps(cfg.gcd_dump_watch_dir)
+    except Exception:
+        pass
     initial_dump = cfg.resolve_effective_dump_path()
     dump_exists = initial_dump.is_file()
     application.state.dump_job_state = {
@@ -352,13 +361,95 @@ async def ingest_dump(
     }
 
 
-@app.get("/api/dumps/status")
-def dump_status() -> dict[str, Any]:
-    """Return current dump metadata, schema compatibility report, and background job progress."""
-    cfg = _active_settings()
+def _run_full_dump_pipeline(dump_path: Path, workbench_db_path: Path) -> None:
+    job_state = app.state.dump_job_state
+    job_state["job_status"] = "ingesting"
+    job_state["progress_pct"] = 20
+    job_state["message"] = f"Building FTS5 sidecar for {dump_path.name}..."
+    job_state["last_error"] = None
+    job_state["last_updated"] = datetime.now(timezone.utc).isoformat()
+    try:
+        build_fts = _load_symbol("backend.gcd_db", "build_fts_sidecar")
+        build_fts(dump_path, workbench_db_path)
+        job_state["fts_ready"] = True
+        job_state["job_status"] = "auditing"
+        job_state["progress_pct"] = 60
+        job_state["message"] = "Running completeness & gap audit..."
+        run_audit = _load_symbol("backend.auditor", "run_audit_snapshot")
+        run_audit(dump_path, workbench_db_path)
+        try:
+            reconcile_fn = _load_symbol(
+                "backend.benchmarks", "reconcile_benchmarks_with_dump"
+            )
+            reconcile_fn(workbench_db_path, dump_path)
+        except Exception:
+            pass
+        job_state["job_status"] = "completed"
+        job_state["progress_pct"] = 100
+        job_state["message"] = f"Auto-ingested {dump_path.name} and updated analytics."
+    except Exception as exc:  # pragma: no cover - defensive background guard
+        job_state["job_status"] = "failed"
+        job_state["progress_pct"] = 0
+        job_state["last_error"] = type(exc).__name__
+        job_state["message"] = f"Auto-ingest failed ({type(exc).__name__})."
+    finally:
+        job_state["last_updated"] = datetime.now(timezone.utc).isoformat()
+
+
+def _trigger_background_dump_pipeline(
+    dump_path: Path, workbench_db_path: Path
+) -> None:
+    job_state = app.state.dump_job_state
+    if job_state.get("job_status") in {"ingesting", "auditing", "running"}:
+        return
+    job_state["job_status"] = "running"
+    worker = threading.Thread(
+        target=_run_full_dump_pipeline,
+        args=(dump_path, workbench_db_path),
+        daemon=True,
+    )
+    worker.start()
+
+
+def _build_dump_status_payload(
+    cfg: Settings, *, force_reconcile: bool = False
+) -> dict[str, Any]:
     dump_path = _active_dump_path(cfg)
     job_state = app.state.dump_job_state
+
+    scan_warnings: list[str] = []
+    try:
+        scan_res = scan_watch_dir_for_dumps(
+            cfg.gcd_dump_watch_dir,
+            current_dump_path=dump_path if dump_path.is_file() else None,
+        )
+        scan_warnings = list(scan_res.get("warnings", []))
+        newest_db = scan_res.get("newest_db")
+        if scan_res.get("changed") and isinstance(newest_db, Path) and newest_db.is_file():
+            dump_path = newest_db
+            job_state["active_dump_path"] = str(dump_path)
+            job_state["last_updated"] = datetime.now(timezone.utc).isoformat()
+            try:
+                reconcile_fn = _load_symbol(
+                    "backend.benchmarks", "reconcile_benchmarks_with_dump"
+                )
+                reconcile_fn(cfg.workbench_db_path, dump_path)
+            except Exception:
+                pass
+            _trigger_background_dump_pipeline(dump_path, cfg.workbench_db_path)
+        elif force_reconcile and dump_path.is_file():
+            try:
+                reconcile_fn = _load_symbol(
+                    "backend.benchmarks", "reconcile_benchmarks_with_dump"
+                )
+                reconcile_fn(cfg.workbench_db_path, dump_path)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     dump_loaded = dump_path.is_file()
+    freshness = compute_dump_freshness(dump_path if dump_loaded else None)
 
     schema_report: Any = None
     warnings: list[str] = list(job_state.get("schema_warnings", []))
@@ -369,6 +460,7 @@ def dump_status() -> dict[str, Any]:
             warnings = _extract_schema_warnings(schema_report)
         except ServiceUnavailableError:
             schema_report = {"available": False}
+    warnings = [*warnings, *scan_warnings]
 
     return {
         "dump_loaded": dump_loaded,
@@ -387,7 +479,20 @@ def dump_status() -> dict[str, Any]:
         "last_updated": job_state.get("last_updated"),
         "last_error": job_state.get("last_error"),
         "schema_report": schema_report,
+        **freshness,
     }
+
+
+@app.get("/api/dumps/status")
+def dump_status() -> dict[str, Any]:
+    """Return current dump metadata, schema compatibility report, and background job progress."""
+    return _build_dump_status_payload(_active_settings(), force_reconcile=False)
+
+
+@app.post("/api/dumps/scan")
+def scan_dumps() -> dict[str, Any]:
+    """Scan watch directory for new .zip/.db dumps, auto-extract, and reconcile."""
+    return _build_dump_status_payload(_active_settings(), force_reconcile=True)
 
 
 # ---------------------------------------------------------------------------

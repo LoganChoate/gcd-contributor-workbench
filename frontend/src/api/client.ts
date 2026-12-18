@@ -165,6 +165,12 @@ export const apiClient = {
     return requestJson<DumpStatusResponse>("/dumps/status");
   },
 
+  scanDumpsWatchDir(): Promise<DumpStatusResponse> {
+    return requestJson<DumpStatusResponse>("/dumps/scan", {
+      method: "POST",
+    });
+  },
+
   getAuditLatest(): Promise<AuditSnapshotSummary> {
     return requestJson<AuditSnapshotSummary>("/audit/latest");
   },

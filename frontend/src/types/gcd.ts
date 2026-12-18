@@ -70,6 +70,11 @@ export interface DumpStatusResponse {
   message: string;
   schema_warnings: string[];
   last_updated?: string | null;
+  dump_date?: string | null;
+  age_days?: number | null;
+  update_due?: boolean;
+  download_url?: string;
+  freshness_message?: string;
 }
 
 export interface AuditTargetsQuery {

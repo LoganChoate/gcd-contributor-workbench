@@ -28,6 +28,11 @@ export const SAMPLE_DUMP_STATUS: DumpStatusResponse = {
   message: "Offline preview dataset active (backend unreachable or not started).",
   schema_warnings: [],
   last_updated: "2026-12-01T08:00:00Z",
+  dump_date: "2026-12-01",
+  age_days: 16,
+  update_due: false,
+  download_url: "https://www.comics.org/download/",
+  freshness_message: "Preview dump is current (2026-12-01).",
 };
 
 export const SAMPLE_HISTORY: AuditSnapshotHistoryPoint[] = [

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { HealthResponse } from "../types/gcd";
+import type { DumpStatusResponse, HealthResponse } from "../types/gcd";
 
 export type AppRoute = "dashboard" | "collection" | "workbench" | "capture";
 
@@ -7,6 +7,7 @@ interface AppShellProps {
   activeRoute: AppRoute;
   onNavigate: (route: AppRoute) => void;
   health: HealthResponse | null;
+  dumpStatus?: DumpStatusResponse | null;
   offlinePreview: boolean;
   statusBanner?: string | null;
   onRetryConnection?: () => void;
@@ -24,6 +25,7 @@ export function AppShell({
   activeRoute,
   onNavigate,
   health,
+  dumpStatus,
   offlinePreview,
   statusBanner,
   onRetryConnection,
@@ -80,10 +82,30 @@ export function AppShell({
                 Offline Preview
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                {health?.gcd_dump_loaded ? "Dump Loaded" : "API Connected"}
-              </span>
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
+                  <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                  {health?.gcd_dump_loaded
+                    ? dumpStatus?.dump_date
+                      ? `Dump Loaded · ${dumpStatus.dump_date}`
+                      : "Dump Loaded"
+                    : "API Connected"}
+                </span>
+                {dumpStatus?.update_due && (
+                  <a
+                    href={
+                      dumpStatus.download_url ||
+                      "https://www.comics.org/download/"
+                    }
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Save the official .zip into data/dumps/ — the Workbench auto-unzips, rebuilds FTS5, refreshes Analytics, and reconciles Benchmarks automatically."
+                    className="inline-flex items-center gap-1 rounded-full border border-amber-400 bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-300"
+                  >
+                    Dump Update Due ↗
+                  </a>
+                )}
+              </>
             )}
           </div>
         </div>
