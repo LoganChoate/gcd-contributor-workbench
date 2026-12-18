@@ -259,3 +259,47 @@ export interface DumpReconcileResult {
   updated_benchmark_ids: string[];
   message: string;
 }
+
+export type HarvesterSource = "ndl_japan" | "bnf_france";
+
+export interface HarvestedComicRecord {
+  source: HarvesterSource;
+  source_record_id: string;
+  source_url: string;
+  country_code: string;
+  language_code: string;
+  title: string;
+  title_transcription: string;
+  series_title: string;
+  volume_or_number: string;
+  publisher: string;
+  publication_date: string;
+  isbn: string;
+  page_count?: number | null;
+  creators: string[];
+  in_gcd: boolean;
+  matched_gcd_issue_id?: number | null;
+  match_method: "isbn" | "none";
+}
+
+export interface HarvestRequest {
+  source: HarvesterSource;
+  year: number;
+  month?: number | null;
+  limit: number;
+}
+
+export interface HarvestRunResult {
+  source: HarvesterSource;
+  source_label: string;
+  query_description: string;
+  total_available_at_source: number;
+  fetched_count: number;
+  already_in_gcd_count: number;
+  missing_from_gcd_count: number;
+  missing_pct: number;
+  gcd_dump_loaded: boolean;
+  harvested_at: string;
+  warnings: string[];
+  records: HarvestedComicRecord[];
+}

@@ -24,6 +24,9 @@ import type {
   GcdEmailSyncRequest,
   GcdEmailSyncResult,
   GcdSearchResult,
+  HarvestedComicRecord,
+  HarvestRequest,
+  HarvestRunResult,
   HealthResponse,
   ImpactTarget,
   IssueDraft,
@@ -523,6 +526,21 @@ export const apiClient = {
   reconcileBenchmarksWithDump(): Promise<DumpReconcileResult> {
     return requestJson<DumpReconcileResult>("/benchmarks/reconcile-dump", {
       method: "POST",
+    });
+  },
+
+  runHarvester(payload: HarvestRequest): Promise<HarvestRunResult> {
+    return requestJson<HarvestRunResult>("/harvesters/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 35000,
+    });
+  },
+
+  harvestedToDraft(record: HarvestedComicRecord): Promise<IssueDraft> {
+    return requestJson<IssueDraft>("/harvesters/to-draft", {
+      method: "POST",
+      body: JSON.stringify(record),
     });
   },
 };

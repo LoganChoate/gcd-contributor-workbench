@@ -1,0 +1,87 @@
+"""Shared HTTP fetching, XXE XML safety checks, and ISBN helpers for harvesters."""
+
+from __future__ import annotations
+
+import re
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from typing import Callable
+
+USER_AGENT = "GCD-Contributor-Workbench/0.1"
+DEFAULT_HTTP_TIMEOUT_SECONDS = 25.0
+MAX_FEED_BYTES = 10 * 1024 * 1024  # 10 MiB safety bound
+
+_DTD_OR_ENTITY_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_ISBN_HYPHEN_RE = re.compile(r"[\s-]+")
+
+
+class HarvesterError(Exception):
+    """Base error for national legal-deposit catalog harvesting and parsing."""
+
+    def __init__(self, message: str, *, code: str = "HARVESTER_ERROR") -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def normalize_isbn_digits(raw: str) -> str:
+    """Normalize an ISBN-10 or ISBN-13 string to uppercase digits/X only."""
+    cleaned = _ISBN_HYPHEN_RE.sub("", (raw or "").strip()).upper()
+    cleaned = re.sub(r"^ISBN[:\s]*", "", cleaned)
+    if len(cleaned) == 13 and cleaned.isdigit() and cleaned.startswith(("978", "979")):
+        return cleaned
+    if len(cleaned) == 10 and re.fullmatch(r"\d{9}[\dX]", cleaned):
+        return cleaned
+    return ""
+
+
+def fetch_and_parse_xml(
+    url: str,
+    *,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    urlopen_fn: Callable[..., object] | None = None,
+) -> ET.Element:
+    """Fetch an HTTPS XML feed safely, reject DTD/ENTITY (XXE), and parse XML root."""
+    if not url.startswith("https://"):
+        raise HarvesterError("Only HTTPS harvester endpoints are allowed.", code="HARVESTER_URL_ERROR")
+
+    opener = urlopen_fn or urllib.request.urlopen
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/xml, text/xml"})
+
+    try:
+        with opener(req, timeout=timeout) as resp:  # type: ignore[call-overload]
+            raw_bytes = resp.read(MAX_FEED_BYTES + 1)
+    except HarvesterError:
+        raise
+    except urllib.error.HTTPError as exc:
+        raise HarvesterError(
+            f"Upstream catalog returned HTTP {exc.code}.",
+            code="HARVESTER_NETWORK_ERROR",
+        ) from exc
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise HarvesterError(
+            f"Network error contacting upstream catalog: {exc}",
+            code="HARVESTER_NETWORK_ERROR",
+        ) from exc
+
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        raise HarvesterError("Upstream catalog returned non-binary payload.", code="HARVESTER_PARSE_ERROR")
+    if len(raw_bytes) > MAX_FEED_BYTES:
+        raise HarvesterError("Upstream catalog XML response exceeded 10 MiB limit.", code="HARVESTER_PARSE_ERROR")
+
+    try:
+        xml_text = bytes(raw_bytes).decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HarvesterError(f"Invalid UTF-8 XML payload: {exc}", code="HARVESTER_PARSE_ERROR") from exc
+
+    if _DTD_OR_ENTITY_RE.search(xml_text):
+        raise HarvesterError(
+            "XML DTD/DOCTYPE and ENTITY declarations are rejected for security.",
+            code="HARVESTER_PARSE_ERROR",
+        )
+
+    try:
+        return ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise HarvesterError(f"Malformed XML payload from catalog: {exc}", code="HARVESTER_PARSE_ERROR") from exc

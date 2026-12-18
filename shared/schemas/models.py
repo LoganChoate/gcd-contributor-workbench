@@ -769,3 +769,53 @@ class DumpReconcileResult(BaseModel):
     reconciled_approved_count: int = Field(default=0, ge=0)
     updated_benchmark_ids: list[str] = Field(default_factory=list)
     message: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: National Legal-Deposit Harvesters (NDL Japan & BnF France SRU)
+# ---------------------------------------------------------------------------
+
+
+HarvesterSource = Literal["ndl_japan", "bnf_france"]
+
+
+class HarvestedComicRecord(BaseModel):
+    source: HarvesterSource
+    source_record_id: str
+    source_url: str = ""
+    country_code: str = ""
+    language_code: str = ""
+    title: str
+    title_transcription: str = ""
+    series_title: str = ""
+    volume_or_number: str = ""
+    publisher: str = ""
+    publication_date: str = ""
+    isbn: str = ""
+    page_count: float | None = None
+    creators: list[str] = Field(default_factory=list)
+    in_gcd: bool = False
+    matched_gcd_issue_id: int | None = None
+    match_method: Literal["isbn", "none"] = "none"
+
+
+class HarvestRequest(BaseModel):
+    source: HarvesterSource
+    year: int = Field(default=2025, ge=1950, le=2030)
+    month: int | None = Field(default=11, ge=1, le=12)
+    limit: int = Field(default=25, ge=1, le=100)
+
+
+class HarvestRunResult(BaseModel):
+    source: HarvesterSource
+    source_label: str
+    query_description: str
+    total_available_at_source: int = Field(default=0, ge=0)
+    fetched_count: int = Field(default=0, ge=0)
+    already_in_gcd_count: int = Field(default=0, ge=0)
+    missing_from_gcd_count: int = Field(default=0, ge=0)
+    missing_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    gcd_dump_loaded: bool = False
+    harvested_at: datetime
+    warnings: list[str] = Field(default_factory=list)
+    records: list[HarvestedComicRecord] = Field(default_factory=list)

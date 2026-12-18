@@ -25,6 +25,9 @@ import type {
   EffortTier,
   ForumVerificationRequest,
   GapCategory,
+  HarvestedComicRecord,
+  HarvesterSource,
+  HarvestRunResult,
   ImpactTarget,
   IssueDraft,
   PriorityMode,
@@ -131,6 +134,61 @@ export function DashboardView({
 
   // Opening workbench loading state
   const [openingIssueId, setOpeningIssueId] = useState<number | null>(null);
+
+  // Global Legal-Deposit Harvesters (Phase 2)
+  const [harvestSource, setHarvestSource] =
+    useState<HarvesterSource>("ndl_japan");
+  const [harvestYear, setHarvestYear] = useState<number>(2025);
+  const [harvestMonth, setHarvestMonth] = useState<number>(11);
+  const [harvestLimit, setHarvestLimit] = useState<number>(25);
+  const [harvestRunning, setHarvestRunning] = useState(false);
+  const [harvestError, setHarvestError] = useState<string | null>(null);
+  const [harvestResult, setHarvestResult] = useState<HarvestRunResult | null>(
+    null,
+  );
+  const [harvestMissingOnly, setHarvestMissingOnly] = useState(true);
+  const [openingHarvestId, setOpeningHarvestId] = useState<string | null>(null);
+
+  const handleRunHarvester = async () => {
+    setHarvestRunning(true);
+    setHarvestError(null);
+    try {
+      const res = await apiClient.runHarvester({
+        source: harvestSource,
+        year: harvestYear,
+        month: harvestSource === "ndl_japan" ? harvestMonth : null,
+        limit: harvestLimit,
+      });
+      setHarvestResult(res);
+    } catch (err) {
+      setHarvestError(
+        err instanceof Error
+          ? err.message
+          : "Harvester request failed. Check network or backend status.",
+      );
+    } finally {
+      setHarvestRunning(false);
+    }
+  };
+
+  const handleOpenHarvestedDraft = async (record: HarvestedComicRecord) => {
+    setOpeningHarvestId(record.source_record_id);
+    try {
+      const draft = await apiClient.harvestedToDraft(record);
+      onOpenWorkbench(
+        draft,
+        `${record.series_title || record.title} (${record.source === "ndl_japan" ? "NDL Japan" : "BnF France"})`,
+      );
+    } catch (err) {
+      setHarvestError(
+        err instanceof Error
+          ? err.message
+          : "Failed to build draft from harvested record.",
+      );
+    } finally {
+      setOpeningHarvestId(null);
+    }
+  };
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
@@ -1191,6 +1249,292 @@ export function DashboardView({
                 </div>
               );
             })}
+          </div>
+        )}
+      </section>
+
+      {/* Global Legal-Deposit Harvesters (Phase 2 — $0 Open Library Feeds) */}
+      <section
+        aria-label="Global Legal-Deposit Harvesters"
+        className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4"
+      >
+        <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              Global Legal-Deposit Harvesters ($0 Open Library Feeds)
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Bibliographic metadata from open national legal-deposit catalogs (CC0 / Public Domain); always verify with physical copy in hand before submitting to comics.org.
+            </p>
+          </div>
+
+          <div
+            className="inline-flex rounded-lg bg-slate-100 p-1"
+            role="group"
+            aria-label="Harvester source"
+          >
+            <button
+              type="button"
+              onClick={() => setHarvestSource("ndl_japan")}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                harvestSource === "ndl_japan"
+                  ? "bg-slate-900 text-amber-300 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              NDL Japan (Manga — NDC 726.1, CC0)
+            </button>
+            <button
+              type="button"
+              onClick={() => setHarvestSource("bnf_france")}
+              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+                harvestSource === "bnf_france"
+                  ? "bg-slate-900 text-amber-300 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              BnF France (Bandes Dessinées — Dépôt Légal SRU)
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label
+              htmlFor="harvest-year"
+              className="block text-[11px] font-semibold text-slate-600"
+            >
+              Year
+            </label>
+            <input
+              id="harvest-year"
+              type="number"
+              min={1950}
+              max={2030}
+              value={harvestYear}
+              onChange={(e) =>
+                setHarvestYear(Number.parseInt(e.target.value, 10) || 2025)
+              }
+              className="mt-1 w-24 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-900"
+            />
+          </div>
+
+          {harvestSource === "ndl_japan" && (
+            <div>
+              <label
+                htmlFor="harvest-month"
+                className="block text-[11px] font-semibold text-slate-600"
+              >
+                Month
+              </label>
+              <select
+                id="harvest-month"
+                value={harvestMonth}
+                onChange={(e) =>
+                  setHarvestMonth(Number.parseInt(e.target.value, 10))
+                }
+                className="mt-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+              >
+                {Array.from({ length: 12 }, (_, idx) => idx + 1).map((m) => (
+                  <option key={m} value={m}>
+                    Month {m}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div>
+            <label
+              htmlFor="harvest-limit"
+              className="block text-[11px] font-semibold text-slate-600"
+            >
+              Sample
+            </label>
+            <select
+              id="harvest-limit"
+              value={harvestLimit}
+              onChange={(e) =>
+                setHarvestLimit(Number.parseInt(e.target.value, 10))
+              }
+              className="mt-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+            >
+              <option value={25}>25 records</option>
+              <option value={50}>50 records</option>
+            </select>
+          </div>
+
+          <button
+            type="button"
+            disabled={harvestRunning}
+            onClick={() => void handleRunHarvester()}
+            className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            {harvestRunning ? "Harvesting..." : "Run Live Harvest"}
+          </button>
+        </div>
+
+        {harvestError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800"
+          >
+            {harvestError}
+          </div>
+        )}
+
+        {harvestResult && (
+          <div className="space-y-3 border-t border-slate-200 pt-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <div className="text-[11px] text-slate-500">
+                  Total at National Library
+                </div>
+                <div className="mt-0.5 text-lg font-bold text-slate-900 tabular-nums">
+                  {harvestResult.total_available_at_source.toLocaleString()}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <div className="text-[11px] text-slate-500">Sample Checked</div>
+                <div className="mt-0.5 text-lg font-bold text-slate-900 tabular-nums">
+                  {harvestResult.fetched_count.toLocaleString()}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <div className="text-[11px] text-slate-500">In GCD</div>
+                <div className="mt-0.5 text-lg font-bold text-emerald-700 tabular-nums">
+                  {harvestResult.already_in_gcd_count.toLocaleString()}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <div className="text-[11px] text-slate-500">
+                  Missing from GCD
+                </div>
+                <div className="mt-0.5 text-lg font-bold text-amber-700 tabular-nums">
+                  {harvestResult.missing_from_gcd_count.toLocaleString()} (
+                  {harvestResult.missing_pct.toFixed(1)}%)
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-slate-500">
+                {harvestResult.query_description}
+              </div>
+              <div className="inline-flex rounded-lg bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setHarvestMissingOnly(true)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-semibold ${
+                    harvestMissingOnly
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600"
+                  }`}
+                >
+                  Missing from GCD only
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHarvestMissingOnly(false)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-semibold ${
+                    !harvestMissingOnly
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600"
+                  }`}
+                >
+                  All ({harvestResult.records.length})
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-200">
+              <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2">Title</th>
+                    <th className="px-3 py-2">Publisher</th>
+                    <th className="px-3 py-2">Date</th>
+                    <th className="px-3 py-2">ISBN</th>
+                    <th className="px-3 py-2">Pages</th>
+                    <th className="px-3 py-2">Creators</th>
+                    <th className="px-3 py-2">GCD Status</th>
+                    <th className="px-3 py-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {harvestResult.records
+                    .filter((r) => (harvestMissingOnly ? !r.in_gcd : true))
+                    .map((rec) => (
+                      <tr key={rec.source_record_id} className="hover:bg-slate-50">
+                        <td className="px-3 py-2 font-medium text-slate-900">
+                          <div>{rec.title}</div>
+                          {rec.title_transcription && (
+                            <div className="text-[11px] font-normal text-slate-500">
+                              {rec.title_transcription}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-slate-700">
+                          {rec.publisher || "—"}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600 tabular-nums">
+                          {rec.publication_date || "—"}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px] text-slate-700">
+                          {rec.isbn || "—"}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600 tabular-nums">
+                          {rec.page_count ?? "—"}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">
+                          {rec.creators.length > 0
+                            ? rec.creators.join("; ")
+                            : "—"}
+                        </td>
+                        <td className="px-3 py-2">
+                          {rec.in_gcd ? (
+                            <span className="inline-flex rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                              In GCD #{rec.matched_gcd_issue_id}
+                            </span>
+                          ) : (
+                            <span className="inline-flex rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                              Missing
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            {rec.source_url && (
+                              <a
+                                href={rec.source_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-semibold text-amber-700 hover:underline"
+                              >
+                                {rec.source === "ndl_japan" ? "NDL ↗" : "BnF ↗"}
+                              </a>
+                            )}
+                            <button
+                              type="button"
+                              disabled={
+                                openingHarvestId === rec.source_record_id
+                              }
+                              onClick={() =>
+                                void handleOpenHarvestedDraft(rec)
+                              }
+                              className="rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              {openingHarvestId === rec.source_record_id
+                                ? "Opening..."
+                                : "Open Draft"}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </section>

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -46,6 +47,7 @@ from backend.api.main import (
     get_collections,
     get_drafts,
     get_saved_draft,
+    harvested_to_draft,
     health,
     import_collection,
     import_structured,
@@ -55,6 +57,7 @@ from backend.api.main import (
     post_benchmark,
     preview_creators,
     reconcile_benchmarks_dump,
+    run_legal_deposit_harvester,
     scan_dumps,
     sync_benchmark_email,
     sync_collection,
@@ -93,6 +96,9 @@ from shared.schemas.models import (
     ExtractorProvider,
     ExtractorStatus,
     GcdEmailSyncRequest,
+    HarvestedComicRecord,
+    HarvestRequest,
+    HarvestRunResult,
     IssueDraft,
     MatchStatus,
     MatchTier,
@@ -309,6 +315,8 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/benchmarks/{benchmark_id}",
             "/api/benchmarks/sync/email",
             "/api/benchmarks/reconcile-dump",
+            "/api/harvesters/run",
+            "/api/harvesters/to-draft",
             "/api/collections/import",
             "/api/collections",
             "/api/collections/{collection_id}",
@@ -1608,6 +1616,139 @@ class DumpWatcherAndFreshnessTests(unittest.TestCase):
                     e for e in refreshed.entries if e.benchmark_id == sub.benchmark_id
                 )
                 self.assertEqual(row.approval_status, "approved")
+
+
+class HarvestersApiTests(unittest.TestCase):
+    def test_harvesters_run_and_to_draft_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dump_path,
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+            )
+            test_app = create_app(cfg)
+
+            sample_record = HarvestedComicRecord(
+                source="ndl_japan",
+                source_record_id="ndl-1",
+                source_url="https://ndlsearch.ndl.go.jp/books/1",
+                country_code="jp",
+                language_code="ja",
+                title="テスト漫画",
+                series_title="テスト漫画",
+                volume_or_number="1",
+                publisher="集英社",
+                publication_date="2025-11",
+                isbn="9784088800001",
+                in_gcd=False,
+            )
+            sample_result = HarvestRunResult(
+                source="ndl_japan",
+                source_label="NDL Japan (NDC 726.1)",
+                query_description="2025-11",
+                total_available_at_source=1288,
+                fetched_count=1,
+                already_in_gcd_count=0,
+                missing_from_gcd_count=1,
+                missing_pct=100.0,
+                gcd_dump_loaded=True,
+                harvested_at=datetime.now(timezone.utc),
+                records=[sample_record],
+            )
+            captured: dict[str, Any] = {}
+
+            def fake_run(
+                req: HarvestRequest, *, dump_path: Path | None = None
+            ) -> HarvestRunResult:
+                captured["req"] = req
+                captured["dump_path"] = dump_path
+                return sample_result
+
+            def fake_to_draft(rec: HarvestedComicRecord) -> IssueDraft:
+                return IssueDraft(
+                    series_name=rec.series_title,
+                    number=rec.volume_or_number,
+                    publisher_name=rec.publisher,
+                    isbn=rec.isbn,
+                )
+
+            with patch.object(api_main, "app", test_app):
+                with patch("backend.api.main._load_symbol", return_value=fake_run):
+                    res = run_legal_deposit_harvester(
+                        HarvestRequest(
+                            source="ndl_japan",
+                            year=2025,
+                            month=11,
+                            limit=25,
+                        )
+                    )
+                    self.assertEqual(res.total_available_at_source, 1288)
+                    self.assertEqual(res.missing_from_gcd_count, 1)
+                    self.assertEqual(captured["dump_path"], dump_path)
+
+                with patch("backend.api.main._load_symbol", return_value=fake_to_draft):
+                    draft = harvested_to_draft(sample_record)
+                    self.assertEqual(draft.series_name, "テスト漫画")
+                    self.assertEqual(draft.isbn, "9784088800001")
+
+                # Network failure -> 503 HARVESTER_UNAVAILABLE
+                def raise_url_err(*_a: Any, **_kw: Any) -> Any:
+                    raise urllib.error.URLError("timeout")
+
+                with patch("backend.api.main._load_symbol", return_value=raise_url_err):
+                    with self.assertRaises(ServiceUnavailableError) as net_ctx:
+                        run_legal_deposit_harvester(
+                            HarvestRequest(source="bnf_france")
+                        )
+                    self.assertEqual(net_ctx.exception.code, "HARVESTER_UNAVAILABLE")
+
+                # Parse failure -> 400 HARVESTER_PARSE_ERROR
+                def raise_parse_err(*_a: Any, **_kw: Any) -> Any:
+                    raise ValueError("Bad XML")
+
+                with patch("backend.api.main._load_symbol", return_value=raise_parse_err):
+                    with self.assertRaises(BadRequestError) as parse_ctx:
+                        run_legal_deposit_harvester(
+                            HarvestRequest(source="bnf_france")
+                        )
+                    self.assertEqual(parse_ctx.exception.code, "HARVESTER_PARSE_ERROR")
+
+                # Real HarvesterError domain exception mapping (503 network vs 400 parse)
+                from backend.harvesters._common import HarvesterError
+
+                def raise_harvester_net(*_a: Any, **_kw: Any) -> Any:
+                    raise HarvesterError(
+                        "Remote catalog unreachable",
+                        code="HARVESTER_NETWORK_ERROR",
+                    )
+
+                def raise_harvester_parse(*_a: Any, **_kw: Any) -> Any:
+                    raise HarvesterError(
+                        "XXE rejected",
+                        code="HARVESTER_PARSE_ERROR",
+                    )
+
+                with patch(
+                    "backend.api.main._load_symbol", return_value=raise_harvester_net
+                ):
+                    with self.assertRaises(ServiceUnavailableError) as h_net_ctx:
+                        run_legal_deposit_harvester(
+                            HarvestRequest(source="ndl_japan")
+                        )
+                    self.assertEqual(h_net_ctx.exception.code, "HARVESTER_UNAVAILABLE")
+
+                with patch(
+                    "backend.api.main._load_symbol", return_value=raise_harvester_parse
+                ):
+                    with self.assertRaises(BadRequestError) as h_parse_ctx:
+                        run_legal_deposit_harvester(
+                            HarvestRequest(source="ndl_japan")
+                        )
+                    self.assertEqual(h_parse_ctx.exception.code, "HARVESTER_PARSE_ERROR")
 
 
 if __name__ == "__main__":

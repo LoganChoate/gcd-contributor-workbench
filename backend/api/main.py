@@ -6,6 +6,8 @@ import importlib
 import inspect
 import os
 import threading
+import urllib.error
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
@@ -59,6 +61,9 @@ from shared.schemas.models import (
     GcdEmailSyncRequest,
     GcdEmailSyncResult,
     GcdSearchResult,
+    HarvestedComicRecord,
+    HarvestRequest,
+    HarvestRunResult,
     ImpactTarget,
     IssueDraft,
     SavedDraftSummary,
@@ -1271,3 +1276,50 @@ def reconcile_benchmarks_dump() -> DumpReconcileResult:
         "backend.benchmarks", "reconcile_benchmarks_with_dump"
     )
     return reconcile_fn(cfg.workbench_db_path, dump_path)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: National Legal-Deposit Harvesters
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/harvesters/run", response_model=HarvestRunResult)
+def run_legal_deposit_harvester(payload: HarvestRequest) -> HarvestRunResult:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    run_fn = _load_symbol("backend.harvesters", "run_harvester")
+    try:
+        return run_fn(
+            payload,
+            dump_path=dump_path if dump_path.is_file() else None,
+        )
+    except WorkbenchError:
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise ServiceUnavailableError(
+            "External legal-deposit catalog is temporarily unreachable.",
+            code="HARVESTER_UNAVAILABLE",
+        ) from exc
+    except (ET.ParseError, ValueError) as exc:
+        raise BadRequestError(
+            "Invalid response received from legal-deposit catalog.",
+            code="HARVESTER_PARSE_ERROR",
+        ) from exc
+    except Exception as exc:
+        if type(exc).__name__ == "HarvesterError":
+            if getattr(exc, "code", "") == "HARVESTER_NETWORK_ERROR":
+                raise ServiceUnavailableError(
+                    "External legal-deposit catalog is temporarily unreachable.",
+                    code="HARVESTER_UNAVAILABLE",
+                ) from exc
+            raise BadRequestError(
+                "Invalid response received from legal-deposit catalog.",
+                code="HARVESTER_PARSE_ERROR",
+            ) from exc
+        raise
+
+
+@app.post("/api/harvesters/to-draft", response_model=IssueDraft)
+def harvested_to_draft(record: HarvestedComicRecord) -> IssueDraft:
+    to_draft_fn = _load_symbol("backend.harvesters", "harvested_record_to_issue_draft")
+    return to_draft_fn(record)

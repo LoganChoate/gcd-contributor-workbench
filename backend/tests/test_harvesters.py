@@ -1,0 +1,237 @@
+"""Unit tests for Phase 2 National Legal-Deposit Harvesters (NDL Japan & BnF France SRU)."""
+
+from __future__ import annotations
+
+import io
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from backend.harvesters import (
+    HarvesterError,
+    cross_match_harvested_with_gcd,
+    harvest_bnf_france,
+    harvest_ndl_japan,
+    harvested_record_to_issue_draft,
+    run_harvester,
+)
+from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
+from shared.schemas.models import HarvestRequest, StoryType
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: bytes) -> None:
+        self._buf = io.BytesIO(payload)
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+
+_SAMPLE_NDL_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+     xmlns:openSearch="http://a9.com/-/spec/opensearchrss/1.0/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/"
+     xmlns:dcterms="http://purl.org/dc/terms/"
+     xmlns:dcndl="http://ndl.go.jp/dcndl/terms/"
+     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <channel>
+    <title>NDL OpenSearch</title>
+    <openSearch:totalResults>1288</openSearch:totalResults>
+    <item>
+      <title>Sakura Quest 3</title>
+      <dc:title>Sakura Quest</dc:title>
+      <dcndl:titleTranscription>\xe3\x82\xb5\xe3\x82\xaf\xe3\x83\xa9 \xe3\x82\xaf\xe3\x82\xa8\xe3\x82\xb9\xe3\x83\x88</dcndl:titleTranscription>
+      <dcndl:seriesTitle>Sakura Comic Series</dcndl:seriesTitle>
+      <dcndl:volume>3</dcndl:volume>
+      <dc:publisher>Shueisha</dc:publisher>
+      <dc:creator>Hanako Sato</dc:creator>
+      <dc:creator>Kenji Mori</dc:creator>
+      <dcterms:issued>2025-11</dcterms:issued>
+      <dc:identifier xsi:type="dcndl:ISBN">978-4-08-881234-5</dc:identifier>
+      <link>https://ndlsearch.ndl.go.jp/books/R100000002-I00001</link>
+      <guid>R100000002-I00001</guid>
+    </item>
+    <item>
+      <dc:title>Missing From GCD Manga Vol. 1</dc:title>
+      <dc:publisher>Kodansha</dc:publisher>
+      <dc:creator>Aoi Tanaka</dc:creator>
+      <dcterms:issued>2025-11</dcterms:issued>
+      <description>NDC 726.1 ISBN 9784065301111 Tokyo</description>
+      <link>https://ndlsearch.ndl.go.jp/books/R100000002-I00002</link>
+    </item>
+  </channel>
+</rss>
+"""
+
+_SAMPLE_BNF_SRU_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<srw:searchRetrieveResponse xmlns:srw="http://www.loc.gov/zing/srw/">
+  <srw:version>1.2</srw:version>
+  <srw:numberOfRecords>5331</srw:numberOfRecords>
+  <srw:records>
+    <srw:record>
+      <srw:recordIdentifier>ark:/12148/cb47500001x</srw:recordIdentifier>
+      <srw:recordData>
+        <oai_dc:dc xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>Les Chroniques de Lune. Tome 2</dc:title>
+          <dc:creator>Claire Martin. Auteur du texte</dc:creator>
+          <dc:creator>Luc Moreau. Illustrateur</dc:creator>
+          <dc:publisher>Dargaud</dc:publisher>
+          <dc:date>2025</dc:date>
+          <dc:format>1 vol. (48 p.)</dc:format>
+          <dc:identifier>https://catalogue.bnf.fr/ark:/12148/cb47500001x</dc:identifier>
+          <dc:identifier>ISBN 978-2-205-20455-1</dc:identifier>
+        </oai_dc:dc>
+      </srw:recordData>
+    </srw:record>
+  </srw:records>
+</srw:searchRetrieveResponse>
+"""
+
+
+class HarvesterTests(unittest.TestCase):
+    def test_ndl_japan_opensearch_parsing_and_request_headers(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["ua"] = req.get_header("User-agent")
+            captured["timeout"] = timeout
+            return _FakeHttpResponse(_SAMPLE_NDL_XML)
+
+        total, records, qdesc = harvest_ndl_japan(
+            year=2025, month=11, limit=25, urlopen_fn=fake_urlopen
+        )
+        self.assertIn("dpid=iss-ndl-opac", str(captured["url"]))
+        self.assertIn("ndc=726.1", str(captured["url"]))
+        self.assertIn("from=2025-11-01", str(captured["url"]))
+        self.assertIn("until=2025-11-30", str(captured["url"]))
+        self.assertEqual(captured["ua"], "GCD-Contributor-Workbench/0.1")
+        self.assertIn("2025-11", qdesc)
+
+        self.assertEqual(total, 1288)
+        self.assertEqual(len(records), 2)
+        first = records[0]
+        self.assertEqual(first.source, "ndl_japan")
+        self.assertEqual(first.country_code, "jp")
+        self.assertEqual(first.language_code, "ja")
+        self.assertEqual(first.title, "Sakura Quest")
+        self.assertEqual(first.series_title, "Sakura Comic Series")
+        self.assertEqual(first.volume_or_number, "3")
+        self.assertEqual(first.publisher, "Shueisha")
+        self.assertEqual(first.creators, ["Hanako Sato", "Kenji Mori"])
+        self.assertEqual(first.isbn, "9784088812345")
+        self.assertEqual(first.source_record_id, "R100000002-I00001")
+        self.assertEqual(records[1].isbn, "9784065301111")
+
+    def test_bnf_france_sru_parsing_and_page_count(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_urlopen(req, timeout=0):
+            captured["url"] = req.full_url
+            captured["ua"] = req.get_header("User-agent")
+            return _FakeHttpResponse(_SAMPLE_BNF_SRU_XML)
+
+        total, records, _ = harvest_bnf_france(year=2025, limit=10, urlopen_fn=fake_urlopen)
+        self.assertIn("catalogue.bnf.fr/api/SRU", str(captured["url"]))
+        self.assertIn("bandes", str(captured["url"]))
+        self.assertEqual(captured["ua"], "GCD-Contributor-Workbench/0.1")
+
+        self.assertEqual(total, 5331)
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec.source, "bnf_france")
+        self.assertEqual(rec.country_code, "fr")
+        self.assertEqual(rec.language_code, "fr")
+        self.assertEqual(rec.source_record_id, "ark:/12148/cb47500001x")
+        self.assertEqual(
+            rec.source_url, "https://catalogue.bnf.fr/ark:/12148/cb47500001x"
+        )
+        self.assertEqual(rec.isbn, "9782205204551")
+        self.assertEqual(rec.page_count, 48.0)
+        self.assertEqual(rec.creators, ["Claire Martin", "Luc Moreau"])
+        self.assertEqual(rec.publisher, "Dargaud")
+
+    def test_xxe_doctype_and_entity_rejected(self) -> None:
+        xxe_payload = (
+            b'<?xml version="1.0"?>'
+            b'<!DOCTYPE foo [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>'
+            b"<rss><channel><item><title>&xxe;</title></item></channel></rss>"
+        )
+
+        def fake_xxe_open(req, timeout=0):
+            return _FakeHttpResponse(xxe_payload)
+
+        for fn in (
+            lambda: harvest_ndl_japan(urlopen_fn=fake_xxe_open),
+            lambda: harvest_bnf_france(urlopen_fn=fake_xxe_open),
+        ):
+            with self.assertRaises(HarvesterError) as ctx:
+                fn()
+            self.assertEqual(ctx.exception.code, "HARVESTER_PARSE_ERROR")
+            self.assertIn("DOCTYPE", ctx.exception.message)
+
+    def test_cross_match_with_gcd_and_draft_seeding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("ALTER TABLE gcd_issue ADD COLUMN valid_isbn TEXT DEFAULT ''")
+            conn.execute(
+                "UPDATE gcd_issue SET valid_isbn = '9784088812345' WHERE id = 10001"
+            )
+            conn.commit()
+            conn.close()
+
+            run_res = run_harvester(
+                HarvestRequest(source="ndl_japan", year=2025, month=11, limit=25),
+                dump_path=db_path,
+                urlopen_fn=lambda req, timeout=0: _FakeHttpResponse(_SAMPLE_NDL_XML),
+            )
+            self.assertTrue(run_res.gcd_dump_loaded)
+            self.assertEqual(run_res.total_available_at_source, 1288)
+            self.assertEqual(run_res.fetched_count, 2)
+            self.assertEqual(run_res.already_in_gcd_count, 1)
+            self.assertEqual(run_res.missing_from_gcd_count, 1)
+            self.assertEqual(run_res.missing_pct, 50.0)
+
+            in_gcd = run_res.records[0]
+            missing = run_res.records[1]
+            self.assertTrue(in_gcd.in_gcd)
+            self.assertEqual(in_gcd.matched_gcd_issue_id, 10001)
+            self.assertEqual(in_gcd.match_method, "isbn")
+            self.assertFalse(missing.in_gcd)
+            self.assertIsNone(missing.matched_gcd_issue_id)
+            self.assertEqual(missing.match_method, "none")
+
+            # Seed IssueDraft from BnF & NDL missing record
+            draft = harvested_record_to_issue_draft(missing)
+            self.assertEqual(draft.series_name, "Missing From GCD Manga Vol. 1")
+            self.assertEqual(draft.number, "1")
+            self.assertEqual(draft.publisher_name, "Kodansha")
+            self.assertEqual(draft.key_date, "2025-11-00")
+            self.assertEqual(draft.isbn, "9784065301111")
+            self.assertIn("physical comic in hand", draft.notes)
+            self.assertEqual(len(draft.sequences), 2)
+            self.assertEqual(draft.sequences[0].story_type, StoryType.COVER)
+            self.assertEqual(draft.sequences[1].story_type, StoryType.COMIC_STORY)
+            self.assertEqual(draft.sequences[1].script, "Aoi Tanaka")
+            self.assertEqual(draft.sequences[1].pencils, "Aoi Tanaka")
+
+            # Graceful no-dump cross match
+            no_dump_recs, loaded = cross_match_harvested_with_gcd(
+                run_res.records, tmp / "nonexistent.db"
+            )
+            self.assertFalse(loaded)
+            self.assertEqual(len(no_dump_recs), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
