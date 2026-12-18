@@ -656,12 +656,28 @@ class CreatorLinkPreviewResponse(BaseModel):
 
 
 BenchmarkApprovalStatus = Literal[
-    "draft", "submitted", "approved", "revision_requested"
+    "draft",
+    "exported",
+    "submitted",
+    "pending_review",
+    "under_review",
+    "revision_requested",
+    "approved",
+]
+
+BenchmarkStatusSource = Literal[
+    "auto_timer",
+    "auto_export",
+    "email_sync",
+    "dump_reconcile",
+    "gcd_api",
+    "manual",
 ]
 
 
 class BenchmarkCreateRequest(BaseModel):
     gcd_issue_id: int | None = None
+    changeset_id: int | None = None
     series_name: str = ""
     number: str = ""
     publisher_name: str = ""
@@ -672,18 +688,27 @@ class BenchmarkCreateRequest(BaseModel):
     validation_warnings: int = Field(default=0, ge=0)
     approval_status: BenchmarkApprovalStatus = "draft"
     changeset_url: str = ""
+    approver_name: str = ""
+    latest_editor_comment: str = ""
+    status_source: BenchmarkStatusSource = "manual"
     notes: str = ""
+    upsert_by_issue: bool = False
 
 
 class BenchmarkUpdateRequest(BaseModel):
     approval_status: BenchmarkApprovalStatus | None = None
+    changeset_id: int | None = None
     changeset_url: str | None = None
+    approver_name: str | None = None
+    latest_editor_comment: str | None = None
+    status_source: BenchmarkStatusSource | None = None
     notes: str | None = None
 
 
 class BenchmarkEntry(BaseModel):
     benchmark_id: str
     gcd_issue_id: int | None = None
+    changeset_id: int | None = None
     series_name: str = ""
     number: str = ""
     publisher_name: str = ""
@@ -694,12 +719,20 @@ class BenchmarkEntry(BaseModel):
     validation_warnings: int = Field(default=0, ge=0)
     approval_status: BenchmarkApprovalStatus = "draft"
     changeset_url: str = ""
+    approver_name: str = ""
+    latest_editor_comment: str = ""
+    status_source: BenchmarkStatusSource = "manual"
+    last_synced_at: datetime | None = None
     notes: str = ""
     created_at: datetime
 
 
 class BenchmarkSummary(BaseModel):
     total_logged: int = Field(default=0, ge=0)
+    draft_count: int = Field(default=0, ge=0)
+    exported_count: int = Field(default=0, ge=0)
+    pending_review_count: int = Field(default=0, ge=0)
+    under_review_count: int = Field(default=0, ge=0)
     approved_count: int = Field(default=0, ge=0)
     submitted_count: int = Field(default=0, ge=0)
     revision_requested_count: int = Field(default=0, ge=0)
@@ -707,3 +740,32 @@ class BenchmarkSummary(BaseModel):
     median_seconds_per_issue: float = Field(default=0.0, ge=0.0)
     first_pass_approval_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     entries: list[BenchmarkEntry] = Field(default_factory=list)
+
+
+class GcdEmailSyncRequest(BaseModel):
+    subject: str = ""
+    body: str = Field(..., min_length=1)
+    sender: str = ""
+    received_at: datetime | None = None
+
+
+class GcdEmailSyncResult(BaseModel):
+    matched: bool = False
+    created_new: bool = False
+    parsed_status: BenchmarkApprovalStatus | None = None
+    changeset_id: int | None = None
+    changeset_url: str = ""
+    approver_name: str = ""
+    series_name: str = ""
+    number: str = ""
+    variant_name: str = ""
+    editor_comment: str = ""
+    entry: BenchmarkEntry | None = None
+    message: str = ""
+
+
+class DumpReconcileResult(BaseModel):
+    checked_count: int = Field(default=0, ge=0)
+    reconciled_approved_count: int = Field(default=0, ge=0)
+    updated_benchmark_ids: list[str] = Field(default_factory=list)
+    message: str = ""

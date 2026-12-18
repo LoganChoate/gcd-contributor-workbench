@@ -12,6 +12,7 @@ import {
 import type {
   BenchmarkApprovalStatus,
   BenchmarkEntry,
+  BenchmarkStatusSource,
   BenchmarkSummary,
   CreatorLinkPreviewResponse,
   CreatorLookupEntry,
@@ -302,6 +303,7 @@ export function WorkbenchView({
   useEffect(() => {
     if (!initialPayload) return;
     setDraft(initialPayload.draft);
+    setElapsedSeconds(0);
     if (initialPayload.images) {
       setImages(initialPayload.images);
       setActiveImageIdx(0);
@@ -371,18 +373,64 @@ export function WorkbenchView({
 
   // Session Benchmark Timer & Log state
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [timerPaused, setTimerPaused] = useState(false);
   const [benchmarksOpen, setBenchmarksOpen] = useState(false);
   const [loggingBenchmark, setLoggingBenchmark] = useState(false);
   const [benchmarkSummary, setBenchmarkSummary] =
     useState<BenchmarkSummary | null>(null);
+  const [reconcilingDump, setReconcilingDump] = useState(false);
+  const [emailSyncOpen, setEmailSyncOpen] = useState(false);
+  const [emailSubject, setEmailSubject] = useState("");
+  const [emailBody, setEmailBody] = useState("");
+  const [syncingEmail, setSyncingEmail] = useState(false);
 
+  const lastActivityRef = useRef<number>(Date.now());
   const tsvIssueInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    const markActive = () => {
+      lastActivityRef.current = Date.now();
+      if (
+        typeof document === "undefined" ||
+        document.visibilityState !== "hidden"
+      ) {
+        setTimerPaused(false);
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        setTimerPaused(true);
+      } else {
+        lastActivityRef.current = Date.now();
+        setTimerPaused(false);
+      }
+    };
+
+    window.addEventListener("mousemove", markActive, { passive: true });
+    window.addEventListener("keydown", markActive, { passive: true });
+    window.addEventListener("pointerdown", markActive, { passive: true });
+    document.addEventListener("visibilitychange", handleVisibility);
+
     const timer = window.setInterval(() => {
+      const hidden =
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden";
+      const idle = Date.now() - lastActivityRef.current >= 60000;
+      if (hidden || idle) {
+        setTimerPaused(true);
+        return;
+      }
+      setTimerPaused(false);
       setElapsedSeconds((prev) => prev + 1);
     }, 1000);
-    return () => window.clearInterval(timer);
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("mousemove", markActive);
+      window.removeEventListener("keydown", markActive);
+      window.removeEventListener("pointerdown", markActive);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, []);
 
   const refreshBenchmarks = useCallback(async () => {
@@ -664,10 +712,12 @@ export function WorkbenchView({
         imageLabels,
       });
       setDraft(res.draft);
+      setElapsedSeconds(0);
       setConfidences(res.confidences);
       setDetectedBarcodes(res.detected_barcodes);
       setExtractWarnings(res.warnings);
       setActionStatus(`Extracted draft via ${res.provider}.`);
+      void runCreatorPreview(res.draft, false);
     } catch (err) {
       if (err instanceof ApiClientError && err.isNetworkError) {
         const sample = buildSampleExtractionResult(provider, draft.gcd_issue_id);
@@ -741,6 +791,7 @@ export function WorkbenchView({
         }
         const loaded = await apiClient.getIssueDraft(res.gcd_id);
         setDraft(loaded);
+        setElapsedSeconds(0);
         setActionStatus(`Loaded GCD Issue #${res.gcd_id}: ${res.label}`);
       } catch (err) {
         if (err instanceof ApiClientError && err.isNetworkError) {
@@ -839,6 +890,7 @@ export function WorkbenchView({
       setLastSavedLabel(`Saved at ${nowTime}`);
       setActionStatus(`Saved draft "${saved.series_name} #${saved.number}".`);
       await refreshSavedDrafts();
+      void autoUpsertBenchmark("draft", "auto_timer", saved);
     } catch (err) {
       if (err instanceof ApiClientError && err.isNetworkError) {
         const nextId = draft.draft_id || `offline-${Date.now()}`;
@@ -911,44 +963,93 @@ export function WorkbenchView({
     }
   };
 
-  const handlePreviewCreatorLinks = async (targetDraft: IssueDraft = draft) => {
-    setCreatorPreviewOpen(true);
-    setCreatorPreviewLoading(true);
-    try {
-      if (offlinePreview) {
-        setCreatorPreview({
-          dump_loaded: false,
-          total_credits: 0,
-          exact_matches: 0,
-          ambiguous_matches: 0,
-          unmatched_count: 0,
-          entries: [],
-        });
-        return;
+  const runCreatorPreview = useCallback(
+    async (targetDraft: IssueDraft, openDrawer: boolean) => {
+      if (openDrawer) {
+        setCreatorPreviewOpen(true);
       }
-      const res = await apiClient.previewCreatorLinks(targetDraft);
-      setCreatorPreview(res);
-    } catch (err) {
-      if (err instanceof ApiClientError && err.isNetworkError) {
-        setCreatorPreview({
-          dump_loaded: false,
-          total_credits: 0,
-          exact_matches: 0,
-          ambiguous_matches: 0,
-          unmatched_count: 0,
-          entries: [],
-        });
-      } else {
-        setActionStatus(
-          err instanceof Error
-            ? err.message
-            : "Failed to preview creator links.",
-        );
+      setCreatorPreviewLoading(true);
+      try {
+        if (offlinePreview) {
+          setCreatorPreview({
+            dump_loaded: false,
+            total_credits: 0,
+            exact_matches: 0,
+            ambiguous_matches: 0,
+            unmatched_count: 0,
+            entries: [],
+          });
+          return;
+        }
+        const res = await apiClient.previewCreatorLinks(targetDraft);
+        setCreatorPreview(res);
+      } catch (err) {
+        if (err instanceof ApiClientError && err.isNetworkError) {
+          setCreatorPreview({
+            dump_loaded: false,
+            total_credits: 0,
+            exact_matches: 0,
+            ambiguous_matches: 0,
+            unmatched_count: 0,
+            entries: [],
+          });
+        } else if (openDrawer) {
+          setActionStatus(
+            err instanceof Error
+              ? err.message
+              : "Failed to preview creator links.",
+          );
+        }
+      } finally {
+        setCreatorPreviewLoading(false);
       }
-    } finally {
-      setCreatorPreviewLoading(false);
-    }
-  };
+    },
+    [offlinePreview],
+  );
+
+  const handlePreviewCreatorLinks = useCallback(
+    async (targetDraft: IssueDraft = draft) => {
+      await runCreatorPreview(targetDraft, true);
+    },
+    [draft, runCreatorPreview],
+  );
+
+  const creditSignature = useMemo(
+    () =>
+      JSON.stringify({
+        editing: draft.no_editing ? "" : draft.editing,
+        seqs: draft.sequences.map((s) => ({
+          script: s.no_script ? "" : s.script,
+          pencils: s.no_pencils ? "" : s.pencils,
+          inks: s.no_inks ? "" : s.inks,
+          colors: s.no_colors ? "" : s.colors,
+          letters: s.no_letters ? "" : s.letters,
+          editing: s.no_editing ? "" : s.editing,
+        })),
+      }),
+    [draft.editing, draft.no_editing, draft.sequences],
+  );
+
+  useEffect(() => {
+    if (offlinePreview) return;
+    const hasAnyCredit =
+      (!draft.no_editing && draft.editing.trim().length > 0) ||
+      draft.sequences.some(
+        (s) =>
+          (!s.no_script && s.script.trim()) ||
+          (!s.no_pencils && s.pencils.trim()) ||
+          (!s.no_inks && s.inks.trim()) ||
+          (!s.no_colors && s.colors.trim()) ||
+          (!s.no_letters && s.letters.trim()) ||
+          (!s.no_editing && s.editing.trim()),
+      );
+    if (!hasAnyCredit) return;
+    const timer = window.setTimeout(() => {
+      void runCreatorPreview(draft, false);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [creditSignature, offlinePreview, runCreatorPreview]);
 
   const handleFixCreatorName = (entry: CreatorLookupEntry) => {
     if (!entry.suggested_name) return;
@@ -992,6 +1093,94 @@ export function WorkbenchView({
     void handlePreviewCreatorLinks(updated);
   };
 
+  const autoUpsertBenchmark = useCallback(
+    async (
+      status: BenchmarkApprovalStatus,
+      statusSource: BenchmarkStatusSource,
+      targetDraft: IssueDraft = draft,
+    ) => {
+      const payload = {
+        gcd_issue_id: targetDraft.gcd_issue_id ?? null,
+        series_name: targetDraft.series_name,
+        number: targetDraft.number,
+        publisher_name: targetDraft.publisher_name,
+        photo_count: images.length,
+        provider,
+        elapsed_seconds: elapsedSeconds,
+        validation_errors: validation.error_count,
+        validation_warnings: validation.warning_count,
+        approval_status: status,
+        status_source: statusSource,
+        upsert_by_issue: true,
+      };
+      try {
+        if (offlinePreview) {
+          const existing = readOfflineBenchmarks();
+          const idx = existing.findIndex(
+            (b) =>
+              targetDraft.gcd_issue_id &&
+              b.gcd_issue_id === targetDraft.gcd_issue_id,
+          );
+          if (idx >= 0) {
+            const cur = existing[idx];
+            const nextStatus =
+              cur.approval_status === "approved" &&
+              (status === "draft" || status === "exported")
+                ? "approved"
+                : status;
+            existing[idx] = {
+              ...cur,
+              ...payload,
+              approval_status: nextStatus,
+            };
+            writeOfflineBenchmarks(existing);
+            setBenchmarkSummary(summarizeOfflineBenchmarks(existing));
+          } else {
+            const entry: BenchmarkEntry = {
+              benchmark_id: `bench-${Date.now()}`,
+              gcd_issue_id: payload.gcd_issue_id,
+              changeset_id: null,
+              series_name: payload.series_name,
+              number: payload.number,
+              publisher_name: payload.publisher_name,
+              photo_count: payload.photo_count,
+              provider: payload.provider,
+              elapsed_seconds: payload.elapsed_seconds,
+              validation_errors: payload.validation_errors,
+              validation_warnings: payload.validation_warnings,
+              approval_status: status,
+              changeset_url: "",
+              approver_name: "",
+              latest_editor_comment: "",
+              status_source: statusSource,
+              last_synced_at: null,
+              notes: "",
+              created_at: new Date().toISOString(),
+            };
+            const updated = [entry, ...existing];
+            writeOfflineBenchmarks(updated);
+            setBenchmarkSummary(summarizeOfflineBenchmarks(updated));
+          }
+          return;
+        }
+        await apiClient.createBenchmark(payload);
+        await refreshBenchmarks();
+      } catch {
+        // Silent auto-upsert never blocks Save or Export
+      }
+    },
+    [
+      draft,
+      images.length,
+      provider,
+      elapsedSeconds,
+      validation.error_count,
+      validation.warning_count,
+      offlinePreview,
+      refreshBenchmarks,
+    ],
+  );
+
   const handleLogBenchmark = async () => {
     setLoggingBenchmark(true);
     try {
@@ -1006,11 +1195,14 @@ export function WorkbenchView({
         validation_errors: validation.error_count,
         validation_warnings: validation.warning_count,
         approval_status: "draft" as BenchmarkApprovalStatus,
+        status_source: "manual" as BenchmarkStatusSource,
+        upsert_by_issue: true,
       };
       if (offlinePreview) {
         const entry: BenchmarkEntry = {
           benchmark_id: `bench-${Date.now()}`,
           gcd_issue_id: payload.gcd_issue_id,
+          changeset_id: null,
           series_name: payload.series_name,
           number: payload.number,
           publisher_name: payload.publisher_name,
@@ -1021,6 +1213,10 @@ export function WorkbenchView({
           validation_warnings: payload.validation_warnings,
           approval_status: "draft",
           changeset_url: "",
+          approver_name: "",
+          latest_editor_comment: "",
+          status_source: "manual",
+          last_synced_at: null,
           notes: "",
           created_at: new Date().toISOString(),
         };
@@ -1045,6 +1241,58 @@ export function WorkbenchView({
       );
     } finally {
       setLoggingBenchmark(false);
+    }
+  };
+
+  const handleReconcileDump = async () => {
+    if (offlinePreview) {
+      setActionStatus("Dump reconcile requires live backend connection.");
+      return;
+    }
+    setReconcilingDump(true);
+    try {
+      const res = await apiClient.reconcileBenchmarksWithDump();
+      await refreshBenchmarks();
+      setActionStatus(
+        res.message ||
+          `Reconciled ${res.reconciled_approved_count} of ${res.checked_count} benchmarks against GCD dump.`,
+      );
+    } catch (err) {
+      setActionStatus(
+        err instanceof Error ? err.message : "Failed to reconcile dump.",
+      );
+    } finally {
+      setReconcilingDump(false);
+    }
+  };
+
+  const handleSyncGcdEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailBody.trim()) return;
+    if (offlinePreview) {
+      setActionStatus("GCD Email Sync requires live backend connection.");
+      return;
+    }
+    setSyncingEmail(true);
+    try {
+      const res = await apiClient.syncBenchmarkEmail({
+        subject: emailSubject.trim(),
+        body: emailBody.trim(),
+      });
+      await refreshBenchmarks();
+      setEmailSubject("");
+      setEmailBody("");
+      setEmailSyncOpen(false);
+      setActionStatus(
+        res.message ||
+          `Synced email (${res.parsed_status ?? "updated"}) for ${res.series_name} #${res.number}.`,
+      );
+    } catch (err) {
+      setActionStatus(
+        err instanceof Error ? err.message : "Failed to sync GCD email.",
+      );
+    } finally {
+      setSyncingEmail(false);
     }
   };
 
@@ -1156,6 +1404,14 @@ export function WorkbenchView({
             >
               {formatElapsedTime(elapsedSeconds)}
             </span>
+            {timerPaused && (
+              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                Paused
+              </span>
+            )}
+            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+              Auto-tracked
+            </span>
             <button
               type="button"
               onClick={() => setElapsedSeconds(0)}
@@ -1167,7 +1423,7 @@ export function WorkbenchView({
               type="button"
               disabled={loggingBenchmark}
               onClick={() => void handleLogBenchmark()}
-              className="rounded-md bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+              className="rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
             >
               {loggingBenchmark ? "Logging..." : "Log Session"}
             </button>
@@ -1191,76 +1447,184 @@ export function WorkbenchView({
 
         {benchmarksOpen && benchmarkSummary && (
           <div className="mt-3 space-y-2.5 border-t border-slate-200 pt-3">
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
-              <span>
-                Avg Time:{" "}
-                <strong className="text-slate-900 tabular-nums">
-                  {formatElapsedTime(benchmarkSummary.avg_seconds_per_issue)}
-                </strong>
-              </span>
-              <span>
-                Median:{" "}
-                <strong className="text-slate-900 tabular-nums">
-                  {formatElapsedTime(benchmarkSummary.median_seconds_per_issue)}
-                </strong>
-              </span>
-              <span>
-                First-Pass Approval:{" "}
-                <strong className="text-emerald-700 tabular-nums">
-                  {benchmarkSummary.first_pass_approval_rate_pct.toFixed(1)}%
-                </strong>
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+                <span>
+                  Avg Time:{" "}
+                  <strong className="text-slate-900 tabular-nums">
+                    {formatElapsedTime(benchmarkSummary.avg_seconds_per_issue)}
+                  </strong>
+                </span>
+                <span>
+                  Median:{" "}
+                  <strong className="text-slate-900 tabular-nums">
+                    {formatElapsedTime(benchmarkSummary.median_seconds_per_issue)}
+                  </strong>
+                </span>
+                <span>
+                  First-Pass Approval:{" "}
+                  <strong className="text-emerald-700 tabular-nums">
+                    {benchmarkSummary.first_pass_approval_rate_pct.toFixed(1)}%
+                  </strong>
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={reconcilingDump}
+                  onClick={() => void handleReconcileDump()}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {reconcilingDump ? "Reconciling..." : "Reconcile Dump"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEmailSyncOpen((prev) => !prev)}
+                  className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
+                    emailSyncOpen
+                      ? "border-sky-400 bg-sky-50 text-sky-900"
+                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  Sync GCD Email
+                </button>
+              </div>
             </div>
+
+            {emailSyncOpen && (
+              <form
+                onSubmit={(e) => void handleSyncGcdEmail(e)}
+                className="space-y-2 rounded-xl border border-sky-200 bg-sky-50/70 p-3 text-xs"
+              >
+                <div className="font-semibold text-sky-950">
+                  Paste comics.org Notification Email
+                </div>
+                <input
+                  type="text"
+                  value={emailSubject}
+                  onChange={(e) => setEmailSubject(e.target.value)}
+                  placeholder="Subject (e.g. GCD change approved with a comment)"
+                  aria-label="GCD Email Subject"
+                  className="w-full rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
+                />
+                <textarea
+                  rows={3}
+                  required
+                  value={emailBody}
+                  onChange={(e) => setEmailBody(e.target.value)}
+                  placeholder="Paste full email body from no-reply@comics.org..."
+                  aria-label="GCD Email Body"
+                  className="w-full rounded-lg border border-sky-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEmailSyncOpen(false)}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={syncingEmail || !emailBody.trim()}
+                    className="rounded-lg bg-slate-900 px-3 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {syncingEmail ? "Syncing..." : "Parse & Sync Email"}
+                  </button>
+                </div>
+              </form>
+            )}
 
             {benchmarkSummary.entries.length === 0 ? (
               <p className="text-center text-[11px] text-slate-500 py-2">
                 No benchmark sessions logged yet.
               </p>
             ) : (
-              <div className="max-h-48 space-y-1.5 overflow-y-auto">
+              <div className="max-h-64 space-y-2 overflow-y-auto">
                 {benchmarkSummary.entries.map((b) => (
                   <div
                     key={b.benchmark_id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs"
+                    className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
                   >
-                    <div className="min-w-0">
-                      <span className="font-semibold text-slate-900">
-                        {b.series_name || "Untitled"} #{b.number || "?"}
-                      </span>{" "}
-                      <span className="font-mono text-[11px] text-slate-600 tabular-nums">
-                        · {formatElapsedTime(b.elapsed_seconds)}
-                      </span>{" "}
-                      <span className="text-[10px] text-slate-500">
-                        ({b.validation_errors} err / {b.validation_warnings} warn)
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-semibold text-slate-900">
+                          {b.series_name || "Untitled"} #{b.number || "?"}
+                        </span>{" "}
+                        <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                          · {formatElapsedTime(b.elapsed_seconds)}
+                        </span>{" "}
+                        <span className="text-[10px] text-slate-500">
+                          ({b.validation_errors} err / {b.validation_warnings} warn)
+                        </span>
+                        {b.status_source && (
+                          <span className="ml-1.5 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                            {b.status_source}
+                          </span>
+                        )}
+                        {b.changeset_id && (
+                          <a
+                            href={
+                              b.changeset_url ||
+                              `https://www.comics.org/changeset/${b.changeset_id}/`
+                            }
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="ml-1.5 text-[11px] font-semibold text-amber-700 hover:underline"
+                          >
+                            Changeset #{b.changeset_id} ↗
+                          </a>
+                        )}
+                        {b.approver_name && (
+                          <span className="ml-1.5 text-[11px] text-slate-600">
+                            · Approver: <strong>{b.approver_name}</strong>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          aria-label={`Status for ${b.series_name || "Untitled"} #${b.number || "?"}`}
+                          value={b.approval_status}
+                          onChange={(e) =>
+                            void handleUpdateBenchmarkStatus(
+                              b.benchmark_id,
+                              e.target.value as BenchmarkApprovalStatus,
+                            )
+                          }
+                          className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-800"
+                        >
+                          <option value="draft">draft</option>
+                          <option value="exported">exported</option>
+                          <option value="submitted">submitted</option>
+                          <option value="pending_review">pending_review</option>
+                          <option value="under_review">under_review</option>
+                          <option value="revision_requested">
+                            revision_requested
+                          </option>
+                          <option value="approved">approved</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteBenchmark(b.benchmark_id)}
+                          className="rounded border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+                        >
+                          Delete
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-1.5">
-                      <select
-                        aria-label={`Status for ${b.series_name || "Untitled"} #${b.number || "?"}`}
-                        value={b.approval_status}
-                        onChange={(e) =>
-                          void handleUpdateBenchmarkStatus(
-                            b.benchmark_id,
-                            e.target.value as BenchmarkApprovalStatus,
-                          )
-                        }
-                        className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-800"
+
+                    {b.latest_editor_comment && (
+                      <div
+                        className={`rounded-md border px-2.5 py-1.5 text-[11px] ${
+                          b.approval_status === "approved"
+                            ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                            : "border-amber-200 bg-amber-50 text-amber-900"
+                        }`}
                       >
-                        <option value="draft">draft</option>
-                        <option value="submitted">submitted</option>
-                        <option value="approved">approved</option>
-                        <option value="revision_requested">
-                          revision_requested
-                        </option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteBenchmark(b.benchmark_id)}
-                        className="rounded border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
-                      >
-                        Delete
-                      </button>
-                    </div>
+                        &ldquo;{b.latest_editor_comment}&rdquo;
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1638,7 +2002,11 @@ export function WorkbenchView({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void handlePreviewCreatorLinks()}
+                  onClick={() =>
+                    creatorPreviewOpen
+                      ? setCreatorPreviewOpen(false)
+                      : void handlePreviewCreatorLinks()
+                  }
                   className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
                     creatorPreviewOpen
                       ? "border-emerald-400 bg-emerald-50 text-emerald-900"
@@ -1646,6 +2014,23 @@ export function WorkbenchView({
                   }`}
                 >
                   Check Creator Links
+                  {creatorPreview && creatorPreview.dump_loaded && (
+                    <span
+                      className={`ml-1.5 rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                        creatorPreview.unmatched_count === 0 &&
+                        creatorPreview.ambiguous_matches === 0
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-amber-100 text-amber-800"
+                      }`}
+                    >
+                      Creators: {creatorPreview.exact_matches}/
+                      {creatorPreview.total_credits}{" "}
+                      {creatorPreview.unmatched_count === 0 &&
+                      creatorPreview.ambiguous_matches === 0
+                        ? "✓"
+                        : "!"}
+                    </span>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -2614,20 +2999,23 @@ export function WorkbenchView({
             <div className="mt-2.5 grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() =>
-                  exportFormat === "tsv"
-                    ? downloadUtf8File(
-                        tsvBundle.issue_tsv_filename,
-                        tsvBundle.issue_tsv_content,
-                      )
-                    : downloadUtf8File(
-                        structuredBundle.issue_filename,
-                        structuredBundle.issue_content,
-                        exportFormat === "json"
-                          ? "application/json;charset=utf-8"
-                          : "text/yaml;charset=utf-8",
-                      )
-                }
+                onClick={() => {
+                  if (exportFormat === "tsv") {
+                    downloadUtf8File(
+                      tsvBundle.issue_tsv_filename,
+                      tsvBundle.issue_tsv_content,
+                    );
+                  } else {
+                    downloadUtf8File(
+                      structuredBundle.issue_filename,
+                      structuredBundle.issue_content,
+                      exportFormat === "json"
+                        ? "application/json;charset=utf-8"
+                        : "text/yaml;charset=utf-8",
+                    );
+                  }
+                  void autoUpsertBenchmark("exported", "auto_export");
+                }}
                 className="rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white hover:bg-slate-800"
               >
                 Download{" "}
@@ -2637,20 +3025,23 @@ export function WorkbenchView({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  exportFormat === "tsv"
-                    ? downloadUtf8File(
-                        tsvBundle.sequences_tsv_filename,
-                        tsvBundle.sequences_tsv_content,
-                      )
-                    : downloadUtf8File(
-                        structuredBundle.sequences_filename,
-                        structuredBundle.sequences_content,
-                        exportFormat === "json"
-                          ? "application/json;charset=utf-8"
-                          : "text/yaml;charset=utf-8",
-                      )
-                }
+                onClick={() => {
+                  if (exportFormat === "tsv") {
+                    downloadUtf8File(
+                      tsvBundle.sequences_tsv_filename,
+                      tsvBundle.sequences_tsv_content,
+                    );
+                  } else {
+                    downloadUtf8File(
+                      structuredBundle.sequences_filename,
+                      structuredBundle.sequences_content,
+                      exportFormat === "json"
+                        ? "application/json;charset=utf-8"
+                        : "text/yaml;charset=utf-8",
+                    );
+                  }
+                  void autoUpsertBenchmark("exported", "auto_export");
+                }}
                 className="rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-400"
               >
                 Download{" "}

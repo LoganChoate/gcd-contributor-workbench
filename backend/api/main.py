@@ -46,10 +46,13 @@ from shared.schemas.models import (
     CollectionSummary,
     CollectionSyncResult,
     CreatorLinkPreviewResponse,
+    DumpReconcileResult,
     ExtractionResult,
     ExtractorProvider,
     ExtractorStatus,
     ForumVerificationRequest,
+    GcdEmailSyncRequest,
+    GcdEmailSyncResult,
     GcdSearchResult,
     ImpactTarget,
     IssueDraft,
@@ -319,6 +322,13 @@ async def ingest_dump(
     background_tasks.add_task(
         _run_background_audit, resolved_path, cfg.workbench_db_path
     )
+    try:
+        reconcile_fn = _load_symbol(
+            "backend.benchmarks", "reconcile_benchmarks_with_dump"
+        )
+        reconcile_fn(cfg.workbench_db_path, resolved_path)
+    except Exception:
+        pass
 
     return {
         "dump_loaded": True,
@@ -1125,3 +1135,27 @@ def delete_benchmark_route(benchmark_id: str) -> dict[str, object]:
             code="BENCHMARK_NOT_FOUND",
         )
     return {"deleted": True, "benchmark_id": benchmark_id}
+
+
+@app.post("/api/benchmarks/sync/email", response_model=GcdEmailSyncResult)
+def sync_benchmark_email(payload: GcdEmailSyncRequest) -> GcdEmailSyncResult:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    sync_fn = _load_symbol("backend.benchmarks", "sync_gcd_email_notification")
+    return sync_fn(
+        cfg.workbench_db_path,
+        payload,
+        gcd_dump_path=dump_path if dump_path.is_file() else None,
+    )
+
+
+@app.post("/api/benchmarks/reconcile-dump", response_model=DumpReconcileResult)
+def reconcile_benchmarks_dump() -> DumpReconcileResult:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    if not dump_path.is_file():
+        return DumpReconcileResult(message="No GCD SQLite dump is loaded.")
+    reconcile_fn = _load_symbol(
+        "backend.benchmarks", "reconcile_benchmarks_with_dump"
+    )
+    return reconcile_fn(cfg.workbench_db_path, dump_path)

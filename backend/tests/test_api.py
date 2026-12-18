@@ -53,6 +53,8 @@ from backend.api.main import (
     patch_benchmark,
     post_benchmark,
     preview_creators,
+    reconcile_benchmarks_dump,
+    sync_benchmark_email,
     sync_collection,
     update_saved_draft,
     validate_draft,
@@ -88,6 +90,7 @@ from shared.schemas.models import (
     ExtractionResult,
     ExtractorProvider,
     ExtractorStatus,
+    GcdEmailSyncRequest,
     IssueDraft,
     MatchStatus,
     MatchTier,
@@ -301,6 +304,8 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/creators/preview",
             "/api/benchmarks",
             "/api/benchmarks/{benchmark_id}",
+            "/api/benchmarks/sync/email",
+            "/api/benchmarks/reconcile-dump",
             "/api/collections/import",
             "/api/collections",
             "/api/collections/{collection_id}",
@@ -1297,6 +1302,134 @@ class CreatorsPreviewAndBenchmarksTests(unittest.TestCase):
 
                 with self.assertRaises(NotFoundError):
                     delete_benchmark_route("missing-id")
+
+    def test_benchmark_upsert_email_sync_and_dump_reconcile(self) -> None:
+        from backend.benchmarks.sync import parse_gcd_notification_email
+
+        hunter_subject = "GCD change approved with a comment"
+        hunter_body = (
+            'Your change for "Seven to Eternity (2016 series) #14 [Cover A]" '
+            "was approved by GCD editor Hunter Johnson with the comment:\n"
+            '"I only just noticed that the editorial credits are repeated on '
+            'the sequences; they shouldn\'t be..."\n\n'
+            "You can view the full change at "
+            "https://www.comics.org/changeset/8647715/compare/."
+        )
+        parsed = parse_gcd_notification_email(hunter_subject, hunter_body)
+        self.assertEqual(parsed.parsed_status, "approved")
+        self.assertEqual(parsed.changeset_id, 8647715)
+        self.assertEqual(parsed.approver_name, "Hunter Johnson")
+        self.assertEqual(parsed.series_name, "Seven to Eternity")
+        self.assertEqual(parsed.number, "14")
+        self.assertEqual(parsed.variant_name, "Cover A")
+        self.assertIn("editorial credits are repeated", parsed.editor_comment)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+            wb_path = base / "workbench.db"
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dump_path,
+                workbench_db_path=wb_path,
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+            )
+            test_app = create_app(cfg)
+
+            with patch.object(api_main, "app", test_app):
+                # 1. Upsert by issue: draft -> exported, and NEVER downgrade approved -> draft
+                b1 = post_benchmark(
+                    BenchmarkCreateRequest(
+                        gcd_issue_id=10001,
+                        series_name="Seven to Eternity",
+                        number="14",
+                        elapsed_seconds=45.0,
+                        approval_status="draft",
+                        status_source="auto_timer",
+                        upsert_by_issue=True,
+                    )
+                )
+                b2 = post_benchmark(
+                    BenchmarkCreateRequest(
+                        gcd_issue_id=10001,
+                        series_name="Seven to Eternity",
+                        number="14",
+                        elapsed_seconds=50.0,
+                        approval_status="exported",
+                        status_source="auto_export",
+                        upsert_by_issue=True,
+                    )
+                )
+                self.assertEqual(b1.benchmark_id, b2.benchmark_id)
+                self.assertEqual(b2.approval_status, "exported")
+
+                # 2. Email sync matches existing Seven to Eternity #14 and promotes to approved
+                sync_res = sync_benchmark_email(
+                    GcdEmailSyncRequest(subject=hunter_subject, body=hunter_body)
+                )
+                self.assertTrue(sync_res.matched)
+                self.assertFalse(sync_res.created_new)
+                self.assertIsNotNone(sync_res.entry)
+                assert sync_res.entry is not None
+                self.assertEqual(sync_res.entry.benchmark_id, b1.benchmark_id)
+                self.assertEqual(sync_res.entry.approval_status, "approved")
+                self.assertEqual(sync_res.entry.changeset_id, 8647715)
+                self.assertEqual(sync_res.entry.approver_name, "Hunter Johnson")
+
+                # 3. Upsert must NOT downgrade an already-approved row back to draft
+                b3 = post_benchmark(
+                    BenchmarkCreateRequest(
+                        gcd_issue_id=10001,
+                        series_name="Seven to Eternity",
+                        number="14",
+                        elapsed_seconds=55.0,
+                        approval_status="draft",
+                        status_source="auto_timer",
+                        upsert_by_issue=True,
+                    )
+                )
+                self.assertEqual(b3.approval_status, "approved")
+                self.assertEqual(b3.changeset_id, 8647715)
+
+                # 4. Sent-back email creates a new revision_requested entry when unmatched
+                sb_res = sync_benchmark_email(
+                    GcdEmailSyncRequest(
+                        subject="GCD change sent back",
+                        body=(
+                            'Your change for "Cosmic Rangers (1985 series) #2" '
+                            "was sent back to you by GCD editor Jane Doe with the comment:\n"
+                            '"Please add page count."\n'
+                            "https://www.comics.org/changeset/9001122/"
+                        ),
+                    )
+                )
+                self.assertFalse(sb_res.matched)
+                self.assertTrue(sb_res.created_new)
+                self.assertEqual(sb_res.parsed_status, "revision_requested")
+                self.assertEqual(sb_res.approver_name, "Jane Doe")
+
+                # 5. Reconcile dump promotes submitted issue 10001 (is_indexed=10 in sample_gcd)
+                sub_entry = post_benchmark(
+                    BenchmarkCreateRequest(
+                        gcd_issue_id=10001,
+                        series_name="Cosmic Rangers",
+                        number="1",
+                        elapsed_seconds=60.0,
+                        approval_status="submitted",
+                    )
+                )
+                rec = reconcile_benchmarks_dump()
+                self.assertGreaterEqual(rec.reconciled_approved_count, 1)
+                self.assertIn(sub_entry.benchmark_id, rec.updated_benchmark_ids)
+                summary = get_benchmarks()
+                reconciled_row = next(
+                    e
+                    for e in summary.entries
+                    if e.benchmark_id == sub_entry.benchmark_id
+                )
+                self.assertEqual(reconciled_row.approval_status, "approved")
+                self.assertEqual(reconciled_row.status_source, "dump_reconcile")
 
 
 if __name__ == "__main__":

@@ -144,12 +144,24 @@ export interface CreatorLinkPreviewResponse {
 
 export type BenchmarkApprovalStatus =
   | "draft"
+  | "exported"
   | "submitted"
-  | "approved"
-  | "revision_requested";
+  | "pending_review"
+  | "under_review"
+  | "revision_requested"
+  | "approved";
+
+export type BenchmarkStatusSource =
+  | "auto_timer"
+  | "auto_export"
+  | "email_sync"
+  | "dump_reconcile"
+  | "gcd_api"
+  | "manual";
 
 export interface BenchmarkCreateRequest {
   gcd_issue_id?: number | null;
+  changeset_id?: number | null;
   series_name?: string;
   number?: string;
   publisher_name?: string;
@@ -160,18 +172,27 @@ export interface BenchmarkCreateRequest {
   validation_warnings?: number;
   approval_status?: BenchmarkApprovalStatus;
   changeset_url?: string;
+  approver_name?: string;
+  latest_editor_comment?: string;
+  status_source?: BenchmarkStatusSource;
   notes?: string;
+  upsert_by_issue?: boolean;
 }
 
 export interface BenchmarkUpdateRequest {
   approval_status?: BenchmarkApprovalStatus | null;
+  changeset_id?: number | null;
   changeset_url?: string | null;
+  approver_name?: string | null;
+  latest_editor_comment?: string | null;
+  status_source?: BenchmarkStatusSource | null;
   notes?: string | null;
 }
 
 export interface BenchmarkEntry {
   benchmark_id: string;
   gcd_issue_id?: number | null;
+  changeset_id?: number | null;
   series_name: string;
   number: string;
   publisher_name: string;
@@ -182,12 +203,20 @@ export interface BenchmarkEntry {
   validation_warnings: number;
   approval_status: BenchmarkApprovalStatus;
   changeset_url: string;
+  approver_name: string;
+  latest_editor_comment: string;
+  status_source: BenchmarkStatusSource;
+  last_synced_at?: string | null;
   notes: string;
   created_at: string;
 }
 
 export interface BenchmarkSummary {
   total_logged: number;
+  draft_count?: number;
+  exported_count?: number;
+  pending_review_count?: number;
+  under_review_count?: number;
   approved_count: number;
   submitted_count: number;
   revision_requested_count: number;
@@ -195,4 +224,33 @@ export interface BenchmarkSummary {
   median_seconds_per_issue: number;
   first_pass_approval_rate_pct: number;
   entries: BenchmarkEntry[];
+}
+
+export interface GcdEmailSyncRequest {
+  subject?: string;
+  body: string;
+  sender?: string;
+  received_at?: string | null;
+}
+
+export interface GcdEmailSyncResult {
+  matched: boolean;
+  created_new: boolean;
+  parsed_status?: BenchmarkApprovalStatus | null;
+  changeset_id?: number | null;
+  changeset_url: string;
+  approver_name: string;
+  series_name: string;
+  number: string;
+  variant_name: string;
+  editor_comment: string;
+  entry?: BenchmarkEntry | null;
+  message: string;
+}
+
+export interface DumpReconcileResult {
+  checked_count: number;
+  reconciled_approved_count: number;
+  updated_benchmark_ids: string[];
+  message: string;
 }

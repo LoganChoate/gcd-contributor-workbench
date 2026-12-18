@@ -215,6 +215,7 @@ describe("WorkbenchView", () => {
     const createdEntry = {
       benchmark_id: "bench-1",
       gcd_issue_id: 41892,
+      changeset_id: null,
       series_name: "Tales of Suspense",
       number: "64",
       publisher_name: "Marvel",
@@ -225,6 +226,10 @@ describe("WorkbenchView", () => {
       validation_warnings: 1,
       approval_status: "draft" as const,
       changeset_url: "",
+      approver_name: "",
+      latest_editor_comment: "",
+      status_source: "manual" as const,
+      last_synced_at: null,
       notes: "",
       created_at: "2026-12-17T12:00:00Z",
     };
@@ -296,5 +301,183 @@ describe("WorkbenchView", () => {
       });
     });
     expect(listBenchSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("silently auto-upserts benchmark on Save Draft and Download issue.tsv", async () => {
+    if (!URL.createObjectURL) {
+      URL.createObjectURL = vi.fn(() => "blob:mock-tsv");
+    } else {
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-tsv");
+    }
+    if (!URL.revokeObjectURL) {
+      URL.revokeObjectURL = vi.fn();
+    } else {
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    }
+
+    const draft = structuredClone(SAMPLE_ISSUE_DRAFT);
+    vi.spyOn(apiClient, "listDrafts").mockResolvedValue([]);
+    vi.spyOn(apiClient, "saveDraft").mockResolvedValue({
+      ...draft,
+      draft_id: "auto-saved-1",
+      updated_at: "2026-12-17T12:00:00Z",
+    });
+    vi.spyOn(apiClient, "listBenchmarks").mockResolvedValue({
+      total_logged: 1,
+      approved_count: 0,
+      submitted_count: 0,
+      revision_requested_count: 0,
+      avg_seconds_per_issue: 5,
+      median_seconds_per_issue: 5,
+      first_pass_approval_rate_pct: 0,
+      entries: [],
+    });
+    const createBenchSpy = vi
+      .spyOn(apiClient, "createBenchmark")
+      .mockResolvedValue({
+        benchmark_id: "bench-auto-1",
+        gcd_issue_id: 41892,
+        changeset_id: null,
+        series_name: "Tales of Suspense",
+        number: "64",
+        publisher_name: "Marvel",
+        photo_count: 0,
+        provider: "local_ocr",
+        elapsed_seconds: 5,
+        validation_errors: 0,
+        validation_warnings: 0,
+        approval_status: "draft",
+        changeset_url: "",
+        approver_name: "",
+        latest_editor_comment: "",
+        status_source: "auto_timer",
+        last_synced_at: null,
+        notes: "",
+        created_at: "2026-12-17T12:00:00Z",
+      });
+
+    render(
+      <WorkbenchView offlinePreview={false} initialPayload={{ draft }} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^Save Draft$/i }));
+
+    await waitFor(() => {
+      expect(createBenchSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          approval_status: "draft",
+          status_source: "auto_timer",
+          upsert_by_issue: true,
+        }),
+      );
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Download issue\.tsv/i }),
+    );
+
+    await waitFor(() => {
+      expect(createBenchSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          approval_status: "exported",
+          status_source: "auto_export",
+          upsert_by_issue: true,
+        }),
+      );
+    });
+  });
+
+  it("supports Reconcile Dump and Sync GCD Email inside Benchmarks drawer", async () => {
+    vi.spyOn(apiClient, "listDrafts").mockResolvedValue([]);
+    vi.spyOn(apiClient, "listBenchmarks").mockResolvedValue({
+      total_logged: 1,
+      approved_count: 1,
+      submitted_count: 0,
+      revision_requested_count: 0,
+      avg_seconds_per_issue: 120,
+      median_seconds_per_issue: 120,
+      first_pass_approval_rate_pct: 100,
+      entries: [
+        {
+          benchmark_id: "bench-sync-1",
+          gcd_issue_id: 2170806,
+          changeset_id: 8647715,
+          series_name: "Seven to Eternity",
+          number: "14",
+          publisher_name: "Image",
+          photo_count: 4,
+          provider: "gemini",
+          elapsed_seconds: 120,
+          validation_errors: 0,
+          validation_warnings: 0,
+          approval_status: "approved",
+          changeset_url: "https://www.comics.org/changeset/8647715/compare/",
+          approver_name: "Hunter Johnson",
+          latest_editor_comment: "Looks great!",
+          status_source: "email_sync",
+          last_synced_at: "2026-12-17T12:00:00Z",
+          notes: "",
+          created_at: "2026-12-17T11:50:00Z",
+        },
+      ],
+    });
+    const reconcileSpy = vi
+      .spyOn(apiClient, "reconcileBenchmarksWithDump")
+      .mockResolvedValue({
+        checked_count: 1,
+        reconciled_approved_count: 1,
+        updated_benchmark_ids: ["bench-sync-1"],
+        message: "Promoted 1 benchmark to approved from GCD dump.",
+      });
+    const syncEmailSpy = vi
+      .spyOn(apiClient, "syncBenchmarkEmail")
+      .mockResolvedValue({
+        matched: true,
+        created_new: false,
+        parsed_status: "approved",
+        changeset_id: 8647715,
+        changeset_url: "https://www.comics.org/changeset/8647715/compare/",
+        approver_name: "Hunter Johnson",
+        series_name: "Seven to Eternity",
+        number: "14",
+        variant_name: "Cover A",
+        editor_comment: "Looks great!",
+        entry: null,
+        message: "Synced email (approved) for Seven to Eternity #14.",
+      });
+
+    render(<WorkbenchView offlinePreview={false} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Benchmarks \(1\)/i }),
+    );
+    expect(screen.getByText(/Hunter Johnson/i)).toBeInTheDocument();
+    expect(screen.getByText(/Changeset #8647715/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Reconcile Dump/i }));
+    await waitFor(() => {
+      expect(reconcileSpy).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Sync GCD Email/i }));
+    fireEvent.change(screen.getByLabelText(/GCD Email Subject/i), {
+      target: { value: "GCD change approved with a comment" },
+    });
+    fireEvent.change(screen.getByLabelText(/GCD Email Body/i), {
+      target: {
+        value:
+          'Your change for "Seven to Eternity (2016 series) #14 [Cover A]" was approved by GCD editor Hunter Johnson.',
+      },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Parse & Sync Email/i }),
+    );
+
+    await waitFor(() => {
+      expect(syncEmailSpy).toHaveBeenCalledWith({
+        subject: "GCD change approved with a comment",
+        body: 'Your change for "Seven to Eternity (2016 series) #14 [Cover A]" was approved by GCD editor Hunter Johnson.',
+      });
+    });
   });
 });

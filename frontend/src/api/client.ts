@@ -15,11 +15,14 @@ import type {
   CollectionSummary,
   CollectionSyncResult,
   CreatorLinkPreviewResponse,
+  DumpReconcileResult,
   DumpStatusResponse,
   ExtractionResult,
   ExtractorProvider,
   ExtractorStatus,
   ForumVerificationRequest,
+  GcdEmailSyncRequest,
+  GcdEmailSyncResult,
   GcdSearchResult,
   HealthResponse,
   ImpactTarget,
@@ -502,5 +505,18 @@ export const apiClient = {
       `/benchmarks/${encodeURIComponent(benchmarkId)}`,
       { method: "DELETE" },
     );
+  },
+
+  syncBenchmarkEmail(payload: GcdEmailSyncRequest): Promise<GcdEmailSyncResult> {
+    return requestJson<GcdEmailSyncResult>("/benchmarks/sync/email", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  reconcileBenchmarksWithDump(): Promise<DumpReconcileResult> {
+    return requestJson<DumpReconcileResult>("/benchmarks/reconcile-dump", {
+      method: "POST",
+    });
   },
 };
