@@ -245,6 +245,32 @@ class ValidatorTests(unittest.TestCase):
         clean_report = validate_issue_draft(draft)
         self.assertNotIn("GCD-EDIT-002", {i.rule_id for i in clean_report.issues})
 
+    def test_gcd_edit_003_warns_only_on_duplicate_sequence_editing(self) -> None:
+        # (a) Duplicate sequence editing (even with parenthetical qualifier) triggers GCD-EDIT-003
+        draft = _valid_draft()
+        draft.editing = "Will Dennis; Erika Schnatz (production design)"
+        draft.sequences[1].editing = "Will Dennis (assistant editor)"
+        report = validate_issue_draft(draft)
+        self.assertTrue(report.is_valid)
+        edit3_issues = [i for i in report.issues if i.rule_id == "GCD-EDIT-003"]
+        self.assertEqual(len(edit3_issues), 1)
+        self.assertEqual(edit3_issues[0].severity, ValidationSeverity.WARNING)
+        self.assertEqual(edit3_issues[0].field_path, "sequences[1].editing")
+        self.assertEqual(edit3_issues[0].example_fix, "none")
+
+        # (b) Genuinely different sequence editor does NOT trigger GCD-EDIT-003
+        draft.sequences[1].editing = "Dana Cho"
+        diff_report = validate_issue_draft(draft)
+        self.assertTrue(diff_report.is_valid)
+        self.assertNotIn("GCD-EDIT-003", {i.rule_id for i in diff_report.issues})
+
+        # (c) Cleared sequence editing with no_editing=True passes cleanly
+        draft.sequences[1].editing = ""
+        draft.sequences[1].no_editing = True
+        clean_report = validate_issue_draft(draft)
+        self.assertTrue(clean_report.is_valid)
+        self.assertNotIn("GCD-EDIT-003", {i.rule_id for i in clean_report.issues})
+
 
 if __name__ == "__main__":
     unittest.main()

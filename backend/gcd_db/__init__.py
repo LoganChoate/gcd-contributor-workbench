@@ -7,6 +7,7 @@ from backend.gcd_db.connection import (
     open_workbench_db,
     validate_safe_path,
 )
+from backend.gcd_db.creators import preview_creator_links
 from backend.gcd_db.drafts import (
     clone_previous_issue_draft,
     load_issue_draft,
@@ -31,6 +32,7 @@ __all__ = [
     "load_issue_draft",
     "clone_previous_issue_draft",
     "resolve_gcd_issue_from_signals",
+    "preview_creator_links",
     "format_publisher_display_name",
     "validate_safe_path",
     "open_gcd_readonly",

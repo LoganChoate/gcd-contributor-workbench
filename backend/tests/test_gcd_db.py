@@ -17,11 +17,12 @@ from backend.gcd_db import (
     inspect_dump_schema,
     load_issue_draft,
     open_gcd_readonly,
+    preview_creator_links,
     resolve_gcd_issue_from_signals,
     search_gcd,
 )
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
-from shared.schemas.models import StoryType
+from shared.schemas.models import IssueDraft, SequenceDraft, StoryType
 
 
 class GcdDbTests(unittest.TestCase):
@@ -392,6 +393,101 @@ class GcdDbTests(unittest.TestCase):
                 ),
                 (None, None),
             )
+
+    def test_preview_creator_links_exact_ambiguous_skipped_qualifier_and_accents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE stddata_date (
+                    id INTEGER PRIMARY KEY,
+                    year TEXT DEFAULT ''
+                );
+                ALTER TABLE gcd_creator ADD COLUMN birth_date_id INTEGER;
+                INSERT INTO stddata_date (id, year) VALUES (1, '1978'), (2, '1965'), (3, '1980');
+                INSERT INTO gcd_creator (id, gcd_official_name, sort_name, birth_date_id, deleted)
+                VALUES
+                    (510, 'Erika Schnatz', 'Schnatz, Erika', 1, 0),
+                    (511, 'Jerome Opeña', 'Opeña, Jerome', 3, 0),
+                    (512, 'John Smith', 'Smith, John', 1, 0),
+                    (513, 'John Smith', 'Smith, John', 2, 0);
+                INSERT INTO gcd_creator_name_detail
+                    (id, creator_id, name, sort_name, is_official_name, deleted)
+                VALUES
+                    (610, 510, 'Erika Schnatz', 'Schnatz, Erika', 1, 0),
+                    (611, 511, 'Jerome Opeña', 'Opeña, Jerome', 1, 0),
+                    (612, 512, 'John Smith', 'Smith, John', 1, 0),
+                    (613, 513, 'John Smith', 'Smith, John', 1, 0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            draft = IssueDraft(
+                series_name="Seven To Eternity",
+                number="1",
+                editing="Alex Rivera; Erika Schnatz (production design)",
+                sequences=[
+                    SequenceDraft(
+                        sequence_number=0,
+                        story_type=StoryType.COVER,
+                        pencils="Jerome Opena",
+                        inks="John Smith",
+                        no_script=True,
+                        no_colors=True,
+                        no_letters=True,
+                        no_editing=True,
+                    ),
+                    SequenceDraft(
+                        sequence_number=1,
+                        story_type=StoryType.COMIC_STORY,
+                        script="Alex Rivera; ?",
+                        pencils="Jerome Opena",
+                        letters="typeset",
+                        no_inks=True,
+                        no_colors=True,
+                        no_editing=True,
+                    ),
+                    SequenceDraft(
+                        sequence_number=2,
+                        story_type=StoryType.CREDITS_TITLE_PAGE,
+                        editing="Alex Rivera",
+                        no_editing=True,
+                    ),
+                ],
+            )
+
+            res = preview_creator_links(db_path, draft)
+            self.assertTrue(res.dump_loaded)
+            # exact: Alex Rivera (issue.editing), Erika Schnatz (issue.editing), Alex Rivera (seq 1) -> 3
+            # ambiguous: John Smith -> 1
+            # unmatched: Jerome Opena (seq 0), Jerome Opena (seq 1) -> 2
+            # skipped (not counted in total_credits): ? (seq 1), typeset (seq 1); seq 2 editing ignored because no_editing=True
+            self.assertEqual(res.exact_matches, 3)
+            self.assertEqual(res.ambiguous_matches, 1)
+            self.assertEqual(res.unmatched_count, 2)
+            self.assertEqual(res.total_credits, 6)
+
+            by_key = {(e.field_path, e.parsed_name): e for e in res.entries}
+            erika = by_key[("issue.editing", "Erika Schnatz")]
+            self.assertEqual(erika.status, "exact")
+            self.assertEqual(erika.role_qualifier, "production design")
+            self.assertEqual(erika.candidates[0].birth_year, 1978)
+
+            jerome = by_key[("sequences[0].pencils", "Jerome Opena")]
+            self.assertEqual(jerome.status, "unmatched")
+            self.assertEqual(jerome.suggested_name, "Jerome Opeña")
+            self.assertEqual(jerome.candidates[0].exact, False)
+            self.assertEqual(jerome.candidates[0].birth_year, 1980)
+
+            john = by_key[("sequences[0].inks", "John Smith")]
+            self.assertEqual(john.status, "ambiguous")
+            self.assertEqual(len(john.candidates), 2)
+
+            self.assertEqual(by_key[("sequences[1].letters", "typeset")].status, "skipped")
+            self.assertEqual(by_key[("sequences[1].script", "?")].status, "skipped")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,10 @@ import type {
   AuditSnapshotHistoryPoint,
   AuditSnapshotSummary,
   AuditTargetsQuery,
+  BenchmarkCreateRequest,
+  BenchmarkEntry,
+  BenchmarkSummary,
+  BenchmarkUpdateRequest,
   CollectionConfirmMatchRequest,
   CollectionConfirmSeriesRequest,
   CollectionConfirmSeriesResponse,
@@ -10,6 +14,7 @@ import type {
   CollectionItemsQuery,
   CollectionSummary,
   CollectionSyncResult,
+  CreatorLinkPreviewResponse,
   DumpStatusResponse,
   ExtractionResult,
   ExtractorProvider,
@@ -453,6 +458,48 @@ export const apiClient = {
   ): Promise<{ deleted: boolean; collection_id: string }> {
     return requestJson<{ deleted: boolean; collection_id: string }>(
       `/collections/${encodeURIComponent(collectionId)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  previewCreatorLinks(draft: IssueDraft): Promise<CreatorLinkPreviewResponse> {
+    return requestJson<CreatorLinkPreviewResponse>("/creators/preview", {
+      method: "POST",
+      body: JSON.stringify(draft),
+    });
+  },
+
+  listBenchmarks(limit = 100): Promise<BenchmarkSummary> {
+    return requestJson<BenchmarkSummary>(
+      `/benchmarks?limit=${encodeURIComponent(String(limit))}`,
+    );
+  },
+
+  createBenchmark(payload: BenchmarkCreateRequest): Promise<BenchmarkEntry> {
+    return requestJson<BenchmarkEntry>("/benchmarks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateBenchmark(
+    benchmarkId: string,
+    patch: BenchmarkUpdateRequest,
+  ): Promise<BenchmarkEntry> {
+    return requestJson<BenchmarkEntry>(
+      `/benchmarks/${encodeURIComponent(benchmarkId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+    );
+  },
+
+  deleteBenchmark(
+    benchmarkId: string,
+  ): Promise<{ deleted: boolean; benchmark_id: string }> {
+    return requestJson<{ deleted: boolean; benchmark_id: string }>(
+      `/benchmarks/${encodeURIComponent(benchmarkId)}`,
       { method: "DELETE" },
     );
   },

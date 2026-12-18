@@ -6,6 +6,7 @@ import base64
 import importlib
 import io
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -70,6 +71,9 @@ _VLM_EXTRACTION_PROMPT = (
     "direction, logo design, or graphic design) in issue.editing with a lowercase role qualifier in "
     "parentheses (e.g. \"Will Dennis; Tyler Jennes (assistant editor); Erika Schnatz (production design)\"), "
     "NEVER in issue.notes! "
+    "Sequence editing: NEVER repeat issue-level editors (issue.editing) on individual sequences. "
+    "Leave sequence editing blank (\"\") with no_editing=true unless a specific sequence explicitly "
+    "names a DIFFERENT editor from the whole issue. "
     "Extract printed cover variant labels (e.g. \"Cover A\") into variant_name, printed publisher "
     "age ratings near the barcode/cover (e.g. \"RATED T / TEEN\") into rating (or set no_rating=true "
     "if explicitly unrated/none), and set indicia_printer_not_printed=true if the indicia does not "
@@ -124,6 +128,18 @@ _SEQUENCE_BOOL_FLAGS = (
     "no_letters",
     "no_editing",
 )
+
+
+_PAREN_QUALIFIER_RE = re.compile(r"\([^)]*\)")
+
+
+def _extract_normalized_editor_names(raw: str) -> set[str]:
+    names: set[str] = set()
+    for part in raw.split(";"):
+        cleaned = _PAREN_QUALIFIER_RE.sub("", part).strip().lower()
+        if cleaned and cleaned not in {"?", "none"}:
+            names.add(cleaned)
+    return names
 
 
 def _resolve_photo_label(idx: int, image: ValidatedImage, image_labels: list[str] | None) -> str:
@@ -493,6 +509,22 @@ def _parse_vlm_json_payload(
             if not getattr(existing_story, role):
                 setattr(existing_story, role, val)
                 seq_conf_entries.append((existing_story, role, default_conf))
+
+    # Deduplicate sequence-level editing credits that only repeat issue-level editors.
+    cleared_editing_paths: set[str] = set()
+    if draft.editing.strip():
+        issue_editors = _extract_normalized_editor_names(draft.editing)
+        if issue_editors:
+            for idx, seq_obj in enumerate(draft.sequences):
+                if seq_obj.editing.strip():
+                    seq_editors = _extract_normalized_editor_names(seq_obj.editing)
+                    if seq_editors and seq_editors.issubset(issue_editors):
+                        seq_obj.editing = ""
+                        seq_obj.no_editing = True
+                        cleared_editing_paths.add(f"sequences[{idx}].editing")
+
+    if cleared_editing_paths:
+        confidences = [c for c in confidences if c.field_path not in cleared_editing_paths]
 
     # Materialize sequence FieldConfidences using final sequence indices after any shift/sort.
     seen_seq_paths: set[str] = set()

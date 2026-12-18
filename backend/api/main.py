@@ -34,6 +34,10 @@ from backend.core.errors import (
 from shared.schemas.models import (
     AuditSnapshotHistoryPoint,
     AuditSnapshotSummary,
+    BenchmarkCreateRequest,
+    BenchmarkEntry,
+    BenchmarkSummary,
+    BenchmarkUpdateRequest,
     CollectionConfirmMatchRequest,
     CollectionConfirmSeriesRequest,
     CollectionConfirmSeriesResponse,
@@ -41,6 +45,7 @@ from shared.schemas.models import (
     CollectionItemsPage,
     CollectionSummary,
     CollectionSyncResult,
+    CreatorLinkPreviewResponse,
     ExtractionResult,
     ExtractorProvider,
     ExtractorStatus,
@@ -1055,3 +1060,68 @@ def delete_collection_route(collection_id: str) -> dict[str, object]:
             code="COLLECTION_NOT_FOUND",
         )
     return {"deleted": True, "collection_id": collection_id}
+
+
+# ---------------------------------------------------------------------------
+# Creator Auto-Linking Preview
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/creators/preview", response_model=CreatorLinkPreviewResponse)
+def preview_creators(draft: IssueDraft) -> CreatorLinkPreviewResponse:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    if not dump_path.is_file():
+        return CreatorLinkPreviewResponse(dump_loaded=False)
+    preview_fn = _load_symbol("backend.gcd_db", "preview_creator_links")
+    return preview_fn(dump_path, draft)
+
+
+# ---------------------------------------------------------------------------
+# Session Benchmark Logger
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/benchmarks", response_model=BenchmarkSummary)
+def get_benchmarks(
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> BenchmarkSummary:
+    cfg = _active_settings()
+    list_fn = _load_symbol("backend.benchmarks", "list_benchmarks")
+    return list_fn(cfg.workbench_db_path, limit=limit)
+
+
+@app.post("/api/benchmarks", response_model=BenchmarkEntry)
+def post_benchmark(payload: BenchmarkCreateRequest) -> BenchmarkEntry:
+    cfg = _active_settings()
+    create_fn = _load_symbol("backend.benchmarks", "create_benchmark")
+    return create_fn(cfg.workbench_db_path, payload)
+
+
+@app.patch("/api/benchmarks/{benchmark_id}", response_model=BenchmarkEntry)
+def patch_benchmark(
+    benchmark_id: str,
+    payload: BenchmarkUpdateRequest,
+) -> BenchmarkEntry:
+    cfg = _active_settings()
+    update_fn = _load_symbol("backend.benchmarks", "update_benchmark")
+    updated = update_fn(cfg.workbench_db_path, benchmark_id, payload)
+    if updated is None:
+        raise NotFoundError(
+            f"Benchmark '{benchmark_id}' was not found.",
+            code="BENCHMARK_NOT_FOUND",
+        )
+    return updated
+
+
+@app.delete("/api/benchmarks/{benchmark_id}")
+def delete_benchmark_route(benchmark_id: str) -> dict[str, object]:
+    cfg = _active_settings()
+    delete_fn = _load_symbol("backend.benchmarks", "delete_benchmark")
+    deleted = delete_fn(cfg.workbench_db_path, benchmark_id)
+    if not deleted:
+        raise NotFoundError(
+            f"Benchmark '{benchmark_id}' was not found.",
+            code="BENCHMARK_NOT_FOUND",
+        )
+    return {"deleted": True, "benchmark_id": benchmark_id}

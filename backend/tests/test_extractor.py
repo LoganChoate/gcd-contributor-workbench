@@ -1140,6 +1140,50 @@ class ProviderAndPipelineTests(unittest.TestCase):
         self.assertNotIn("sequences[1].feature", conf_paths)
         self.assertNotIn("sequences[3].feature", conf_paths)
 
+    def test_deduplicates_duplicate_sequence_editing_and_preserves_distinct_editor(self) -> None:
+        vlm_payload = json.dumps(
+            {
+                "series_name": "Anthology Tales",
+                "number": "1",
+                "editing": "Will Dennis; Tyler Jennes (assistant editor); Erika Schnatz (production design)",
+                "sequences": [
+                    {
+                        "sequence_number": 0,
+                        "story_type": "cover",
+                        "pencils": "Jerome Opeña",
+                        "editing": "Will Dennis",
+                    },
+                    {
+                        "sequence_number": 1,
+                        "story_type": "comic story",
+                        "script": "Rick Remender",
+                        "editing": "Will Dennis; Tyler Jennes (assistant editor)",
+                    },
+                    {
+                        "sequence_number": 2,
+                        "story_type": "comic story",
+                        "title": "Backup Story",
+                        "script": "Guest Writer",
+                        "editing": "Jamie S. Rich",
+                    },
+                ],
+            }
+        )
+        parsed = _parse_vlm_json_payload(
+            vlm_payload,
+            provider_type=ExtractorProvider.GEMINI,
+        )
+        self.assertEqual(parsed.draft.sequences[0].editing, "")
+        self.assertTrue(parsed.draft.sequences[0].no_editing)
+        self.assertEqual(parsed.draft.sequences[1].editing, "")
+        self.assertTrue(parsed.draft.sequences[1].no_editing)
+        self.assertEqual(parsed.draft.sequences[2].editing, "Jamie S. Rich")
+        self.assertFalse(parsed.draft.sequences[2].no_editing)
+        conf_paths = {c.field_path for c in parsed.confidences}
+        self.assertNotIn("sequences[0].editing", conf_paths)
+        self.assertNotIn("sequences[1].editing", conf_paths)
+        self.assertIn("sequences[2].editing", conf_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

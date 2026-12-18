@@ -27,6 +27,7 @@ from backend.api.main import (
     confirm_collection_series,
     create_app,
     create_or_save_draft,
+    delete_benchmark_route,
     delete_collection_route,
     delete_saved_draft,
     dump_status,
@@ -38,6 +39,7 @@ from backend.api.main import (
     gcd_clone_previous,
     gcd_issue_draft,
     gcd_search,
+    get_benchmarks,
     get_collection,
     get_collection_items,
     get_collections,
@@ -48,6 +50,9 @@ from backend.api.main import (
     import_structured,
     import_tsv,
     ingest_dump,
+    patch_benchmark,
+    post_benchmark,
+    preview_creators,
     sync_collection,
     update_saved_draft,
     validate_draft,
@@ -67,6 +72,8 @@ from backend.gcd_db.exceptions import DumpNotFoundError
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
 from backend.validator.exceptions import ValidationEngineError
 from shared.schemas.models import (
+    BenchmarkCreateRequest,
+    BenchmarkUpdateRequest,
     CollectionConfirmMatchRequest,
     CollectionConfirmSeriesRequest,
     CollectionConfirmSeriesResponse,
@@ -75,6 +82,9 @@ from shared.schemas.models import (
     CollectionSourceFormat,
     CollectionSummary,
     CollectionSyncResult,
+    CreatorLinkCandidate,
+    CreatorLinkPreviewResponse,
+    CreatorLookupEntry,
     ExtractionResult,
     ExtractorProvider,
     ExtractorStatus,
@@ -288,6 +298,9 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/import/structured",
             "/api/drafts",
             "/api/drafts/{draft_id}",
+            "/api/creators/preview",
+            "/api/benchmarks",
+            "/api/benchmarks/{benchmark_id}",
             "/api/collections/import",
             "/api/collections",
             "/api/collections/{collection_id}",
@@ -1136,6 +1149,154 @@ class BackupScriptSafetyTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(blocked_db.returncode, 0)
+
+
+class CreatorsPreviewAndBenchmarksTests(unittest.TestCase):
+    def test_creators_preview_without_and_with_dump(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg_no_dump = Settings(
+                data_dir=base,
+                gcd_sqlite_path=base / "missing.db",
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+            )
+            test_app_no_dump = create_app(cfg_no_dump)
+            with patch.object(api_main, "app", test_app_no_dump):
+                res = preview_creators(IssueDraft(series_name="Cosmic Rangers"))
+                self.assertFalse(res.dump_loaded)
+                self.assertEqual(res.total_credits, 0)
+
+            dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+            cfg_with_dump = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dump_path,
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+            )
+            test_app_dump = create_app(cfg_with_dump)
+            expected = CreatorLinkPreviewResponse(
+                dump_loaded=True,
+                total_credits=1,
+                exact_matches=1,
+                entries=[
+                    CreatorLookupEntry(
+                        field_path="sequences[0].pencils",
+                        raw_credit="Samira Chen",
+                        parsed_name="Samira Chen",
+                        status="exact",
+                        candidates=[
+                            CreatorLinkCandidate(
+                                creator_name_detail_id=1,
+                                creator_id=1,
+                                name="Samira Chen",
+                                exact=True,
+                            )
+                        ],
+                    )
+                ],
+            )
+            with patch.object(api_main, "app", test_app_dump), patch(
+                "backend.api.main._load_symbol",
+                return_value=lambda _dp, _draft: expected,
+            ):
+                res_ok = preview_creators(IssueDraft(series_name="Cosmic Rangers"))
+                self.assertTrue(res_ok.dump_loaded)
+                self.assertEqual(res_ok.exact_matches, 1)
+                self.assertEqual(res_ok.entries[0].parsed_name, "Samira Chen")
+
+    def test_benchmarks_crud_and_summary_math(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=base / "gcd.db",
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+            )
+            test_app = create_app(cfg)
+
+            with patch.object(api_main, "app", test_app):
+                empty = get_benchmarks()
+                self.assertEqual(empty.total_logged, 0)
+                self.assertEqual(empty.first_pass_approval_rate_pct, 0.0)
+
+                e1 = post_benchmark(
+                    BenchmarkCreateRequest(
+                        gcd_issue_id=10001,
+                        series_name="Cosmic Rangers",
+                        number="1",
+                        publisher_name="Starlight Comics",
+                        photo_count=3,
+                        provider="gemini",
+                        elapsed_seconds=100.0,
+                        validation_errors=0,
+                        validation_warnings=1,
+                        approval_status="approved",
+                    )
+                )
+                post_benchmark(
+                    BenchmarkCreateRequest(
+                        series_name="Cosmic Rangers",
+                        number="2",
+                        elapsed_seconds=200.0,
+                        approval_status="revision_requested",
+                    )
+                )
+                e3 = post_benchmark(
+                    BenchmarkCreateRequest(
+                        series_name="Cosmic Rangers",
+                        number="3",
+                        elapsed_seconds=300.0,
+                        approval_status="submitted",
+                    )
+                )
+
+                summary = get_benchmarks()
+                self.assertEqual(summary.total_logged, 3)
+                self.assertEqual(summary.approved_count, 1)
+                self.assertEqual(summary.submitted_count, 1)
+                self.assertEqual(summary.revision_requested_count, 1)
+                self.assertEqual(summary.avg_seconds_per_issue, 200.0)
+                self.assertEqual(summary.median_seconds_per_issue, 200.0)
+                self.assertEqual(summary.first_pass_approval_rate_pct, 50.0)
+                # Newest first
+                self.assertEqual(summary.entries[0].benchmark_id, e3.benchmark_id)
+
+                patched = patch_benchmark(
+                    e3.benchmark_id,
+                    BenchmarkUpdateRequest(
+                        approval_status="approved",
+                        changeset_url="https://www.comics.org/changeset/123/",
+                        notes="Clean pass",
+                    ),
+                )
+                self.assertEqual(patched.approval_status, "approved")
+                self.assertEqual(
+                    patched.changeset_url, "https://www.comics.org/changeset/123/"
+                )
+
+                updated_summary = get_benchmarks()
+                self.assertEqual(updated_summary.approved_count, 2)
+                self.assertEqual(updated_summary.first_pass_approval_rate_pct, 66.67)
+
+                with self.assertRaises(NotFoundError):
+                    patch_benchmark(
+                        "missing-id",
+                        BenchmarkUpdateRequest(approval_status="approved"),
+                    )
+
+                deleted = delete_benchmark_route(e1.benchmark_id)
+                self.assertEqual(
+                    deleted, {"deleted": True, "benchmark_id": e1.benchmark_id}
+                )
+                self.assertEqual(get_benchmarks().total_logged, 2)
+
+                with self.assertRaises(NotFoundError):
+                    delete_benchmark_route("missing-id")
 
 
 if __name__ == "__main__":

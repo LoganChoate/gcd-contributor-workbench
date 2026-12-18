@@ -26,6 +26,16 @@ _WHOLE_ISSUE_DESIGN_CREDIT_RE = re.compile(
     r"\b(production\s+design|book\s+design|art\s+direction|logo\s+design|publication\s+design|graphic\s+design)\b",
     re.IGNORECASE,
 )
+_PAREN_QUALIFIER_RE = re.compile(r"\([^)]*\)")
+
+
+def _extract_credit_names(raw: str) -> set[str]:
+    names: set[str] = set()
+    for token in raw.split(";"):
+        cleaned = _PAREN_QUALIFIER_RE.sub("", token).strip().lower()
+        if cleaned and cleaned not in {"?", "none"}:
+            names.add(cleaned)
+    return names
 
 _ISSUE_STRING_FIELDS = (
     "series_name",
@@ -333,8 +343,26 @@ def _validate_sequences(draft: IssueDraft, issues: list[ValidationIssue]) -> Non
         )
         return
 
+    issue_editors = _extract_credit_names(draft.editing) if draft.editing.strip() else set()
     seen_numbers: set[int] = set()
     for idx, seq in enumerate(draft.sequences):
+        if issue_editors and seq.editing.strip():
+            seq_editors = _extract_credit_names(seq.editing)
+            if seq_editors and seq_editors.issubset(issue_editors):
+                issues.append(
+                    ValidationIssue(
+                        rule_id="GCD-EDIT-003",
+                        severity=ValidationSeverity.WARNING,
+                        field_path=f"sequences[{idx}].editing",
+                        message="Sequence editing duplicates issue-level editing credits.",
+                        coach_tip=(
+                            "Per GCD standards, only enter sequence-level editing when a sequence has a "
+                            "DIFFERENT editor from the whole issue. Otherwise clear sequence editing and check no_editing=True."
+                        ),
+                        example_fix="none",
+                        doc_reference="https://docs.comics.org/wiki/Editing",
+                    )
+                )
         if seq.story_type not in StoryType:
             issues.append(
                 ValidationIssue(

@@ -616,3 +616,94 @@ class CollectionItemsPage(BaseModel):
     limit: int = Field(default=50, ge=1)
     offset: int = Field(default=0, ge=0)
     items: list[CollectionItemRecord] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Creator Auto-Linking Preview
+# ---------------------------------------------------------------------------
+
+
+class CreatorLinkCandidate(BaseModel):
+    creator_name_detail_id: int
+    creator_id: int
+    name: str
+    birth_year: int | None = None
+    exact: bool = True
+
+
+class CreatorLookupEntry(BaseModel):
+    field_path: str
+    raw_credit: str
+    parsed_name: str
+    role_qualifier: str = ""
+    status: Literal["exact", "ambiguous", "unmatched", "skipped"]
+    candidates: list[CreatorLinkCandidate] = Field(default_factory=list)
+    suggested_name: str = ""
+
+
+class CreatorLinkPreviewResponse(BaseModel):
+    dump_loaded: bool = True
+    total_credits: int = Field(default=0, ge=0)
+    exact_matches: int = Field(default=0, ge=0)
+    ambiguous_matches: int = Field(default=0, ge=0)
+    unmatched_count: int = Field(default=0, ge=0)
+    entries: list[CreatorLookupEntry] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Session Benchmark Logger
+# ---------------------------------------------------------------------------
+
+
+BenchmarkApprovalStatus = Literal[
+    "draft", "submitted", "approved", "revision_requested"
+]
+
+
+class BenchmarkCreateRequest(BaseModel):
+    gcd_issue_id: int | None = None
+    series_name: str = ""
+    number: str = ""
+    publisher_name: str = ""
+    photo_count: int = Field(default=0, ge=0)
+    provider: str = ""
+    elapsed_seconds: float = Field(..., ge=0.0)
+    validation_errors: int = Field(default=0, ge=0)
+    validation_warnings: int = Field(default=0, ge=0)
+    approval_status: BenchmarkApprovalStatus = "draft"
+    changeset_url: str = ""
+    notes: str = ""
+
+
+class BenchmarkUpdateRequest(BaseModel):
+    approval_status: BenchmarkApprovalStatus | None = None
+    changeset_url: str | None = None
+    notes: str | None = None
+
+
+class BenchmarkEntry(BaseModel):
+    benchmark_id: str
+    gcd_issue_id: int | None = None
+    series_name: str = ""
+    number: str = ""
+    publisher_name: str = ""
+    photo_count: int = Field(default=0, ge=0)
+    provider: str = ""
+    elapsed_seconds: float = Field(default=0.0, ge=0.0)
+    validation_errors: int = Field(default=0, ge=0)
+    validation_warnings: int = Field(default=0, ge=0)
+    approval_status: BenchmarkApprovalStatus = "draft"
+    changeset_url: str = ""
+    notes: str = ""
+    created_at: datetime
+
+
+class BenchmarkSummary(BaseModel):
+    total_logged: int = Field(default=0, ge=0)
+    approved_count: int = Field(default=0, ge=0)
+    submitted_count: int = Field(default=0, ge=0)
+    revision_requested_count: int = Field(default=0, ge=0)
+    avg_seconds_per_issue: float = Field(default=0.0, ge=0.0)
+    median_seconds_per_issue: float = Field(default=0.0, ge=0.0)
+    first_pass_approval_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    entries: list[BenchmarkEntry] = Field(default_factory=list)

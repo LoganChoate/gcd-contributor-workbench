@@ -114,4 +114,22 @@ describe("sampleData offline exporters", () => {
     expect(hit?.severity).toBe("warning");
     expect(hit?.field_path).toBe("issue.notes");
   });
+
+  it("enforces GCD-EDIT-003 warning when sequence editing duplicates issue editing", () => {
+    const draft = structuredClone(SAMPLE_ISSUE_DRAFT);
+    draft.editing = "Will Dennis; Erika Schnatz (production design)";
+    draft.no_editing = false;
+    draft.sequences[1].editing = "Will Dennis";
+    draft.sequences[1].no_editing = false;
+    draft.sequences[2].editing = "Anthology Guest Editor";
+    draft.sequences[2].no_editing = false;
+
+    const report = validateDraftOffline(draft);
+    const editWarnings = report.issues.filter(
+      (i) => i.rule_id === "GCD-EDIT-003",
+    );
+    expect(editWarnings).toHaveLength(1);
+    expect(editWarnings[0].severity).toBe("warning");
+    expect(editWarnings[0].field_path).toBe("sequences[1].editing");
+  });
 });

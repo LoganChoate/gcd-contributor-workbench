@@ -1065,6 +1065,13 @@ export function validateDraftOffline(draft: IssueDraft): ValidationReport {
     });
   }
 
+  const issueEditors = new Set(
+    (draft.no_editing ? "" : draft.editing)
+      .split(";")
+      .map((tok) => tok.replace(/\([^)]*\)/g, "").trim().toLowerCase())
+      .filter((tok) => tok && tok !== "?" && tok !== "none"),
+  );
+
   draft.sequences.forEach((seq, idx) => {
     if (
       (seq.story_type === "credits, title page" ||
@@ -1081,6 +1088,28 @@ export function validateDraftOffline(draft: IssueDraft): ValidationReport {
         example_fix: "",
         doc_reference: "docs/gcd_reference_spec.md#3",
       });
+    }
+
+    if (issueEditors.size > 0 && !seq.no_editing && seq.editing.trim()) {
+      const seqEditors = seq.editing
+        .split(";")
+        .map((tok) => tok.replace(/\([^)]*\)/g, "").trim().toLowerCase())
+        .filter((tok) => tok && tok !== "?" && tok !== "none");
+      if (
+        seqEditors.length > 0 &&
+        seqEditors.every((name) => issueEditors.has(name))
+      ) {
+        issues.push({
+          rule_id: "GCD-EDIT-003",
+          severity: "warning",
+          field_path: `sequences[${idx}].editing`,
+          message: "Sequence editing duplicates issue-level editing credits.",
+          coach_tip:
+            "Per GCD standards, only enter sequence-level editing when a sequence has a DIFFERENT editor from the whole issue. Otherwise clear sequence editing and check no_editing=True.",
+          example_fix: "none",
+          doc_reference: "https://docs.comics.org/wiki/Editing",
+        });
+      }
     }
 
     if (seq.story_type === "comic story") {

@@ -10,6 +10,11 @@ import {
   validateDraftOffline,
 } from "../data/sampleData";
 import type {
+  BenchmarkApprovalStatus,
+  BenchmarkEntry,
+  BenchmarkSummary,
+  CreatorLinkPreviewResponse,
+  CreatorLookupEntry,
   CreditRole,
   ExtractorProvider,
   FieldConfidence,
@@ -74,6 +79,69 @@ function downloadUtf8File(
 }
 
 const OFFLINE_DRAFTS_KEY = "gcd_workbench_offline_drafts_v1";
+const OFFLINE_BENCHMARKS_KEY = "gcd_workbench_offline_benchmarks_v1";
+
+function formatElapsedTime(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = Math.floor(totalSeconds % 60);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function readOfflineBenchmarks(): BenchmarkEntry[] {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_BENCHMARKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as BenchmarkEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineBenchmarks(entries: BenchmarkEntry[]): void {
+  try {
+    window.localStorage.setItem(OFFLINE_BENCHMARKS_KEY, JSON.stringify(entries));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function summarizeOfflineBenchmarks(entries: BenchmarkEntry[]): BenchmarkSummary {
+  const total_logged = entries.length;
+  const approved_count = entries.filter(
+    (e) => e.approval_status === "approved",
+  ).length;
+  const submitted_count = entries.filter(
+    (e) => e.approval_status === "submitted",
+  ).length;
+  const revision_requested_count = entries.filter(
+    (e) => e.approval_status === "revision_requested",
+  ).length;
+  const sorted = [...entries].map((e) => e.elapsed_seconds).sort((a, b) => a - b);
+  const avg_seconds_per_issue =
+    total_logged > 0
+      ? sorted.reduce((acc, v) => acc + v, 0) / total_logged
+      : 0;
+  const median_seconds_per_issue =
+    total_logged === 0
+      ? 0
+      : total_logged % 2 === 1
+        ? sorted[Math.floor(total_logged / 2)]
+        : (sorted[total_logged / 2 - 1] + sorted[total_logged / 2]) / 2;
+  const denom = approved_count + revision_requested_count;
+  const first_pass_approval_rate_pct =
+    denom > 0 ? Math.round((approved_count / denom) * 1000) / 10 : 0;
+  return {
+    total_logged,
+    approved_count,
+    submitted_count,
+    revision_requested_count,
+    avg_seconds_per_issue: Math.round(avg_seconds_per_issue * 10) / 10,
+    median_seconds_per_issue: Math.round(median_seconds_per_issue * 10) / 10,
+    first_pass_approval_rate_pct,
+    entries,
+  };
+}
 
 function createEmptyIssueDraft(): IssueDraft {
   return {
@@ -295,7 +363,46 @@ export function WorkbenchView({
   const [isDirty, setIsDirty] = useState(false);
   const [lastSavedLabel, setLastSavedLabel] = useState<string | null>(null);
 
+  // Creator Auto-Linking Preview state
+  const [creatorPreviewOpen, setCreatorPreviewOpen] = useState(false);
+  const [creatorPreviewLoading, setCreatorPreviewLoading] = useState(false);
+  const [creatorPreview, setCreatorPreview] =
+    useState<CreatorLinkPreviewResponse | null>(null);
+
+  // Session Benchmark Timer & Log state
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [benchmarksOpen, setBenchmarksOpen] = useState(false);
+  const [loggingBenchmark, setLoggingBenchmark] = useState(false);
+  const [benchmarkSummary, setBenchmarkSummary] =
+    useState<BenchmarkSummary | null>(null);
+
   const tsvIssueInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const refreshBenchmarks = useCallback(async () => {
+    try {
+      if (offlinePreview) {
+        setBenchmarkSummary(summarizeOfflineBenchmarks(readOfflineBenchmarks()));
+        return;
+      }
+      const res = await apiClient.listBenchmarks(100);
+      setBenchmarkSummary(res);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        setBenchmarkSummary(summarizeOfflineBenchmarks(readOfflineBenchmarks()));
+      }
+    }
+  }, [offlinePreview]);
+
+  useEffect(() => {
+    void refreshBenchmarks();
+  }, [refreshBenchmarks]);
 
   const updateDraft = useCallback(
     (updater: IssueDraft | ((prev: IssueDraft) => IssueDraft)) => {
@@ -804,6 +911,184 @@ export function WorkbenchView({
     }
   };
 
+  const handlePreviewCreatorLinks = async (targetDraft: IssueDraft = draft) => {
+    setCreatorPreviewOpen(true);
+    setCreatorPreviewLoading(true);
+    try {
+      if (offlinePreview) {
+        setCreatorPreview({
+          dump_loaded: false,
+          total_credits: 0,
+          exact_matches: 0,
+          ambiguous_matches: 0,
+          unmatched_count: 0,
+          entries: [],
+        });
+        return;
+      }
+      const res = await apiClient.previewCreatorLinks(targetDraft);
+      setCreatorPreview(res);
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        setCreatorPreview({
+          dump_loaded: false,
+          total_credits: 0,
+          exact_matches: 0,
+          ambiguous_matches: 0,
+          unmatched_count: 0,
+          entries: [],
+        });
+      } else {
+        setActionStatus(
+          err instanceof Error
+            ? err.message
+            : "Failed to preview creator links.",
+        );
+      }
+    } finally {
+      setCreatorPreviewLoading(false);
+    }
+  };
+
+  const handleFixCreatorName = (entry: CreatorLookupEntry) => {
+    if (!entry.suggested_name) return;
+    const replaceToken = (raw: string): string =>
+      raw
+        .split(";")
+        .map((part) => {
+          const trimmed = part.trim();
+          const nameOnly = trimmed.replace(/\s*\([^)]*\)\s*$/, "").trim();
+          if (nameOnly.toLowerCase() === entry.parsed_name.toLowerCase()) {
+            return entry.role_qualifier
+              ? `${entry.suggested_name} (${entry.role_qualifier})`
+              : entry.suggested_name;
+          }
+          return trimmed;
+        })
+        .join("; ");
+
+    let updated: IssueDraft = draft;
+    if (entry.field_path === "issue.editing") {
+      updated = { ...draft, editing: replaceToken(draft.editing) };
+    } else {
+      const match = /^sequences\[(\d+)\]\.(script|pencils|inks|colors|letters|editing)$/.exec(
+        entry.field_path,
+      );
+      if (match) {
+        const seqIdx = Number.parseInt(match[1], 10);
+        const role = match[2] as CreditRole;
+        updated = {
+          ...draft,
+          sequences: draft.sequences.map((seq, i) =>
+            i === seqIdx ? { ...seq, [role]: replaceToken(seq[role]) } : seq,
+          ),
+        };
+      }
+    }
+    updateDraft(updated);
+    setActionStatus(
+      `Updated "${entry.parsed_name}" -> "${entry.suggested_name}".`,
+    );
+    void handlePreviewCreatorLinks(updated);
+  };
+
+  const handleLogBenchmark = async () => {
+    setLoggingBenchmark(true);
+    try {
+      const payload = {
+        gcd_issue_id: draft.gcd_issue_id ?? null,
+        series_name: draft.series_name,
+        number: draft.number,
+        publisher_name: draft.publisher_name,
+        photo_count: images.length,
+        provider,
+        elapsed_seconds: elapsedSeconds,
+        validation_errors: validation.error_count,
+        validation_warnings: validation.warning_count,
+        approval_status: "draft" as BenchmarkApprovalStatus,
+      };
+      if (offlinePreview) {
+        const entry: BenchmarkEntry = {
+          benchmark_id: `bench-${Date.now()}`,
+          gcd_issue_id: payload.gcd_issue_id,
+          series_name: payload.series_name,
+          number: payload.number,
+          publisher_name: payload.publisher_name,
+          photo_count: payload.photo_count,
+          provider: payload.provider,
+          elapsed_seconds: payload.elapsed_seconds,
+          validation_errors: payload.validation_errors,
+          validation_warnings: payload.validation_warnings,
+          approval_status: "draft",
+          changeset_url: "",
+          notes: "",
+          created_at: new Date().toISOString(),
+        };
+        const updated = [entry, ...readOfflineBenchmarks()];
+        writeOfflineBenchmarks(updated);
+        setBenchmarkSummary(summarizeOfflineBenchmarks(updated));
+        setBenchmarksOpen(true);
+        setActionStatus(
+          `Logged session (${formatElapsedTime(elapsedSeconds)}) locally.`,
+        );
+        return;
+      }
+      await apiClient.createBenchmark(payload);
+      await refreshBenchmarks();
+      setBenchmarksOpen(true);
+      setActionStatus(
+        `Logged session (${formatElapsedTime(elapsedSeconds)}) for ${draft.series_name || "Untitled"} #${draft.number || "?"}.`,
+      );
+    } catch (err) {
+      setActionStatus(
+        err instanceof Error ? err.message : "Failed to log benchmark session.",
+      );
+    } finally {
+      setLoggingBenchmark(false);
+    }
+  };
+
+  const handleUpdateBenchmarkStatus = async (
+    benchmarkId: string,
+    status: BenchmarkApprovalStatus,
+  ) => {
+    try {
+      if (offlinePreview) {
+        const updated = readOfflineBenchmarks().map((b) =>
+          b.benchmark_id === benchmarkId ? { ...b, approval_status: status } : b,
+        );
+        writeOfflineBenchmarks(updated);
+        setBenchmarkSummary(summarizeOfflineBenchmarks(updated));
+        return;
+      }
+      await apiClient.updateBenchmark(benchmarkId, { approval_status: status });
+      await refreshBenchmarks();
+    } catch (err) {
+      setActionStatus(
+        err instanceof Error ? err.message : "Failed to update benchmark status.",
+      );
+    }
+  };
+
+  const handleDeleteBenchmark = async (benchmarkId: string) => {
+    try {
+      if (offlinePreview) {
+        const remaining = readOfflineBenchmarks().filter(
+          (b) => b.benchmark_id !== benchmarkId,
+        );
+        writeOfflineBenchmarks(remaining);
+        setBenchmarkSummary(summarizeOfflineBenchmarks(remaining));
+        return;
+      }
+      await apiClient.deleteBenchmark(benchmarkId);
+      await refreshBenchmarks();
+    } catch (err) {
+      setActionStatus(
+        err instanceof Error ? err.message : "Failed to delete benchmark entry.",
+      );
+    }
+  };
+
   const updateSequence = (
     idx: number,
     patch: Partial<SequenceDraft>,
@@ -858,6 +1143,132 @@ export function WorkbenchView({
 
   return (
     <div className="space-y-3">
+      {/* Session Benchmark Timer & Log Bar */}
+      <div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <span className="font-semibold text-slate-700">
+              Session Timer:
+            </span>
+            <span
+              data-testid="session-timer"
+              className="rounded-md bg-slate-900 px-2 py-0.5 font-mono text-xs font-bold text-amber-300 tabular-nums"
+            >
+              {formatElapsedTime(elapsedSeconds)}
+            </span>
+            <button
+              type="button"
+              onClick={() => setElapsedSeconds(0)}
+              className="rounded-md border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+            >
+              Reset
+            </button>
+            <button
+              type="button"
+              disabled={loggingBenchmark}
+              onClick={() => void handleLogBenchmark()}
+              className="rounded-md bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+            >
+              {loggingBenchmark ? "Logging..." : "Log Session"}
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setBenchmarksOpen((prev) => !prev);
+              if (!benchmarksOpen) void refreshBenchmarks();
+            }}
+            className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+              benchmarksOpen
+                ? "border-amber-400 bg-amber-50 text-amber-900"
+                : "border-slate-200 text-slate-700 hover:bg-slate-50"
+            }`}
+          >
+            Benchmarks ({benchmarkSummary?.total_logged ?? 0})
+          </button>
+        </div>
+
+        {benchmarksOpen && benchmarkSummary && (
+          <div className="mt-3 space-y-2.5 border-t border-slate-200 pt-3">
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600">
+              <span>
+                Avg Time:{" "}
+                <strong className="text-slate-900 tabular-nums">
+                  {formatElapsedTime(benchmarkSummary.avg_seconds_per_issue)}
+                </strong>
+              </span>
+              <span>
+                Median:{" "}
+                <strong className="text-slate-900 tabular-nums">
+                  {formatElapsedTime(benchmarkSummary.median_seconds_per_issue)}
+                </strong>
+              </span>
+              <span>
+                First-Pass Approval:{" "}
+                <strong className="text-emerald-700 tabular-nums">
+                  {benchmarkSummary.first_pass_approval_rate_pct.toFixed(1)}%
+                </strong>
+              </span>
+            </div>
+
+            {benchmarkSummary.entries.length === 0 ? (
+              <p className="text-center text-[11px] text-slate-500 py-2">
+                No benchmark sessions logged yet.
+              </p>
+            ) : (
+              <div className="max-h-48 space-y-1.5 overflow-y-auto">
+                {benchmarkSummary.entries.map((b) => (
+                  <div
+                    key={b.benchmark_id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-semibold text-slate-900">
+                        {b.series_name || "Untitled"} #{b.number || "?"}
+                      </span>{" "}
+                      <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                        · {formatElapsedTime(b.elapsed_seconds)}
+                      </span>{" "}
+                      <span className="text-[10px] text-slate-500">
+                        ({b.validation_errors} err / {b.validation_warnings} warn)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        aria-label={`Status for ${b.series_name || "Untitled"} #${b.number || "?"}`}
+                        value={b.approval_status}
+                        onChange={(e) =>
+                          void handleUpdateBenchmarkStatus(
+                            b.benchmark_id,
+                            e.target.value as BenchmarkApprovalStatus,
+                          )
+                        }
+                        className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-800"
+                      >
+                        <option value="draft">draft</option>
+                        <option value="submitted">submitted</option>
+                        <option value="approved">approved</option>
+                        <option value="revision_requested">
+                          revision_requested
+                        </option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteBenchmark(b.benchmark_id)}
+                        className="rounded border border-rose-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-50"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Mobile Pane Switcher */}
       <div className="grid grid-cols-3 gap-1 rounded-xl border border-slate-200 bg-white p-1 lg:hidden">
         {(
@@ -1227,6 +1638,17 @@ export function WorkbenchView({
                 </button>
                 <button
                   type="button"
+                  onClick={() => void handlePreviewCreatorLinks()}
+                  className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                    creatorPreviewOpen
+                      ? "border-emerald-400 bg-emerald-50 text-emerald-900"
+                      : "border-slate-200 text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  Check Creator Links
+                </button>
+                <button
+                  type="button"
                   onClick={() => void handleClonePrevious()}
                   className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
@@ -1283,6 +1705,96 @@ export function WorkbenchView({
                 </span>
               )}
             </div>
+
+            {creatorPreviewOpen && (
+              <div className="max-h-60 space-y-2 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-700">
+                    Creator Auto-Linking Preview
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {creatorPreviewLoading ? (
+                      <span className="text-[11px] text-slate-500">
+                        Checking local GCD...
+                      </span>
+                    ) : creatorPreview && creatorPreview.dump_loaded ? (
+                      <>
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                          {creatorPreview.exact_matches} exact
+                        </span>
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                          {creatorPreview.ambiguous_matches} ambiguous
+                        </span>
+                        <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                          {creatorPreview.unmatched_count} unmatched
+                        </span>
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setCreatorPreviewOpen(false)}
+                      className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+
+                {creatorPreview && !creatorPreview.dump_loaded ? (
+                  <p className="text-[11px] text-slate-600">
+                    GCD dump not loaded — offline creator preview unavailable.
+                  </p>
+                ) : creatorPreview ? (
+                  <div className="space-y-1.5">
+                    {creatorPreview.entries
+                      .filter((e) => e.status !== "skipped")
+                      .map((entry, idx) => {
+                        const badgeClass =
+                          entry.status === "exact"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : entry.status === "ambiguous"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-rose-100 text-rose-800";
+                        return (
+                          <div
+                            key={`${entry.field_path}-${entry.parsed_name}-${idx}`}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                          >
+                            <div className="min-w-0">
+                              <span
+                                className={`mr-1.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${badgeClass}`}
+                              >
+                                {entry.status}
+                              </span>
+                              <span className="font-semibold text-slate-900">
+                                {entry.parsed_name}
+                              </span>
+                              {entry.role_qualifier && (
+                                <span className="ml-1 text-[11px] text-slate-500">
+                                  ({entry.role_qualifier})
+                                </span>
+                              )}
+                              <span className="ml-2 font-mono text-[10px] text-slate-400">
+                                {entry.field_path}
+                              </span>
+                            </div>
+
+                            {entry.suggested_name && (
+                              <button
+                                type="button"
+                                onClick={() => handleFixCreatorName(entry)}
+                                className="shrink-0 rounded-md bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
+                              >
+                                Fix → {entry.suggested_name}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                ) : null}
+              </div>
+            )}
 
             {draftsOpen && (
               <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-2.5">
