@@ -11,6 +11,11 @@ from backend.harvesters.cache_store import (
     start_harvest_job,
     upsert_harvested_records,
 )
+from backend.harvesters.dnb_germany import harvest_dnb_germany
+from backend.harvesters.gap_report import (
+    export_global_gap_report,
+    generate_global_gap_report,
+)
 from backend.harvesters.matcher import (
     cross_match_harvested_with_gcd,
     harvested_record_to_issue_draft,
@@ -24,6 +29,7 @@ __all__ = [
     "sanitize_cql_query",
     "harvest_ndl_japan",
     "harvest_bnf_france",
+    "harvest_dnb_germany",
     "cross_match_harvested_with_gcd",
     "harvested_record_to_issue_draft",
     "run_harvester",
@@ -34,4 +40,6 @@ __all__ = [
     "start_harvest_job",
     "get_harvest_job",
     "cancel_harvest_job",
+    "generate_global_gap_report",
+    "export_global_gap_report",
 ]

@@ -772,11 +772,11 @@ class DumpReconcileResult(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Phase 2: National Legal-Deposit Harvesters (NDL Japan & BnF France SRU)
+# Phase 2: National Legal-Deposit Harvesters (NDL Japan, BnF France, DNB Germany)
 # ---------------------------------------------------------------------------
 
 
-HarvesterSource = Literal["ndl_japan", "bnf_france"]
+HarvesterSource = Literal["ndl_japan", "bnf_france", "dnb_germany"]
 
 
 class HarvestedComicRecord(BaseModel):
@@ -880,3 +880,37 @@ class HarvestCacheEntrySummary(BaseModel):
 class HarvestCacheOverview(BaseModel):
     entries: list[HarvestCacheEntrySummary] = Field(default_factory=list)
     active_jobs: list[HarvestJobStatus] = Field(default_factory=list)
+
+
+class GapReportPublisherRow(BaseModel):
+    publisher: str
+    total_cached: int = Field(default=0, ge=0)
+    in_gcd_count: int = Field(default=0, ge=0)
+    missing_count: int = Field(default=0, ge=0)
+    missing_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+
+
+class GapReportSourceSummary(BaseModel):
+    source: HarvesterSource
+    source_label: str
+    country_code: str
+    year: int
+    total_cached: int = Field(default=0, ge=0)
+    in_gcd_count: int = Field(default=0, ge=0)
+    missing_count: int = Field(default=0, ge=0)
+    missing_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    owned_in_collection_count: int = Field(default=0, ge=0)
+    top_publishers: list[GapReportPublisherRow] = Field(default_factory=list)
+
+
+class GlobalGapReport(BaseModel):
+    generated_at: datetime
+    year: int | None = None
+    gcd_dump_loaded: bool = False
+    collection_id: str | None = None
+    total_cached_records: int = Field(default=0, ge=0)
+    total_in_gcd: int = Field(default=0, ge=0)
+    total_missing: int = Field(default=0, ge=0)
+    overall_missing_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    owned_missing_overlap_count: int = Field(default=0, ge=0)
+    sources: list[GapReportSourceSummary] = Field(default_factory=list)

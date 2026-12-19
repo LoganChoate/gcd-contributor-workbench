@@ -591,5 +591,11 @@ describe("WorkbenchView", () => {
     expect(
       await screen.findByText(/Updated "J\. Remender" -> "Rick Remender"/i),
     ).toBeInTheDocument();
+
+    // Verify htmlFor/id accessibility on Issue Metadata labels
+    expect(screen.getByLabelText(/^Series Name$/i)).toHaveValue(
+      initialDraft.series_name,
+    );
+    expect(screen.getByLabelText(/^Issue Notes$/i)).toBeInTheDocument();
   });
 });

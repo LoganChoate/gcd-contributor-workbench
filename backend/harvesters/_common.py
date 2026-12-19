@@ -1,16 +1,18 @@
-"""Shared HTTP fetching, XXE XML safety checks, and ISBN helpers for harvesters."""
+"""Shared HTTP fetching, verified TLS, polite 429/503 backoff, XXE checks, and ISBN helpers."""
 
 from __future__ import annotations
 
 import importlib
 import re
+import ssl
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
 
-from shared.schemas.models import HarvestedComicRecord
+from shared.schemas.models import HarvestedComicRecord, HarvesterSource
 
 USER_AGENT = "GCD-Contributor-Workbench/0.1"
 DEFAULT_HTTP_TIMEOUT_SECONDS = 25.0
@@ -18,6 +20,18 @@ MAX_FEED_BYTES = 10 * 1024 * 1024  # 10 MiB safety bound
 
 _DTD_OR_ENTITY_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _ISBN_HYPHEN_RE = re.compile(r"[\s-]+")
+
+SOURCE_LABELS: dict[HarvesterSource, str] = {
+    "ndl_japan": "NDL Japan (National Diet Library · NDC 726.1)",
+    "bnf_france": "BnF France (Bibliothèque nationale · Dépôt Légal)",
+    "dnb_germany": "DNB Germany (Comics & Manga — DDC 741.5, CC0)",
+}
+
+SOURCE_COUNTRY_CODES: dict[HarvesterSource, str] = {
+    "ndl_japan": "jp",
+    "bnf_france": "fr",
+    "dnb_germany": "de",
+}
 
 
 class HarvesterError(Exception):
@@ -27,6 +41,10 @@ class HarvesterError(Exception):
         super().__init__(message)
         self.message = message
         self.code = code
+
+
+def get_source_label(source: HarvesterSource) -> str:
+    return SOURCE_LABELS.get(source, str(source))
 
 
 def normalize_isbn_digits(raw: str) -> str:
@@ -40,34 +58,81 @@ def normalize_isbn_digits(raw: str) -> str:
     return ""
 
 
+def build_verified_ssl_context() -> ssl.SSLContext:
+    """Create a verified TLS context preferring certifi's CA bundle when installed."""
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def _parse_retry_after_seconds(
+    exc: urllib.error.HTTPError,
+    *,
+    attempt: int,
+    backoff_base_seconds: float,
+) -> float:
+    raw_delay = backoff_base_seconds * (2**attempt)
+    if exc.headers is not None:
+        ra_val = exc.headers.get("Retry-After")
+        if ra_val is not None:
+            try:
+                raw_delay = float(str(ra_val).strip())
+            except ValueError:
+                pass
+    return max(0.5, min(15.0, raw_delay))
+
+
 def fetch_and_parse_xml(
     url: str,
     *,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     urlopen_fn: Callable[..., object] | None = None,
+    max_retries: int = 2,
+    backoff_base_seconds: float = 2.0,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> ET.Element:
-    """Fetch an HTTPS XML feed safely, reject DTD/ENTITY (XXE), and parse XML root."""
+    """Fetch an HTTPS XML feed safely with TLS verification, 429/503 backoff, and XXE rejection."""
     if not url.startswith("https://"):
         raise HarvesterError("Only HTTPS harvester endpoints are allowed.", code="HARVESTER_URL_ERROR")
 
-    opener = urlopen_fn or urllib.request.urlopen
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/xml, text/xml"})
+    ssl_ctx = build_verified_ssl_context() if urlopen_fn is None else None
+    sleep_impl = sleep_fn or time.sleep
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/xml, text/xml"},
+    )
 
-    try:
-        with opener(req, timeout=timeout) as resp:  # type: ignore[call-overload]
-            raw_bytes = resp.read(MAX_FEED_BYTES + 1)
-    except HarvesterError:
-        raise
-    except urllib.error.HTTPError as exc:
-        raise HarvesterError(
-            f"Upstream catalog returned HTTP {exc.code}.",
-            code="HARVESTER_NETWORK_ERROR",
-        ) from exc
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        raise HarvesterError(
-            f"Network error contacting upstream catalog: {exc}",
-            code="HARVESTER_NETWORK_ERROR",
-        ) from exc
+    raw_bytes: bytes | bytearray | None = None
+    for attempt in range(max(0, max_retries) + 1):
+        try:
+            if urlopen_fn is not None:
+                ctx_mgr = urlopen_fn(req, timeout=timeout)
+            else:
+                ctx_mgr = urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx)
+            with ctx_mgr as resp:  # type: ignore[attr-defined]
+                raw_bytes = resp.read(MAX_FEED_BYTES + 1)
+            break
+        except HarvesterError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 503) and attempt < max_retries:
+                delay = _parse_retry_after_seconds(
+                    exc, attempt=attempt, backoff_base_seconds=backoff_base_seconds
+                )
+                sleep_impl(delay)
+                continue
+            raise HarvesterError(
+                f"Upstream catalog returned HTTP {exc.code}.",
+                code="HARVESTER_NETWORK_ERROR",
+            ) from exc
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise HarvesterError(
+                f"Network error contacting upstream catalog: {exc}",
+                code="HARVESTER_NETWORK_ERROR",
+            ) from exc
 
     if not isinstance(raw_bytes, (bytes, bytearray)):
         raise HarvesterError("Upstream catalog returned non-binary payload.", code="HARVESTER_PARSE_ERROR")

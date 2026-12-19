@@ -655,7 +655,7 @@ export interface DumpReconcileResult {
   message: string;
 }
 
-export type HarvesterSource = "ndl_japan" | "bnf_france";
+export type HarvesterSource = "ndl_japan" | "bnf_france" | "dnb_germany";
 
 export interface HarvestedComicRecord {
   source: HarvesterSource;
@@ -762,4 +762,38 @@ export interface HarvestCacheEntrySummary {
 export interface HarvestCacheOverview {
   entries: HarvestCacheEntrySummary[];
   active_jobs: HarvestJobStatus[];
+}
+
+export interface GapReportPublisherRow {
+  publisher: string;
+  total_cached: number;
+  in_gcd_count: number;
+  missing_count: number;
+  missing_pct: number;
+}
+
+export interface GapReportSourceSummary {
+  source: HarvesterSource;
+  source_label: string;
+  country_code: string;
+  year: number;
+  total_cached: number;
+  in_gcd_count: number;
+  missing_count: number;
+  missing_pct: number;
+  owned_in_collection_count: number;
+  top_publishers: GapReportPublisherRow[];
+}
+
+export interface GlobalGapReport {
+  generated_at: string;
+  year?: number | null;
+  gcd_dump_loaded: boolean;
+  collection_id?: string | null;
+  total_cached_records: number;
+  total_in_gcd: number;
+  total_missing: number;
+  overall_missing_pct: number;
+  owned_missing_overlap_count: number;
+  sources: GapReportSourceSummary[];
 }

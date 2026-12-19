@@ -11,6 +11,7 @@ import unittest
 
 from backend.core.config import Settings
 from backend.harvesters.bnf_france import harvest_bnf_france
+from backend.harvesters.dnb_germany import harvest_dnb_germany
 from backend.harvesters.ndl_japan import harvest_ndl_japan
 from backend.harvesters.translator import translate_harvested_records
 from shared.schemas.models import HarvestedComicRecord
@@ -34,6 +35,13 @@ class LiveExternalFeedCanaries(unittest.TestCase):
         self.assertGreater(total, 0)
         self.assertGreater(len(records), 0)
         self.assertTrue(all(rec.title.strip() for rec in records))
+
+    def test_live_dnb_germany_sru_2025(self) -> None:
+        total, records, _query_desc = harvest_dnb_germany(year=2025, limit=3)
+        self.assertGreater(total, 0)
+        self.assertGreater(len(records), 0)
+        self.assertTrue(all(rec.title.strip() for rec in records))
+        self.assertTrue(all(rec.source == "dnb_germany" for rec in records))
 
     def test_live_gemini_flash_translation_reachability(self) -> None:
         settings = Settings.from_env()

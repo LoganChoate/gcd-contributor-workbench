@@ -51,6 +51,8 @@ from backend.api.main import (
     get_saved_draft,
     harvester_cache_browse,
     harvester_cache_summary,
+    harvester_gap_report,
+    harvester_gap_report_export,
     harvested_to_draft,
     health,
     import_collection,
@@ -101,6 +103,7 @@ from shared.schemas.models import (
     ExtractorProvider,
     ExtractorStatus,
     GcdEmailSyncRequest,
+    GlobalGapReport,
     HarvestCacheEntrySummary,
     HarvestCacheOverview,
     HarvestedComicRecord,
@@ -331,6 +334,8 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/harvesters/jobs/start",
             "/api/harvesters/jobs/{job_id}",
             "/api/harvesters/jobs/{job_id}/cancel",
+            "/api/harvesters/gap-report",
+            "/api/harvesters/gap-report/export",
             "/api/collections/import",
             "/api/collections",
             "/api/collections/{collection_id}",
@@ -1931,6 +1936,74 @@ class HarvestersApiTests(unittest.TestCase):
                 with self.assertRaises(NotFoundError) as nf_cancel:
                     cancel_harvester_job_route("missing-job")
                 self.assertEqual(nf_cancel.exception.code, "HARVEST_JOB_NOT_FOUND")
+
+    def test_create_app_router_isolation_and_gap_report_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+            custom_cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dump_path,
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+                allowed_origins=("https://custom.example.com",),
+            )
+            custom_app = create_app(custom_cfg)
+            self.assertIs(custom_app.state.settings, custom_cfg)
+            custom_paths = {getattr(r, "path", "") for r in custom_app.routes}
+            self.assertIn("/api/health", custom_paths)
+            self.assertIn("/api/harvesters/gap-report", custom_paths)
+            self.assertIn("/api/harvesters/gap-report/export", custom_paths)
+
+            sample_report = GlobalGapReport(
+                generated_at=datetime.now(timezone.utc),
+                year=2025,
+                gcd_dump_loaded=True,
+                collection_id="col-1",
+                total_cached_records=100,
+                total_in_gcd=40,
+                total_missing=60,
+                overall_missing_pct=60.0,
+                owned_missing_overlap_count=3,
+                sources=[],
+            )
+
+            def fake_loader(module_path: str, symbol_name: str) -> Any:
+                self.assertEqual(module_path, "backend.harvesters")
+                if symbol_name == "generate_global_gap_report":
+                    return lambda _wb, **_kw: sample_report
+                if symbol_name == "export_global_gap_report":
+                    def _exp(_wb: Path, *, fmt: str = "csv", **_kw: Any) -> tuple[str, str, str]:
+                        if fmt == "json":
+                            return ("gap.json", "application/json", '{"total_missing": 60}')
+                        if fmt == "markdown":
+                            return ("gap.md", "text/markdown; charset=utf-8", "# Gap Report\n")
+                        return ("gap.csv", "text/csv; charset=utf-8", "source,missing\nndl_japan,60\n")
+                    return _exp
+                raise AssertionError(symbol_name)
+
+            with patch.object(api_main, "app", custom_app), patch(
+                "backend.api.main._load_symbol", side_effect=fake_loader
+            ):
+                rep = harvester_gap_report(year=2025, collection_id="col-1")
+                self.assertEqual(rep.total_missing, 60)
+                self.assertEqual(rep.owned_missing_overlap_count, 3)
+
+                csv_resp = harvester_gap_report_export(format="csv", year=2025)
+                self.assertEqual(csv_resp.media_type, "text/csv; charset=utf-8")
+                self.assertIn("gap.csv", csv_resp.headers.get("content-disposition", ""))
+
+                json_resp = harvester_gap_report_export(format="json", year=2025)
+                self.assertEqual(json_resp.media_type, "application/json")
+
+                md_resp = harvester_gap_report_export(format="markdown", year=2025)
+                self.assertEqual(md_resp.media_type, "text/markdown; charset=utf-8")
+
+                with self.assertRaises(BadRequestError) as bad_fmt:
+                    harvester_gap_report_export(format="xlsx")
+                self.assertEqual(bad_fmt.exception.status_code, 400)
+                self.assertEqual(bad_fmt.exception.code, "INVALID_EXPORT_FORMAT")
 
 
 if __name__ == "__main__":

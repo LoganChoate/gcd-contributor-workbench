@@ -85,6 +85,7 @@ def harvest_ndl_japan(
     query: str = "",
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     urlopen_fn: Callable[..., object] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> tuple[int, list[HarvestedComicRecord], str]:
     """Query NDL Japan OpenSearch (NDC 726.1 manga) with pagination and search."""
     effective_month = month if month is not None else 1
@@ -118,7 +119,9 @@ def harvest_ndl_japan(
         f" · page={page} (cnt={limit}, idx={idx_start}){q_note}"
     )
 
-    root = fetch_and_parse_xml(url, timeout=timeout, urlopen_fn=urlopen_fn)
+    root = fetch_and_parse_xml(
+        url, timeout=timeout, urlopen_fn=urlopen_fn, sleep_fn=sleep_fn
+    )
 
     total_node = root.find(".//openSearch:totalResults", _NS)
     total_available = 0

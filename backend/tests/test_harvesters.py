@@ -10,17 +10,22 @@ import threading
 import time
 import unittest
 import urllib.error
+from email.message import Message
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from backend.collection import import_collection_bytes
 from backend.harvesters import (
     HarvesterError,
     browse_cached_harvest,
     cancel_harvest_job,
     cross_match_harvested_with_gcd,
+    export_global_gap_report,
+    generate_global_gap_report,
     get_cache_overview,
     get_harvest_job,
     harvest_bnf_france,
+    harvest_dnb_germany,
     harvest_ndl_japan,
     harvested_record_to_issue_draft,
     run_harvester,
@@ -112,6 +117,34 @@ _SAMPLE_BNF_SRU_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
   </srw:records>
 </srw:searchRetrieveResponse>
 """
+
+
+_SAMPLE_DNB_SRU_XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<searchRetrieveResponse xmlns="http://www.loc.gov/zing/srw/">
+  <version>1.1</version>
+  <numberOfRecords>5642</numberOfRecords>
+  <records>
+    <record>
+      <recordData>
+        <oai_dc:dc xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/"
+                   xmlns:dc="http://purl.org/dc/elements/1.1/"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <dc:title>Abenteuer in Berlin. Band 1</dc:title>
+          <dc:creator>Max Mustermann [Verfasser]</dc:creator>
+          <dc:creator>Anna Zeichnerin [Illustrator]</dc:creator>
+          <dc:creator>Otto Schmidt [\\xc3\\x9cbersetzer]</dc:creator>
+          <dc:publisher>Carlsen Comics</dc:publisher>
+          <dc:date>2025</dc:date>
+          <dc:language>ger</dc:language>
+          <dc:format>128 Seiten : Illustrationen</dc:format>
+          <dc:identifier xsi:type="tel:ISBN">978-3-551-71234-9 Broschur : EUR 12.00</dc:identifier>
+          <dc:identifier xsi:type="dnb:IDN">134567890X</dc:identifier>
+        </oai_dc:dc>
+      </recordData>
+    </record>
+  </records>
+</searchRetrieveResponse>
+""".replace(b"\\xc3\\x9c", "\u00dc".encode("utf-8"))
 
 
 class HarvesterTests(unittest.TestCase):
@@ -657,6 +690,212 @@ class HarvesterTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(failed_st.status, "failed")
             self.assertTrue(bool(failed_st.error_message))
+
+    def test_dnb_germany_sru_parsing_search_and_429_503_backoff(self) -> None:
+        # 1. DNB Germany XML parsing + CQL queries (text & ISBN)
+        captured_urls: list[str] = []
+
+        def fake_dnb_open(req, timeout=0):
+            captured_urls.append(req.full_url)
+            return _FakeHttpResponse(_SAMPLE_DNB_SRU_XML)
+
+        total, recs, qdesc = harvest_dnb_germany(
+            year=2025, limit=25, page=2, query='Berlin") or (num="hack', urlopen_fn=fake_dnb_open
+        )
+        self.assertEqual(total, 5642)
+        self.assertEqual(len(recs), 1)
+        rec = recs[0]
+        self.assertEqual(rec.source, "dnb_germany")
+        self.assertEqual(rec.country_code, "de")
+        self.assertEqual(rec.language_code, "ger")
+        self.assertEqual(rec.title, "Abenteuer in Berlin. Band 1")
+        self.assertEqual(rec.creators, ["Max Mustermann", "Anna Zeichnerin", "Otto Schmidt"])
+        self.assertEqual(rec.publisher, "Carlsen Comics")
+        self.assertEqual(rec.isbn, "9783551712349")
+        self.assertEqual(rec.source_record_id, "134567890X")
+        self.assertEqual(rec.source_url, "https://d-nb.info/134567890X")
+        self.assertEqual(rec.page_count, 128.0)
+        self.assertIn("sgt=741.5", qdesc)
+
+        qs_text = parse_qs(urlparse(captured_urls[-1]).query)
+        self.assertEqual(qs_text["startRecord"], ["26"])
+        self.assertEqual(qs_text["recordSchema"], ["oai_dc"])
+        self.assertNotIn('num="hack', qs_text["query"][0])
+
+        harvest_dnb_germany(
+            year=2025, query="978-3-551-71234-9", urlopen_fn=fake_dnb_open
+        )
+        qs_isbn = parse_qs(urlparse(captured_urls[-1]).query)
+        self.assertIn('num="9783551712349"', qs_isbn["query"][0])
+
+        # 2. run_harvester + IssueDraft original-language fidelity for dnb_germany
+        res = run_harvester(
+            HarvestRequest(source="dnb_germany", year=2025, limit=25, page=1),
+            urlopen_fn=fake_dnb_open,
+        )
+        self.assertIn("DNB Germany", res.source_label)
+        draft = harvested_record_to_issue_draft(res.records[0])
+        self.assertEqual(draft.series_name, "Abenteuer in Berlin. Band 1")
+        self.assertEqual(draft.isbn, "9783551712349")
+        self.assertEqual(draft.page_count, 128.0)
+
+        # 3. Polite HTTP 429 + 503 exponential backoff & Retry-After clamping
+        sleep_calls: list[float] = []
+        attempts = {"n": 0}
+
+        def backoff_open(req, timeout=0):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                hdr = Message()
+                hdr["Retry-After"] = "30"  # should clamp to 15.0s
+                raise urllib.error.HTTPError(
+                    req.full_url, 429, "Too Many Requests", hdr, None
+                )
+            if attempts["n"] == 2:
+                raise urllib.error.HTTPError(
+                    req.full_url, 503, "Busy", Message(), None
+                )
+            return _FakeHttpResponse(_SAMPLE_DNB_SRU_XML)
+
+        root = fetch_and_parse_xml(
+            "https://services.dnb.de/sru/dnb?version=1.1",
+            urlopen_fn=backoff_open,
+            max_retries=2,
+            backoff_base_seconds=2.0,
+            sleep_fn=sleep_calls.append,
+        )
+        self.assertIsNotNone(root)
+        # attempt 0: Retry-After=30 clamped to 15.0; attempt 1: 2.0 * 2**1 = 4.0
+        self.assertEqual(sleep_calls, [15.0, 4.0])
+
+        # Exhausted 429 retries raise HARVESTER_NETWORK_ERROR
+        sleep_calls_2: list[float] = []
+
+        def always_429(req, timeout=0):
+            hdr = Message()
+            hdr["Retry-After"] = "0.1"  # clamped up to 0.5s
+            raise urllib.error.HTTPError(req.full_url, 429, "Limited", hdr, None)
+
+        with self.assertRaises(HarvesterError) as ctx_429:
+            fetch_and_parse_xml(
+                "https://services.dnb.de/sru/dnb?version=1.1",
+                urlopen_fn=always_429,
+                max_retries=1,
+                sleep_fn=sleep_calls_2.append,
+            )
+        self.assertEqual(ctx_429.exception.code, "HARVESTER_NETWORK_ERROR")
+        self.assertEqual(sleep_calls_2, [0.5])
+
+    def test_global_gap_report_collection_overlap_and_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            wb_path = tmp / "workbench.db"
+            dump_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+
+            # Empty DB returns clean empty report
+            empty_rep = generate_global_gap_report(wb_path, dump_path=dump_path)
+            self.assertEqual(empty_rep.total_cached_records, 0)
+            self.assertTrue(empty_rep.gcd_dump_loaded)
+
+            # Seed cached records across all 3 national libraries
+            upsert_harvested_records(
+                wb_path,
+                [
+                    HarvestedComicRecord(
+                        source="ndl_japan",
+                        source_record_id="jp-1",
+                        country_code="jp",
+                        language_code="ja",
+                        title="Manga 1",
+                        publisher="Kodansha",
+                        isbn="9784065301111",
+                        in_gcd=False,
+                    ),
+                    HarvestedComicRecord(
+                        source="ndl_japan",
+                        source_record_id="jp-2",
+                        country_code="jp",
+                        language_code="ja",
+                        title="Manga 2",
+                        publisher="Kodansha",
+                        isbn="9784065302222",
+                        in_gcd=True,
+                        matched_gcd_issue_id=10001,
+                        match_method="isbn",
+                    ),
+                ],
+                source="ndl_japan",
+                year=2025,
+                month=11,
+            )
+            upsert_harvested_records(
+                wb_path,
+                [
+                    HarvestedComicRecord(
+                        source="dnb_germany",
+                        source_record_id="de-1",
+                        country_code="de",
+                        language_code="ger",
+                        title="Comic DE",
+                        publisher="=FORMULA_PUB",
+                        isbn="9783551712349",
+                        in_gcd=False,
+                    ),
+                ],
+                source="dnb_germany",
+                year=2025,
+            )
+
+            # Import user collection owning German missing comic ISBN (9783551712349)
+            csv_bytes = (
+                "Series,Issue,Publisher,Release Date,ISBN\n"
+                "Abenteuer in Berlin,1,Carlsen,2025,978-3-551-71234-9\n"
+            ).encode("utf-8")
+            col = import_collection_bytes(csv_bytes, "owned.csv", dump_path, wb_path)
+
+            rep = generate_global_gap_report(
+                wb_path,
+                year=2025,
+                collection_id=col.collection_id,
+                dump_path=dump_path,
+            )
+            self.assertEqual(rep.total_cached_records, 3)
+            self.assertEqual(rep.total_in_gcd, 1)
+            self.assertEqual(rep.total_missing, 2)
+            self.assertEqual(rep.overall_missing_pct, 66.7)
+            self.assertEqual(rep.owned_missing_overlap_count, 1)
+            by_src = {s.source: s for s in rep.sources}
+            self.assertEqual(by_src["dnb_germany"].owned_in_collection_count, 1)
+            self.assertEqual(by_src["ndl_japan"].owned_in_collection_count, 0)
+            self.assertEqual(by_src["ndl_japan"].top_publishers[0].publisher, "Kodansha")
+
+            # Export CSV (formula neutralized), JSON, Markdown, and reject invalid format
+            fn_csv, mt_csv, body_csv = export_global_gap_report(
+                wb_path, fmt="csv", year=2025, collection_id=col.collection_id
+            )
+            self.assertEqual(fn_csv, "gcd_global_gap_report_2025.csv")
+            self.assertIn("text/csv", mt_csv)
+            self.assertIn("'=FORMULA_PUB", body_csv)
+
+            fn_json, mt_json, body_json = export_global_gap_report(
+                wb_path, fmt="json", year=2025, collection_id=col.collection_id
+            )
+            self.assertEqual(fn_json, "gcd_global_gap_report_2025.json")
+            self.assertIn("application/json", mt_json)
+            parsed_json = json.loads(body_json)
+            self.assertEqual(parsed_json["owned_missing_overlap_count"], 1)
+
+            fn_md, mt_md, body_md = export_global_gap_report(
+                wb_path, fmt="markdown", year=2025, collection_id=col.collection_id
+            )
+            self.assertEqual(fn_md, "gcd_global_gap_report_2025.md")
+            self.assertIn("text/markdown", mt_md)
+            self.assertIn("| Source | Country |", body_md)
+            self.assertIn("DNB Germany", body_md)
+
+            with self.assertRaises(HarvesterError) as ctx_fmt:
+                export_global_gap_report(wb_path, fmt="xlsx")
+            self.assertEqual(ctx_fmt.exception.code, "INVALID_EXPORT_FORMAT")
 
 
 if __name__ == "__main__":

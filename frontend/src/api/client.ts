@@ -24,6 +24,7 @@ import type {
   GcdEmailSyncRequest,
   GcdEmailSyncResult,
   GcdSearchResult,
+  GlobalGapReport,
   HarvestCacheOverview,
   HarvestedComicRecord,
   HarvesterSource,
@@ -593,5 +594,30 @@ export const apiClient = {
       `/harvesters/jobs/${encodeURIComponent(jobId)}/cancel`,
       { method: "POST" }
     );
+  },
+
+  getHarvesterGapReport(params?: {
+    year?: number;
+    collection_id?: string;
+  }): Promise<GlobalGapReport> {
+    const search = new URLSearchParams();
+    if (params?.year !== undefined) search.set("year", String(params.year));
+    if (params?.collection_id) search.set("collection_id", params.collection_id);
+    const qs = search.toString();
+    return requestJson<GlobalGapReport>(
+      `/harvesters/gap-report${qs ? `?${qs}` : ""}`,
+    );
+  },
+
+  getHarvesterGapReportExportUrl(params: {
+    format: "csv" | "json" | "markdown";
+    year?: number;
+    collection_id?: string;
+  }): string {
+    const search = new URLSearchParams();
+    search.set("format", params.format);
+    if (params.year !== undefined) search.set("year", String(params.year));
+    if (params.collection_id) search.set("collection_id", params.collection_id);
+    return `${API_BASE_URL}/harvesters/gap-report/export?${search.toString()}`;
   },
 };

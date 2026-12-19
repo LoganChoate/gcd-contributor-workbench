@@ -16,9 +16,11 @@ from backend.gcd_db.exceptions import GcdDbError
 from backend.harvesters._common import (
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     HarvesterError,
+    get_source_label,
     translate_records_safe,
 )
 from backend.harvesters.bnf_france import harvest_bnf_france
+from backend.harvesters.dnb_germany import harvest_dnb_germany
 from backend.harvesters.ndl_japan import harvest_ndl_japan
 from shared.schemas.models import (
     HarvestCacheEntrySummary,
@@ -352,11 +354,7 @@ def browse_cached_harvest(
     safe_page = max(1, page)
     safe_limit = max(1, min(100, limit))
     clean_q = (query or "").strip()
-    source_label = (
-        "NDL Japan (National Diet Library · NDC 726.1)"
-        if source == "ndl_japan"
-        else "BnF France (Bibliothèque nationale · Dépôt Légal)"
-    )
+    source_label = get_source_label(source)
 
     def _empty_result() -> HarvestRunResult:
         return HarvestRunResult(
@@ -789,6 +787,7 @@ def _run_harvest_job_worker(
                         return
 
                 try:
+                    eff_sleep = sleep_fn if sleep_fn is not None else cancel_event.wait
                     if request.source == "ndl_japan":
                         src_total, raw_records, _ = _fetch_page_with_retry(
                             lambda m=month_val, p=page: harvest_ndl_japan(
@@ -798,6 +797,7 @@ def _run_harvest_job_worker(
                                 page=p,
                                 timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
                                 urlopen_fn=urlopen_fn,
+                                sleep_fn=eff_sleep,
                             ),
                             sleep_fn,
                             cancel_event,
@@ -805,7 +805,7 @@ def _run_harvest_job_worker(
                         if month_val is not None and src_total > 0:
                             month_estimates[month_val] = src_total
                             total_estimated = sum(month_estimates.values())
-                    else:
+                    elif request.source == "bnf_france":
                         src_total, raw_records, _ = _fetch_page_with_retry(
                             lambda p=page: harvest_bnf_france(
                                 year=request.year,
@@ -813,11 +813,30 @@ def _run_harvest_job_worker(
                                 page=p,
                                 timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
                                 urlopen_fn=urlopen_fn,
+                                sleep_fn=eff_sleep,
                             ),
                             sleep_fn,
                             cancel_event,
                         )
                         total_estimated = max(total_estimated, src_total)
+                    elif request.source == "dnb_germany":
+                        src_total, raw_records, _ = _fetch_page_with_retry(
+                            lambda p=page: harvest_dnb_germany(
+                                year=request.year,
+                                limit=request.page_size,
+                                page=p,
+                                timeout=DEFAULT_HTTP_TIMEOUT_SECONDS,
+                                urlopen_fn=urlopen_fn,
+                                sleep_fn=eff_sleep,
+                            ),
+                            sleep_fn,
+                            cancel_event,
+                        )
+                        total_estimated = max(total_estimated, src_total)
+                    else:
+                        raise HarvesterError(
+                            f"Unsupported harvester source '{request.source}'."
+                        )
                     consecutive_failures = 0
                 except HarvesterError as exc:
                     consecutive_failures += 1

@@ -62,6 +62,7 @@ def harvest_bnf_france(
     query: str = "",
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     urlopen_fn: Callable[..., object] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> tuple[int, list[HarvestedComicRecord], str]:
     """Query BnF Catalogue Général SRU for legal-deposit bandes dessinées with pagination & search."""
     cql_clauses = [f'(bib.subject all "bandes dessinées") and (bib.date = "{year}")']
@@ -95,7 +96,9 @@ def harvest_bnf_france(
         f" · page={page} (max={limit}, start={start_record}){q_note}"
     )
 
-    root = fetch_and_parse_xml(url, timeout=timeout, urlopen_fn=urlopen_fn)
+    root = fetch_and_parse_xml(
+        url, timeout=timeout, urlopen_fn=urlopen_fn, sleep_fn=sleep_fn
+    )
 
     total_node = root.find(".//srw:numberOfRecords", _NS)
     total_available = 0

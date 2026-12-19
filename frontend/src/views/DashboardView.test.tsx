@@ -410,4 +410,142 @@ describe("DashboardView", () => {
       ).not.toBeInTheDocument();
     });
   });
+
+  it("supports DNB Germany harvester source and Global Coverage Gap Report panel + exports", async () => {
+    vi.spyOn(apiClient, "getAuditLatest").mockResolvedValue(SAMPLE_AUDIT_SUMMARY);
+    vi.spyOn(apiClient, "getAuditHistory").mockResolvedValue(SAMPLE_HISTORY);
+    vi.spyOn(apiClient, "getDumpStatus").mockResolvedValue(SAMPLE_DUMP_STATUS);
+    vi.spyOn(apiClient, "listCollections").mockResolvedValue([]);
+    vi.spyOn(apiClient, "getAuditTargets").mockResolvedValue([]);
+    vi.spyOn(apiClient, "getHarvesterCacheSummary").mockResolvedValue({
+      entries: [],
+      active_jobs: [],
+    });
+
+    const runSpy = vi.spyOn(apiClient, "runHarvester").mockResolvedValue({
+      source: "dnb_germany",
+      source_label: "DNB Germany (Comics & Manga — DDC 741.5, CC0)",
+      query_description: "sgt=741.5 and jhr=2025 and mat=books",
+      total_available_at_source: 5642,
+      fetched_count: 1,
+      already_in_gcd_count: 0,
+      missing_from_gcd_count: 1,
+      missing_pct: 100.0,
+      gcd_dump_loaded: true,
+      harvested_at: "2026-12-19T15:30:00Z",
+      page: 1,
+      page_size: 25,
+      total_pages: 226,
+      has_next_page: true,
+      has_prev_page: false,
+      warnings: [],
+      records: [
+        {
+          source: "dnb_germany",
+          source_record_id: "135790001",
+          source_url: "https://d-nb.info/135790001",
+          country_code: "de",
+          language_code: "ger",
+          title: "Die Chroniken von Azur",
+          title_transcription: "",
+          title_romaji: "",
+          title_english: "The Chronicles of Azure",
+          translation_source: "gemini",
+          series_title: "Die Chroniken von Azur",
+          volume_or_number: "1",
+          publisher: "Carlsen Comics",
+          publication_date: "2025",
+          isbn: "9783551789001",
+          page_count: 144,
+          creators: ["Max Mustermann"],
+          in_gcd: false,
+          matched_gcd_issue_id: null,
+          match_method: "none",
+        },
+      ],
+    });
+
+    const gapReportSpy = vi
+      .spyOn(apiClient, "getHarvesterGapReport")
+      .mockResolvedValue({
+        generated_at: "2026-12-19T15:30:00Z",
+        year: null,
+        gcd_dump_loaded: true,
+        collection_id: null,
+        total_cached_records: 1000,
+        total_in_gcd: 400,
+        total_missing: 600,
+        overall_missing_pct: 60.0,
+        owned_missing_overlap_count: 12,
+        sources: [
+          {
+            source: "dnb_germany",
+            source_label: "DNB Germany (Comics & Manga — DDC 741.5, CC0)",
+            country_code: "de",
+            year: 2025,
+            total_cached: 1000,
+            in_gcd_count: 400,
+            missing_count: 600,
+            missing_pct: 60.0,
+            owned_in_collection_count: 12,
+            top_publishers: [
+              {
+                publisher: "Carlsen Comics",
+                total_cached: 200,
+                in_gcd_count: 50,
+                missing_count: 150,
+                missing_pct: 75.0,
+              },
+            ],
+          },
+        ],
+      });
+
+    render(
+      <DashboardView offlinePreview={false} onOpenWorkbench={vi.fn()} />,
+    );
+
+    const dnbBtn = await screen.findByRole("button", {
+      name: /DNB Germany/i,
+    });
+    fireEvent.click(dnbBtn);
+    fireEvent.click(screen.getByRole("button", { name: /Run Live Harvest/i }));
+
+    await waitFor(() => {
+      expect(runSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ source: "dnb_germany", month: null }),
+      );
+    });
+    expect(await screen.findByText("Die Chroniken von Azur")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "DNB ↗" })).toHaveAttribute(
+      "href",
+      "https://d-nb.info/135790001",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Global Gap Report/i }),
+    );
+    await waitFor(() => {
+      expect(gapReportSpy).toHaveBeenCalledTimes(1);
+    });
+
+    expect(
+      await screen.findByText(/Global Coverage Gap Report/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/600 \(60\.0%\)/)).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /Export Markdown \(gcd-tech\)/i }),
+    ).toHaveAttribute(
+      "href",
+      expect.stringContaining("/harvesters/gap-report/export?format=markdown"),
+    );
+    expect(screen.getByRole("link", { name: /Export CSV/i })).toHaveAttribute(
+      "href",
+      expect.stringContaining("/harvesters/gap-report/export?format=csv"),
+    );
+    expect(screen.getByRole("link", { name: /Export JSON/i })).toHaveAttribute(
+      "href",
+      expect.stringContaining("/harvesters/gap-report/export?format=json"),
+    );
+  });
 });

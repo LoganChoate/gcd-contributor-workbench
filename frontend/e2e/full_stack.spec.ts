@@ -76,10 +76,7 @@ test.describe("GCD Contributor Workbench Full-Stack E2E", () => {
     await expect(page.getByText(/Cached 2025:/i)).toBeVisible();
 
     await page.getByRole("button", { name: /Open Draft/i }).first().click();
-    const seriesInput = page
-      .locator("label", { hasText: /^Series Name$/i })
-      .locator("xpath=following-sibling::input[1]");
-    await expect(seriesInput).toHaveValue(/進撃の巨人/);
+    await expect(page.getByLabel(/^Series Name$/i)).toHaveValue(/進撃の巨人/);
 
     guards.assertClean();
   });
@@ -119,11 +116,7 @@ test.describe("GCD Contributor Workbench Full-Stack E2E", () => {
     await page.goto("/");
 
     await page.getByRole("button", { name: "Indexing Studio" }).click();
-    const notesField = page
-      .locator("div")
-      .filter({ has: page.locator("label", { hasText: /^Issue Notes$/i }) })
-      .locator("textarea")
-      .first();
+    const notesField = page.getByLabel(/^Issue Notes$/i);
     await notesField.fill("E2E verified physical copy");
 
     await expect(page.locator("pre").filter({ hasText: "E2E verified physical copy" })).toBeVisible();

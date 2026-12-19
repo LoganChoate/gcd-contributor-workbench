@@ -18,7 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 from backend.auditor import run_audit_snapshot  # noqa: E402
 from backend.gcd_db import build_fts_sidecar  # noqa: E402
 from backend.harvesters import _common as harvester_common  # noqa: E402
-from backend.harvesters import bnf_france, ndl_japan, translator  # noqa: E402
+from backend.harvesters import bnf_france, dnb_germany, ndl_japan, translator  # noqa: E402
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite  # noqa: E402
 
 
@@ -124,6 +124,7 @@ def main() -> None:
         harvester_common.fetch_and_parse_xml = _stub_fetch_and_parse_xml
         ndl_japan.fetch_and_parse_xml = _stub_fetch_and_parse_xml
         bnf_france.fetch_and_parse_xml = _stub_fetch_and_parse_xml
+        dnb_germany.fetch_and_parse_xml = _stub_fetch_and_parse_xml
         translator._call_gemini_text_with_fallback = _stub_gemini_text
 
         # Configure env BEFORE importing backend.api.main so module-level app mounts the temp DBs

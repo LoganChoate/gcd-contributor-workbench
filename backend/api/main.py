@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Annotated, Any, Callable, Literal
 
 from fastapi import (
+    APIRouter,
     BackgroundTasks,
     FastAPI,
     File,
@@ -61,6 +62,7 @@ from shared.schemas.models import (
     GcdEmailSyncRequest,
     GcdEmailSyncResult,
     GcdSearchResult,
+    GlobalGapReport,
     HarvestCacheOverview,
     HarvestedComicRecord,
     HarvesterSource,
@@ -120,6 +122,9 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+router = APIRouter()
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI application."""
     cfg = settings or get_settings()
@@ -168,10 +173,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             reconcile_benchmarks_with_dump(cfg.workbench_db_path, initial_dump)
         except Exception:
             pass
+    application.include_router(router)
     return application
-
-
-app = create_app()
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +238,7 @@ class DumpIngestRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/health")
+@router.get("/api/health")
 def health() -> dict[str, object]:
     """Return service health and whether a GCD SQLite dump is loaded."""
     dump_path_raw = os.getenv("GCD_SQLITE_PATH")
@@ -276,7 +279,7 @@ def _run_background_audit(dump_path: Path, workbench_db_path: Path) -> None:
         job_state["last_updated"] = datetime.now(timezone.utc).isoformat()
 
 
-@app.post("/api/dumps/ingest")
+@router.post("/api/dumps/ingest")
 async def ingest_dump(
     background_tasks: BackgroundTasks,
     request: Request,
@@ -492,13 +495,13 @@ def _build_dump_status_payload(
     }
 
 
-@app.get("/api/dumps/status")
+@router.get("/api/dumps/status")
 def dump_status() -> dict[str, Any]:
     """Return current dump metadata, schema compatibility report, and background job progress."""
     return _build_dump_status_payload(_active_settings(), force_reconcile=False)
 
 
-@app.post("/api/dumps/scan")
+@router.post("/api/dumps/scan")
 def scan_dumps() -> dict[str, Any]:
     """Scan watch directory for new .zip/.db dumps, auto-extract, and reconcile."""
     return _build_dump_status_payload(_active_settings(), force_reconcile=True)
@@ -509,7 +512,7 @@ def scan_dumps() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/audit/latest", response_model=AuditSnapshotSummary)
+@router.get("/api/audit/latest", response_model=AuditSnapshotSummary)
 def audit_latest() -> AuditSnapshotSummary:
     cfg = _active_settings()
     get_latest = _load_symbol("backend.auditor", "get_latest_snapshot")
@@ -522,7 +525,7 @@ def audit_latest() -> AuditSnapshotSummary:
     return snapshot
 
 
-@app.get("/api/audit/history", response_model=list[AuditSnapshotHistoryPoint])
+@router.get("/api/audit/history", response_model=list[AuditSnapshotHistoryPoint])
 def audit_history() -> list[AuditSnapshotHistoryPoint]:
     cfg = _active_settings()
     get_history = _load_symbol("backend.auditor", "get_snapshot_history")
@@ -532,7 +535,7 @@ def audit_history() -> list[AuditSnapshotHistoryPoint]:
 _ALLOWED_AUDIT_MODES = frozenset({"all", "backlog", "precision"})
 
 
-@app.get("/api/audit/targets", response_model=list[ImpactTarget])
+@router.get("/api/audit/targets", response_model=list[ImpactTarget])
 def audit_targets(
     publisher: Annotated[str | None, Query()] = None,
     decade: Annotated[str | None, Query()] = None,
@@ -577,7 +580,7 @@ def audit_targets(
     return query_targets(cfg.workbench_db_path, **kwargs)
 
 
-@app.post(
+@router.post(
     "/api/audit/targets/{gcd_issue_id}/forum-request",
     response_model=ForumVerificationRequest,
 )
@@ -595,7 +598,7 @@ def audit_forum_request(gcd_issue_id: int) -> ForumVerificationRequest:
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/gcd/search", response_model=list[GcdSearchResult])
+@router.get("/api/gcd/search", response_model=list[GcdSearchResult])
 def gcd_search(
     q: Annotated[str, Query()] = "",
     entity_type: Annotated[str | None, Query()] = None,
@@ -611,7 +614,7 @@ def gcd_search(
     )
 
 
-@app.get("/api/gcd/issues/{gcd_issue_id}/draft", response_model=IssueDraft)
+@router.get("/api/gcd/issues/{gcd_issue_id}/draft", response_model=IssueDraft)
 def gcd_issue_draft(gcd_issue_id: int) -> IssueDraft:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -625,7 +628,7 @@ def gcd_issue_draft(gcd_issue_id: int) -> IssueDraft:
     return draft
 
 
-@app.get(
+@router.get(
     "/api/gcd/issues/{gcd_issue_id}/clone-previous",
     response_model=IssueDraft,
 )
@@ -647,7 +650,7 @@ def gcd_clone_previous(gcd_issue_id: int) -> IssueDraft:
 # ---------------------------------------------------------------------------
 
 
-@app.post("/api/validate", response_model=ValidationReport)
+@router.post("/api/validate", response_model=ValidationReport)
 def validate_draft(draft: IssueDraft) -> ValidationReport:
     validate_fn = _load_symbol("backend.validator", "validate_issue_draft")
     return validate_fn(draft)
@@ -684,7 +687,7 @@ def _build_extractor_config(
     )
 
 
-@app.get("/api/extract/status", response_model=ExtractorStatus)
+@router.get("/api/extract/status", response_model=ExtractorStatus)
 def extract_status() -> ExtractorStatus:
     cfg = _active_settings()
     status_fn = _load_symbol("backend.extractor", "get_extractor_status")
@@ -735,7 +738,7 @@ def _seed_base_draft_from_previous(
     return base_draft.model_copy(update=updates) if updates else base_draft
 
 
-@app.post("/api/extract", response_model=ExtractionResult)
+@router.post("/api/extract", response_model=ExtractionResult)
 async def extract_draft(
     images: list[UploadFile] = File(...),
     gcd_issue_id: int | None = Form(default=None),
@@ -813,13 +816,13 @@ async def extract_draft(
 # ---------------------------------------------------------------------------
 
 
-@app.post("/api/export/tsv", response_model=TsvExportBundle)
+@router.post("/api/export/tsv", response_model=TsvExportBundle)
 def export_tsv(draft: IssueDraft) -> TsvExportBundle:
     export_fn = _load_symbol("backend.exporter", "export_issue_tsv_bundle")
     return export_fn(draft)
 
 
-@app.post("/api/import/tsv", response_model=IssueDraft)
+@router.post("/api/import/tsv", response_model=IssueDraft)
 async def import_tsv(
     issue_tsv: UploadFile = File(...),
     sequences_tsv: UploadFile | None = File(default=None),
@@ -838,7 +841,7 @@ _MAX_STRUCTURED_BYTES = 5 * 1024 * 1024
 _ALLOWED_STRUCTURED_EXTENSIONS = frozenset({".json", ".yaml", ".yml"})
 
 
-@app.post("/api/export/structured", response_model=StructuredExportBundle)
+@router.post("/api/export/structured", response_model=StructuredExportBundle)
 def export_structured(
     draft: IssueDraft,
     format: Annotated[Literal["json", "yaml"], Query()] = "json",
@@ -847,7 +850,7 @@ def export_structured(
     return export_fn(draft, fmt=format)
 
 
-@app.post("/api/import/structured", response_model=IssueDraft)
+@router.post("/api/import/structured", response_model=IssueDraft)
 async def import_structured(
     file: UploadFile = File(...),
 ) -> IssueDraft:
@@ -896,7 +899,7 @@ def _call_drafts(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         raise
 
 
-@app.get("/api/drafts", response_model=list[SavedDraftSummary])
+@router.get("/api/drafts", response_model=list[SavedDraftSummary])
 def get_drafts(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -906,28 +909,28 @@ def get_drafts(
     return _call_drafts(list_fn, cfg.workbench_db_path, limit=limit, offset=offset)
 
 
-@app.post("/api/drafts", response_model=IssueDraft)
+@router.post("/api/drafts", response_model=IssueDraft)
 def create_or_save_draft(draft: IssueDraft) -> IssueDraft:
     cfg = _active_settings()
     save_fn = _load_symbol("backend.drafts", "save_draft")
     return _call_drafts(save_fn, cfg.workbench_db_path, draft)
 
 
-@app.get("/api/drafts/{draft_id}", response_model=IssueDraft)
+@router.get("/api/drafts/{draft_id}", response_model=IssueDraft)
 def get_saved_draft(draft_id: str) -> IssueDraft:
     cfg = _active_settings()
     get_fn = _load_symbol("backend.drafts", "get_draft")
     return _call_drafts(get_fn, cfg.workbench_db_path, draft_id)
 
 
-@app.put("/api/drafts/{draft_id}", response_model=IssueDraft)
+@router.put("/api/drafts/{draft_id}", response_model=IssueDraft)
 def update_saved_draft(draft_id: str, draft: IssueDraft) -> IssueDraft:
     cfg = _active_settings()
     save_fn = _load_symbol("backend.drafts", "save_draft")
     return _call_drafts(save_fn, cfg.workbench_db_path, draft, draft_id=draft_id)
 
 
-@app.delete("/api/drafts/{draft_id}")
+@router.delete("/api/drafts/{draft_id}")
 def delete_saved_draft(draft_id: str) -> dict[str, object]:
     cfg = _active_settings()
     delete_fn = _load_symbol("backend.drafts", "delete_draft")
@@ -1011,7 +1014,7 @@ async def _validate_and_read_collection_upload(
     return safe_name, content, dump_path
 
 
-@app.post("/api/collections/import", response_model=CollectionSummary)
+@router.post("/api/collections/import", response_model=CollectionSummary)
 async def import_collection(
     file: UploadFile = File(...),
     name: Annotated[str | None, Form()] = None,
@@ -1033,7 +1036,7 @@ async def import_collection(
     )
 
 
-@app.post("/api/collections/{collection_id}/sync", response_model=CollectionSyncResult)
+@router.post("/api/collections/{collection_id}/sync", response_model=CollectionSyncResult)
 async def sync_collection(
     collection_id: str,
     file: UploadFile = File(...),
@@ -1053,21 +1056,21 @@ async def sync_collection(
     )
 
 
-@app.get("/api/collections", response_model=list[CollectionSummary])
+@router.get("/api/collections", response_model=list[CollectionSummary])
 def get_collections() -> list[CollectionSummary]:
     cfg = _active_settings()
     list_fn = _load_symbol("backend.collection", "list_collections")
     return _call_collection(list_fn, cfg.workbench_db_path)
 
 
-@app.get("/api/collections/{collection_id}", response_model=CollectionSummary)
+@router.get("/api/collections/{collection_id}", response_model=CollectionSummary)
 def get_collection(collection_id: str) -> CollectionSummary:
     cfg = _active_settings()
     get_fn = _load_symbol("backend.collection", "get_collection_summary")
     return _call_collection(get_fn, cfg.workbench_db_path, collection_id)
 
 
-@app.get("/api/collections/{collection_id}/items", response_model=CollectionItemsPage)
+@router.get("/api/collections/{collection_id}/items", response_model=CollectionItemsPage)
 def get_collection_items(
     collection_id: str,
     match_status: Annotated[str | None, Query()] = None,
@@ -1106,7 +1109,7 @@ def get_collection_items(
     )
 
 
-@app.post(
+@router.post(
     "/api/collections/{collection_id}/items/{item_id}/confirm",
     response_model=CollectionItemRecord,
 )
@@ -1133,7 +1136,7 @@ def confirm_collection_item(
     )
 
 
-@app.post(
+@router.post(
     "/api/collections/{collection_id}/series/confirm",
     response_model=CollectionConfirmSeriesResponse,
 )
@@ -1151,7 +1154,7 @@ def confirm_collection_series(
     )
 
 
-@app.get("/api/collections/{collection_id}/export")
+@router.get("/api/collections/{collection_id}/export")
 def export_collection(
     collection_id: str,
     format: Annotated[str, Query()] = "csv",
@@ -1180,7 +1183,7 @@ def export_collection(
     )
 
 
-@app.delete("/api/collections/{collection_id}")
+@router.delete("/api/collections/{collection_id}")
 def delete_collection_route(collection_id: str) -> dict[str, object]:
     cfg = _active_settings()
     delete_fn = _load_symbol("backend.collection", "delete_collection")
@@ -1198,7 +1201,7 @@ def delete_collection_route(collection_id: str) -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
-@app.post("/api/creators/preview", response_model=CreatorLinkPreviewResponse)
+@router.post("/api/creators/preview", response_model=CreatorLinkPreviewResponse)
 def preview_creators(draft: IssueDraft) -> CreatorLinkPreviewResponse:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -1213,7 +1216,7 @@ def preview_creators(draft: IssueDraft) -> CreatorLinkPreviewResponse:
 # ---------------------------------------------------------------------------
 
 
-@app.get("/api/benchmarks", response_model=BenchmarkSummary)
+@router.get("/api/benchmarks", response_model=BenchmarkSummary)
 def get_benchmarks(
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ) -> BenchmarkSummary:
@@ -1222,14 +1225,14 @@ def get_benchmarks(
     return list_fn(cfg.workbench_db_path, limit=limit)
 
 
-@app.post("/api/benchmarks", response_model=BenchmarkEntry)
+@router.post("/api/benchmarks", response_model=BenchmarkEntry)
 def post_benchmark(payload: BenchmarkCreateRequest) -> BenchmarkEntry:
     cfg = _active_settings()
     create_fn = _load_symbol("backend.benchmarks", "create_benchmark")
     return create_fn(cfg.workbench_db_path, payload)
 
 
-@app.patch("/api/benchmarks/{benchmark_id}", response_model=BenchmarkEntry)
+@router.patch("/api/benchmarks/{benchmark_id}", response_model=BenchmarkEntry)
 def patch_benchmark(
     benchmark_id: str,
     payload: BenchmarkUpdateRequest,
@@ -1245,7 +1248,7 @@ def patch_benchmark(
     return updated
 
 
-@app.delete("/api/benchmarks/{benchmark_id}")
+@router.delete("/api/benchmarks/{benchmark_id}")
 def delete_benchmark_route(benchmark_id: str) -> dict[str, object]:
     cfg = _active_settings()
     delete_fn = _load_symbol("backend.benchmarks", "delete_benchmark")
@@ -1258,7 +1261,7 @@ def delete_benchmark_route(benchmark_id: str) -> dict[str, object]:
     return {"deleted": True, "benchmark_id": benchmark_id}
 
 
-@app.post("/api/benchmarks/sync/email", response_model=GcdEmailSyncResult)
+@router.post("/api/benchmarks/sync/email", response_model=GcdEmailSyncResult)
 def sync_benchmark_email(payload: GcdEmailSyncRequest) -> GcdEmailSyncResult:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -1270,7 +1273,7 @@ def sync_benchmark_email(payload: GcdEmailSyncRequest) -> GcdEmailSyncResult:
     )
 
 
-@app.post("/api/benchmarks/reconcile-dump", response_model=DumpReconcileResult)
+@router.post("/api/benchmarks/reconcile-dump", response_model=DumpReconcileResult)
 def reconcile_benchmarks_dump() -> DumpReconcileResult:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -1299,7 +1302,7 @@ def _filter_kwargs_for_callable(
     return {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
 
 
-@app.post("/api/harvesters/run", response_model=HarvestRunResult)
+@router.post("/api/harvesters/run", response_model=HarvestRunResult)
 def run_legal_deposit_harvester(payload: HarvestRequest) -> HarvestRunResult:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -1341,20 +1344,20 @@ def run_legal_deposit_harvester(payload: HarvestRequest) -> HarvestRunResult:
         raise
 
 
-@app.post("/api/harvesters/to-draft", response_model=IssueDraft)
+@router.post("/api/harvesters/to-draft", response_model=IssueDraft)
 def harvested_to_draft(record: HarvestedComicRecord) -> IssueDraft:
     to_draft_fn = _load_symbol("backend.harvesters", "harvested_record_to_issue_draft")
     return to_draft_fn(record)
 
 
-@app.get("/api/harvesters/cache/summary", response_model=HarvestCacheOverview)
+@router.get("/api/harvesters/cache/summary", response_model=HarvestCacheOverview)
 def harvester_cache_summary() -> HarvestCacheOverview:
     cfg = _active_settings()
     overview_fn = _load_symbol("backend.harvesters", "get_cache_overview")
     return overview_fn(cfg.workbench_db_path)
 
 
-@app.get("/api/harvesters/cache/browse", response_model=HarvestRunResult)
+@router.get("/api/harvesters/cache/browse", response_model=HarvestRunResult)
 def harvester_cache_browse(
     source: Annotated[HarvesterSource, Query()],
     year: Annotated[int, Query(ge=1950, le=2030)] = 2025,
@@ -1383,7 +1386,7 @@ def harvester_cache_browse(
     return browse_fn(cfg.workbench_db_path, **kwargs)
 
 
-@app.post("/api/harvesters/jobs/start", response_model=HarvestJobStatus)
+@router.post("/api/harvesters/jobs/start", response_model=HarvestJobStatus)
 def start_harvester_job(payload: HarvestJobRequest) -> HarvestJobStatus:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -1398,7 +1401,7 @@ def start_harvester_job(payload: HarvestJobRequest) -> HarvestJobStatus:
     return start_fn(payload, **kwargs)
 
 
-@app.get("/api/harvesters/jobs/{job_id}", response_model=HarvestJobStatus)
+@router.get("/api/harvesters/jobs/{job_id}", response_model=HarvestJobStatus)
 def get_harvester_job(job_id: str) -> HarvestJobStatus:
     cfg = _active_settings()
     status_fn = _load_symbol("backend.harvesters", "get_harvest_job")
@@ -1411,7 +1414,7 @@ def get_harvester_job(job_id: str) -> HarvestJobStatus:
     return status
 
 
-@app.post("/api/harvesters/jobs/{job_id}/cancel", response_model=HarvestJobStatus)
+@router.post("/api/harvesters/jobs/{job_id}/cancel", response_model=HarvestJobStatus)
 def cancel_harvester_job_route(job_id: str) -> HarvestJobStatus:
     cfg = _active_settings()
     cancel_fn = _load_symbol("backend.harvesters", "cancel_harvest_job")
@@ -1422,3 +1425,52 @@ def cancel_harvester_job_route(job_id: str) -> HarvestJobStatus:
             code="HARVEST_JOB_NOT_FOUND",
         )
     return status
+
+
+@router.get("/api/harvesters/gap-report", response_model=GlobalGapReport)
+def harvester_gap_report(
+    year: Annotated[int | None, Query(ge=1950, le=2030)] = None,
+    collection_id: Annotated[str | None, Query()] = None,
+) -> GlobalGapReport:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    report_fn = _load_symbol("backend.harvesters", "generate_global_gap_report")
+    return report_fn(
+        cfg.workbench_db_path,
+        year=year,
+        collection_id=collection_id or None,
+        dump_path=dump_path if dump_path.is_file() else None,
+    )
+
+
+@router.get("/api/harvesters/gap-report/export")
+def harvester_gap_report_export(
+    format: Annotated[str, Query()] = "csv",
+    year: Annotated[int | None, Query(ge=1950, le=2030)] = None,
+    collection_id: Annotated[str | None, Query()] = None,
+) -> Response:
+    fmt = format.strip().lower()
+    if fmt not in {"csv", "json", "markdown"}:
+        raise BadRequestError(
+            "Invalid export format. Allowed values: csv, json, markdown.",
+            code="INVALID_EXPORT_FORMAT",
+        )
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    export_fn = _load_symbol("backend.harvesters", "export_global_gap_report")
+    filename, media_type, content = export_fn(
+        cfg.workbench_db_path,
+        fmt=fmt,
+        year=year,
+        collection_id=collection_id or None,
+        dump_path=dump_path if dump_path.is_file() else None,
+    )
+    safe_filename = Path(filename).name.replace('"', "")
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
+    )
+
+
+app = create_app()

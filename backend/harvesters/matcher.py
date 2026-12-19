@@ -19,11 +19,13 @@ from backend.gcd_db.exceptions import GcdDbError
 from backend.harvesters._common import (
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     HarvesterError,
+    get_source_label,
     normalize_isbn_digits,
     translate_records_safe,
 )
 from backend.harvesters.bnf_france import harvest_bnf_france
 from backend.harvesters.cache_store import browse_cached_harvest, has_cached_records
+from backend.harvesters.dnb_germany import harvest_dnb_germany
 from backend.harvesters.ndl_japan import harvest_ndl_japan
 from shared.schemas.models import (
     HarvestedComicRecord,
@@ -301,8 +303,8 @@ def run_harvester(
         )
 
     warnings: list[str] = []
+    source_label = get_source_label(req.source)
     if req.source == "ndl_japan":
-        source_label = "NDL Japan (National Diet Library · NDC 726.1)"
         total_available, raw_records, query_desc = harvest_ndl_japan(
             year=req.year,
             month=req.month,
@@ -318,8 +320,16 @@ def run_harvester(
                 "click 'Sync Full Year to Cache' to harvest all 12 months (~16,000 volumes)."
             )
     elif req.source == "bnf_france":
-        source_label = "BnF France (Bibliothèque nationale · Dépôt Légal)"
         total_available, raw_records, query_desc = harvest_bnf_france(
+            year=req.year,
+            limit=req.limit,
+            page=req.page,
+            query=req.query,
+            timeout=timeout,
+            urlopen_fn=urlopen_fn,
+        )
+    elif req.source == "dnb_germany":
+        total_available, raw_records, query_desc = harvest_dnb_germany(
             year=req.year,
             limit=req.limit,
             page=req.page,
