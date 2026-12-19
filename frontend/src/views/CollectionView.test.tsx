@@ -105,4 +105,102 @@ describe("CollectionView", () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it("inspects parity discrepancies, confirms single & series matches, and exposes Action CSV export", async () => {
+    const verifyItem = {
+      ...SAMPLE_COLLECTION_ITEMS[0],
+      item_id: "item-verify-1",
+      match_status: "likely_verify" as const,
+      series_raw: "Saga",
+      issue_raw: "1",
+      gcd_issue_id: 9001,
+      discrepancies: [
+        {
+          field: "cover_date",
+          user_value: "March 2012",
+          gcd_value: "March 2012 [2012-03]",
+          severity: "info" as const,
+          explanation: "GCD stores normalized key_date alongside display date.",
+        },
+      ],
+      candidate_matches: [
+        {
+          gcd_issue_id: 9001,
+          series_name: "Saga",
+          issue_number: "1",
+          publisher_name: "Image Comics",
+          series_year_began: 2012,
+          publication_date: "March 2012",
+          confidence: 0.94,
+          rationale: "Series + Issue #1 exact match",
+        },
+      ],
+    };
+
+    const liveSummary = {
+      ...SAMPLE_COLLECTION_SUMMARY,
+      collection_id: "col-live-test-2",
+    };
+    vi.spyOn(apiClient, "listCollections").mockResolvedValue([liveSummary]);
+    vi.spyOn(apiClient, "getCollectionItems").mockResolvedValue({
+      collection_id: liveSummary.collection_id,
+      total: 1,
+      limit: 50,
+      offset: 0,
+      items: [verifyItem],
+    });
+    const confirmMatchSpy = vi
+      .spyOn(apiClient, "confirmCollectionMatch")
+      .mockResolvedValue({
+        ...verifyItem,
+        match_status: "exact",
+      });
+    const confirmSeriesSpy = vi
+      .spyOn(apiClient, "confirmCollectionSeries")
+      .mockResolvedValue({
+        collection_id: liveSummary.collection_id,
+        series_raw: "Saga",
+        confirmed_count: 1,
+      });
+
+    render(
+      <CollectionView offlinePreview={false} onOpenWorkbench={vi.fn()} />,
+    );
+
+    await screen.findByText(/^Saga/i);
+    const exportCsvLink = screen.getByRole("link", {
+      name: /Export Action CSV/i,
+    });
+    expect(exportCsvLink).toHaveAttribute(
+      "href",
+      expect.stringContaining(
+        `/collections/${liveSummary.collection_id}/export?format=csv`,
+      ),
+    );
+    fireEvent.click(
+      screen.getAllByRole("button", { name: /Inspect Parity/i })[0],
+    );
+    expect(
+      await screen.findByText(/GCD stores normalized key_date/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /Confirm All in Series/i }),
+    );
+    await waitFor(() => {
+      expect(confirmSeriesSpy).toHaveBeenCalledWith(
+        liveSummary.collection_id,
+        "Saga",
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Match/i }));
+    await waitFor(() => {
+      expect(confirmMatchSpy).toHaveBeenCalledWith(
+        liveSummary.collection_id,
+        "item-verify-1",
+        9001,
+      );
+    });
+  });
 });

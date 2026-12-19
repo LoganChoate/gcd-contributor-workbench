@@ -480,4 +480,116 @@ describe("WorkbenchView", () => {
       });
     });
   });
+
+  it("auto-tracks Session Timer, resets, logs session, and fixes creator names via Creator Auto-Linking Preview", async () => {
+    vi.spyOn(apiClient, "listDrafts").mockResolvedValue([]);
+    vi.spyOn(apiClient, "listBenchmarks").mockResolvedValue({
+      total_logged: 0,
+      avg_seconds_per_issue: 0,
+      median_seconds_per_issue: 0,
+      first_pass_approval_rate_pct: 0,
+      status_counts: {
+        draft: 0,
+        exported: 0,
+        pending_review: 0,
+        under_review: 0,
+        revision_requested: 0,
+        approved: 0,
+      },
+      entries: [],
+    });
+    vi.spyOn(apiClient, "validateDraft").mockResolvedValue({
+      is_valid: true,
+      error_count: 0,
+      warning_count: 0,
+      info_count: 0,
+      issues: [],
+    });
+    vi.spyOn(apiClient, "exportTsv").mockResolvedValue({
+      issue_tsv_filename: "issue.tsv",
+      sequences_tsv_filename: "sequences.tsv",
+      issue_tsv_content: "",
+      sequences_tsv_content: "",
+      encoding: "utf-8",
+      validation_report: {
+        is_valid: true,
+        error_count: 0,
+        warning_count: 0,
+        info_count: 0,
+        issues: [],
+      },
+    });
+    const createBenchSpy = vi
+      .spyOn(apiClient, "createBenchmark")
+      .mockResolvedValue({
+        benchmark_id: "bench-timer-1",
+        series_name: SAMPLE_ISSUE_DRAFT.series_name,
+        number: SAMPLE_ISSUE_DRAFT.number,
+        variant_name: "",
+        gcd_issue_id: SAMPLE_ISSUE_DRAFT.gcd_issue_id ?? null,
+        duration_seconds: 12,
+        status: "draft",
+        status_source: "manual",
+        changeset_id: null,
+        changeset_url: "",
+        approver_name: "",
+        editor_comment: "",
+        notes: "",
+        created_at: "2026-12-19T15:00:00Z",
+      });
+    const creatorSpy = vi
+      .spyOn(apiClient, "previewCreatorLinks")
+      .mockResolvedValue({
+        dump_loaded: true,
+        total_credits: 1,
+        exact_matches: 0,
+        ambiguous_matches: 1,
+        unmatched_count: 0,
+        entries: [
+          {
+            field_path: "issue.editing",
+            raw_credit: "J. Remender",
+            parsed_name: "J. Remender",
+            role_qualifier: "",
+            status: "ambiguous",
+            candidates: [{ id: 101, gcd_official_name: "Rick Remender", disambiguation: "" }],
+            suggested_name: "Rick Remender",
+          },
+        ],
+      });
+
+    const initialDraft = structuredClone(SAMPLE_ISSUE_DRAFT);
+    initialDraft.editing = "J. Remender";
+
+    render(
+      <WorkbenchView
+        offlinePreview={false}
+        initialPayload={{ draft: initialDraft }}
+      />,
+    );
+
+    // Session Timer controls
+    fireEvent.click(screen.getAllByRole("button", { name: /^Reset$/i })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /^Log Session$/i }));
+    await waitFor(() => {
+      expect(createBenchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    // Creator Auto-Linking Preview + 1-click Fix ->
+    fireEvent.click(
+      screen.getByRole("button", { name: /Check Creator Links/i }),
+    );
+    await waitFor(() => {
+      expect(creatorSpy).toHaveBeenCalledTimes(1);
+    });
+
+    const fixBtn = await screen.findByRole("button", {
+      name: /Fix → Rick Remender/i,
+    });
+    fireEvent.click(fixBtn);
+
+    expect(
+      await screen.findByText(/Updated "J\. Remender" -> "Rick Remender"/i),
+    ).toBeInTheDocument();
+  });
 });

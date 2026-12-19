@@ -31,7 +31,7 @@ from backend.extractor import (
     validate_image_upload,
     validate_ollama_base_url,
 )
-from backend.extractor.pipeline import _snap_indicia_and_brand_to_gcd
+from backend.extractor.pipeline import _prepare_images_for_vlm, _snap_indicia_and_brand_to_gcd
 from backend.extractor.providers import _parse_vlm_json_payload
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
 from shared.schemas.models import ExtractorProvider, IssueDraft, SequenceDraft, StoryType
@@ -1183,6 +1183,157 @@ class ProviderAndPipelineTests(unittest.TestCase):
         self.assertNotIn("sequences[0].editing", conf_paths)
         self.assertNotIn("sequences[1].editing", conf_paths)
         self.assertIn("sequences[2].editing", conf_paths)
+
+    def test_gemini_503_and_429_fallback_succeeds_on_flash_lite(self) -> None:
+        secret = "AIza" + "SyFallbackTestKey1234567890"
+        attempt_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=60.0):
+            attempt_urls.append(req.full_url)
+            if len(attempt_urls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    503,
+                    "Service Unavailable",
+                    hdrs=None,
+                    fp=io.BytesIO(f"Overloaded for {secret}".encode("utf-8")),
+                )
+            return _FakeHttpResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "series_name": "Resilient Comics",
+                                                "number": "7",
+                                                "price": "3.99 USD",
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            )
+
+        gemini = GeminiVisionProvider(
+            api_key=secret,
+            model="gemini-3.5-flash",
+            urlopen_fn=fake_urlopen,
+        )
+        out = gemini.extract([validate_image_upload("cover.png", VALID_PNG)])
+        self.assertEqual(len(attempt_urls), 2)
+        self.assertIn("/gemini-3.5-flash:generateContent", attempt_urls[0])
+        self.assertIn("/gemini-3.5-flash-lite:generateContent", attempt_urls[1])
+        self.assertEqual(out.draft.series_name, "Resilient Comics")
+        self.assertTrue(any("gemini-3.5-flash-lite" in w for w in out.warnings))
+
+        # Verify all fallback models failing raises ProviderUnavailableError with redacted secret.
+        def always_429(req, timeout=60.0):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                429,
+                "Too Many Requests",
+                hdrs=None,
+                fp=io.BytesIO(f"Quota hit for {secret}".encode("utf-8")),
+            )
+
+        exhausted = GeminiVisionProvider(
+            api_key=secret,
+            model="gemini-3.5-flash",
+            urlopen_fn=always_429,
+        )
+        with self.assertRaises(ProviderUnavailableError) as ctx:
+            exhausted.extract([validate_image_upload("cover.png", VALID_PNG)])
+        self.assertNotIn(secret, str(ctx.exception))
+
+    def test_gemini_401_403_raises_immediately_without_fallback(self) -> None:
+        secret = "AIza" + "SyAuthImmediateFail1234567"
+        for status_code in (401, 403):
+            attempt_urls: list[str] = []
+
+            def auth_fail(req, timeout=60.0, code=status_code):
+                attempt_urls.append(req.full_url)
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    code,
+                    "Forbidden",
+                    hdrs=None,
+                    fp=io.BytesIO(f"Invalid key {secret}".encode("utf-8")),
+                )
+
+            gemini = GeminiVisionProvider(
+                api_key=secret,
+                model="gemini-3.5-flash",
+                urlopen_fn=auth_fail,
+            )
+            with self.subTest(status_code=status_code):
+                with self.assertRaises(ProviderAuthError) as ctx:
+                    gemini.extract([validate_image_upload("cover.png", VALID_PNG)])
+                self.assertEqual(len(attempt_urls), 1)
+                self.assertNotIn(secret, str(ctx.exception))
+                self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_security_ssrf_and_corrupted_or_exif_oriented_image_safety(self) -> None:
+        for bad_url in (
+            "http://0.0.0.0:11434",
+            "http://[::]:11434",
+            "http://[fe80::1]:11434",
+            "gopher://127.0.0.1:11434",
+            "http://localhost:11434\nX-Inject: 1",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ProviderUnavailableError):
+                    validate_ollama_base_url(bad_url)
+
+        # Corrupted payload with valid JPEG magic header should not crash _prepare_images_for_vlm.
+        corrupt_jpg = validate_image_upload("corrupt.jpg", b"\xff\xd8\xff" + b"\x00" * 64)
+        prepared_corrupt = _prepare_images_for_vlm([corrupt_jpg])
+        self.assertEqual(prepared_corrupt[0].data, corrupt_jpg.data)
+
+        # EXIF Orientation=8 (270° CW -> swaps 1200x800 to 800x1200) is safely transposed.
+        import PIL.Image
+
+        canvas = PIL.Image.new("RGB", (1200, 800), "white")
+        exif = PIL.Image.Exif()
+        exif[0x0112] = 8
+        buf = io.BytesIO()
+        canvas.save(buf, format="JPEG", exif=exif, quality=90)
+        oriented = validate_image_upload("oriented.jpg", buf.getvalue())
+        prepared_oriented = _prepare_images_for_vlm([oriented])
+        with PIL.Image.open(io.BytesIO(prepared_oriented[0].data)) as out_img:
+            self.assertEqual(out_img.size, (800, 1200))
+
+    def test_barcode_2digit_vs_5digit_addon_and_isbn13_normalization(self) -> None:
+        # 2-digit UPC add-on (14 digits) vs 5-digit UPC add-on (17 digits) + ISBN-13 / ISBN-10 lowercase x.
+        res_2digit = extract_barcodes_from_text("UPC: 7 59606 08999 4 01\nISBN: 0-7851-0738-x\n")
+        self.assertEqual(res_2digit.primary_barcode, "75960608999401")
+        self.assertEqual(res_2digit.primary_isbn, "078510738X")
+
+        res_isbn13 = extract_barcodes_from_text(
+            "ISBN-13: 978-1-302-94567-1\nBad ISBN-13: 978-1-302-94567-9\nUPC 759606089994 00111\n"
+        )
+        self.assertEqual(res_isbn13.primary_isbn, "9781302945671")
+        self.assertNotIn("9781302945679", res_isbn13.detected_barcodes)
+        self.assertEqual(res_isbn13.primary_barcode, "75960608999400111")
+
+        # Native zxing-cpp 15-digit leading-zero UPC-A + 2-digit add-on normalizes to 14 digits.
+        fake_pil = types.SimpleNamespace(open=lambda buf: object())
+        fake_zxing = types.SimpleNamespace(
+            read_barcodes=lambda img: [types.SimpleNamespace(text="075960608999401")]
+        )
+        with mock.patch(
+            "backend.extractor.barcode._optional_import",
+            side_effect=lambda name: fake_pil if name == "PIL.Image" else (fake_zxing if name == "zxingcpp" else None),
+        ):
+            native_res = decode_barcodes_from_images(
+                [validate_image_upload("addon2.png", VALID_PNG)]
+            )
+        self.assertEqual(native_res.primary_barcode, "75960608999401")
 
 
 if __name__ == "__main__":

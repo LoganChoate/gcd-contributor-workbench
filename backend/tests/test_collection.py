@@ -190,6 +190,48 @@ class CollectionNormalizerAndParserTests(unittest.TestCase):
         self.assertEqual(sanitize_csv_cell("@SUM"), "'@SUM")
         self.assertEqual(sanitize_csv_cell("Normal Text"), "Normal Text")
 
+    def test_parser_encodings_pipe_txt_malformed_xml_and_normalizer_variants(self) -> None:
+        # CP1252 / Latin-1 CSV decode fallback (with accented/smart-quote bytes)
+        cp1252_csv = "Series,Issue,Publisher\nCafé Comics — Vol. 1,1,Starlight Comics\n".encode("cp1252")
+        fmt_1252, rows_1252, _ = parse_collection_bytes(cp1252_csv, "cp1252.csv")
+        self.assertEqual(fmt_1252, CollectionSourceFormat.GENERIC_CSV)
+        self.assertEqual(rows_1252[0].series, "Café Comics — Vol. 1")
+
+        # Malformed XML & XML missing <comic> nodes
+        with self.assertRaises(CollectionParseError):
+            parse_collection_bytes(b"<collectorz><comic><broken></collectorz>", "bad.xml")
+        with self.assertRaises(CollectionParseError):
+            parse_collection_bytes(b"<collectorz><empty/></collectorz>", "empty.xml")
+
+        # Pipe-delimited shelf TXT with comments + headered pipe TXT
+        pipe_txt = (
+            "// comment line\n"
+            "; another comment\n"
+            "Cosmic Rangers|1|Starlight Comics|May 1985|Newsstand Variant\n"
+        ).encode("utf-8")
+        fmt_p, rows_p, _ = parse_collection_bytes(pipe_txt, "pipe_shelf.txt")
+        self.assertEqual(fmt_p, CollectionSourceFormat.TXT)
+        self.assertEqual(rows_p[0].series, "Cosmic Rangers")
+        self.assertEqual(rows_p[0].variant_description, "Newsstand Variant")
+
+        hdr_pipe_txt = b"Series|Issue|Publisher\nMidnight Tales|2|Indie Press\n"
+        fmt_hp, rows_hp, _ = parse_collection_bytes(hdr_pipe_txt, "hdr_pipe.txt")
+        self.assertEqual(fmt_hp, CollectionSourceFormat.TXT)
+        self.assertEqual(rows_hp[0].issue, "2")
+
+        # Roman numeral folding + integer volume hint + special issue numbers (-1, (30), TP, GN, NN)
+        self.assertEqual(fold_series_key("Daredevil IV"), "daredevil 4")
+        s_vol4 = normalize_series_title("Daredevil Vol. 4")
+        self.assertEqual(s_vol4.volume_hint, 4)
+
+        self.assertEqual(normalize_issue_number("-1", "", 2000, "Comic", False).base_issue_number, "-1")
+        self.assertEqual(normalize_issue_number("(30)", "", 1995, "Comic", False).base_issue_number, "30")
+        i_tp = normalize_issue_number("TP", "", 2010, "Trade Paperback", False)
+        self.assertTrue(i_tp.is_oneshot_candidate)
+        self.assertEqual(i_tp.base_issue_number, "[nn]")
+        i_nn = normalize_issue_number("NN", "", 1992, "Comic", False)
+        self.assertEqual(i_nn.base_issue_number, "[nn]")
+
 
 class CollectionMatchingAndStorageTests(unittest.TestCase):
     def test_end_to_end_matching_discrepancies_confirm_export_and_expiry(self) -> None:

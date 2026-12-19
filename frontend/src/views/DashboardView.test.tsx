@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "../api/client";
 import {
+  buildSampleForumRequest,
   SAMPLE_AUDIT_SUMMARY,
   SAMPLE_COLLECTION_SUMMARY,
   SAMPLE_DUMP_STATUS,
@@ -346,5 +347,67 @@ describe("DashboardView", () => {
       expect(cancelSpy).toHaveBeenCalledWith("job-ndl-2025");
     });
     expect(await screen.findByText(/cancelled/i)).toBeInTheDocument();
+  });
+
+  it("supports dimension drilldowns, Backlog vs Precision queue mode, and Forum Verification Modal", async () => {
+    vi.spyOn(apiClient, "getAuditLatest").mockResolvedValue(SAMPLE_AUDIT_SUMMARY);
+    vi.spyOn(apiClient, "getAuditHistory").mockResolvedValue(SAMPLE_HISTORY);
+    vi.spyOn(apiClient, "getDumpStatus").mockResolvedValue(SAMPLE_DUMP_STATUS);
+    vi.spyOn(apiClient, "listCollections").mockResolvedValue([]);
+    vi.spyOn(apiClient, "getHarvesterCacheSummary").mockResolvedValue({
+      entries: [],
+      active_jobs: [],
+    });
+
+    const sampleTarget = SAMPLE_IMPACT_TARGETS[0];
+    const targetsSpy = vi
+      .spyOn(apiClient, "getAuditTargets")
+      .mockResolvedValue([sampleTarget]);
+    const forumReq = buildSampleForumRequest(sampleTarget);
+    const forumSpy = vi
+      .spyOn(apiClient, "createForumVerificationRequest")
+      .mockResolvedValue(forumReq);
+
+    render(
+      <DashboardView offlinePreview={false} onOpenWorkbench={vi.fn()} />,
+    );
+
+    // Switch drilldown tab to Decade and click first decade row
+    const decadeTab = await screen.findByRole("button", { name: /^Decade$/i });
+    fireEvent.click(decadeTab);
+    const firstDecade = SAMPLE_AUDIT_SUMMARY.by_decade[0].label;
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(firstDecade) }));
+
+    await waitFor(() => {
+      expect(targetsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ decade: firstDecade }),
+      );
+    });
+
+    // Switch queue mode to Precision Polish
+    fireEvent.click(screen.getByRole("button", { name: /Precision Polish/i }));
+    await waitFor(() => {
+      expect(targetsSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: "precision" }),
+      );
+    });
+
+    // Open & close Forum Verification Modal
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Request Verification/i }),
+    );
+    await waitFor(() => {
+      expect(forumSpy).toHaveBeenCalledWith(sampleTarget.gcd_issue_id);
+    });
+    expect(
+      await screen.findByText(/Forum Verification Request/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Close$/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByText(/Forum Verification Request/i),
+      ).not.toBeInTheDocument();
+    });
   });
 });

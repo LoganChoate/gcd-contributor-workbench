@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -27,6 +28,7 @@ from backend.harvesters import (
     start_harvest_job,
     upsert_harvested_records,
 )
+from backend.harvesters._common import MAX_FEED_BYTES, fetch_and_parse_xml
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
 from shared.schemas.models import (
     HarvestJobRequest,
@@ -468,6 +470,193 @@ class HarvesterTests(unittest.TestCase):
             self.assertEqual(cancelled.status, "cancelled")
             gate.set()
             time.sleep(0.05)
+
+    def test_common_fetch_security_errors_and_size_cap(self) -> None:
+        with self.assertRaises(HarvesterError) as ctx_http:
+            fetch_and_parse_xml("http://insecure.example.com/feed")
+        self.assertEqual(ctx_http.exception.code, "HARVESTER_URL_ERROR")
+
+        # > 10 MiB payload cap
+        with self.assertRaises(HarvesterError) as ctx_big:
+            fetch_and_parse_xml(
+                "https://example.com/big",
+                urlopen_fn=lambda req, timeout=0: _FakeHttpResponse(
+                    b"x" * (MAX_FEED_BYTES + 10)
+                ),
+            )
+        self.assertEqual(ctx_big.exception.code, "HARVESTER_PARSE_ERROR")
+
+        # HTTPError -> HARVESTER_NETWORK_ERROR
+        def raise_http_err(req, timeout=0):
+            raise urllib.error.HTTPError(
+                req.full_url, 503, "Service Unavailable", None, None  # type: ignore[arg-type]
+            )
+
+        with self.assertRaises(HarvesterError) as ctx_503:
+            fetch_and_parse_xml("https://example.com/503", urlopen_fn=raise_http_err)
+        self.assertEqual(ctx_503.exception.code, "HARVESTER_NETWORK_ERROR")
+
+        # TimeoutError / URLError -> HARVESTER_NETWORK_ERROR
+        with self.assertRaises(HarvesterError) as ctx_to:
+            fetch_and_parse_xml(
+                "https://example.com/to",
+                urlopen_fn=lambda req, timeout=0: (_ for _ in ()).throw(
+                    TimeoutError("timed out")
+                ),
+            )
+        self.assertEqual(ctx_to.exception.code, "HARVESTER_NETWORK_ERROR")
+
+        # Invalid UTF-8 & Malformed XML
+        with self.assertRaises(HarvesterError) as ctx_utf:
+            fetch_and_parse_xml(
+                "https://example.com/bad-utf8",
+                urlopen_fn=lambda req, timeout=0: _FakeHttpResponse(b"\xff\xfe\xfd"),
+            )
+        self.assertEqual(ctx_utf.exception.code, "HARVESTER_PARSE_ERROR")
+
+        with self.assertRaises(HarvesterError) as ctx_xml:
+            fetch_and_parse_xml(
+                "https://example.com/bad-xml",
+                urlopen_fn=lambda req, timeout=0: _FakeHttpResponse(b"<rss><unclosed>"),
+            )
+        self.assertEqual(ctx_xml.exception.code, "HARVESTER_PARSE_ERROR")
+
+    def test_ndl_12_month_loop_retry_dedup_max_records_and_browse_pagination(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            wb_path = tmp / "workbench.db"
+            missing_wb = tmp / "missing.db"
+
+            # Missing workbench DB degrades cleanly
+            self.assertEqual(get_cache_overview(missing_wb).entries, [])
+            self.assertIsNone(get_harvest_job(missing_wb, "no-such-job"))
+            self.assertIsNone(cancel_harvest_job(missing_wb, "no-such-job"))
+            empty_browse = browse_cached_harvest(missing_wb, source="ndl_japan", year=2025)
+            self.assertEqual(empty_browse.fetched_count, 0)
+            self.assertTrue(empty_browse.from_cache)
+
+            # 12-month NDL loop with 1 transient retry failure on month 3 + max_records=15
+            seen_months: list[str] = []
+            retry_once = {"done": False}
+
+            def ndl_12m_urlopen(req, timeout=0):
+                qs = parse_qs(urlparse(req.full_url).query)
+                from_d = qs["from"][0]
+                month_str = from_d.split("-")[1]
+                seen_months.append(month_str)
+                if month_str == "03" and not retry_once["done"]:
+                    retry_once["done"] = True
+                    raise urllib.error.HTTPError(
+                        req.full_url, 503, "Transient", None, None  # type: ignore[arg-type]
+                    )
+                payload = _SAMPLE_NDL_XML.replace(
+                    b"<openSearch:totalResults>1288</openSearch:totalResults>",
+                    b"<openSearch:totalResults>2</openSearch:totalResults>",
+                ).replace(
+                    b"R100000002-I00001", f"R100-{month_str}-1".encode("ascii")
+                ).replace(
+                    b"<link>https://ndlsearch.ndl.go.jp/books/R100000002-I00002</link>",
+                    f"<guid>R100-{month_str}-2</guid><link>https://ndlsearch.ndl.go.jp/books/R100-{month_str}-2</link>".encode("ascii"),
+                )
+                return _FakeHttpResponse(payload)
+
+            job_12m = start_harvest_job(
+                HarvestJobRequest(source="ndl_japan", year=2025, page_size=25),
+                workbench_db_path=wb_path,
+                sleep_fn=lambda _: None,
+                urlopen_fn=ndl_12m_urlopen,
+            )
+            done_12m = job_12m
+            for _ in range(80):
+                st = get_harvest_job(wb_path, job_12m.job_id)
+                if st and st.status in ("completed", "failed", "cancelled"):
+                    done_12m = st
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(done_12m.status, "completed")
+            self.assertEqual(len(set(seen_months)), 12)
+            self.assertTrue(retry_once["done"])
+            self.assertEqual(done_12m.records_fetched, 24)
+
+            # max_records cap stops early after 3 records on a separate year
+            j_cap = start_harvest_job(
+                HarvestJobRequest(
+                    source="ndl_japan", year=2021, page_size=25, max_records=3
+                ),
+                workbench_db_path=wb_path,
+                sleep_fn=lambda _: None,
+                urlopen_fn=ndl_12m_urlopen,
+            )
+            done_cap = j_cap
+            for _ in range(60):
+                st = get_harvest_job(wb_path, j_cap.job_id)
+                if st and st.status in ("completed", "failed", "cancelled"):
+                    done_cap = st
+                    break
+                time.sleep(0.02)
+            self.assertEqual(done_cap.status, "completed")
+            self.assertEqual(done_cap.records_fetched, 3)
+
+            # Browse cached page 2 with limit=10 & AI translation callback
+            page2 = browse_cached_harvest(
+                wb_path,
+                source="ndl_japan",
+                year=2025,
+                page=2,
+                limit=10,
+                translate_titles=True,
+                generate_fn=lambda _p: json.dumps({"translations": []}),
+            )
+            self.assertEqual(page2.page, 2)
+            self.assertEqual(page2.total_pages, 3)
+            self.assertTrue(page2.has_prev_page)
+            self.assertTrue(page2.has_next_page)
+            self.assertEqual(len(page2.records), 10)
+
+            # Active job deduplication while job thread is blocked
+            gate = threading.Event()
+
+            def slow_open(req, timeout=0):
+                gate.wait(timeout=1.5)
+                return _FakeHttpResponse(_SAMPLE_NDL_XML)
+
+            j1 = start_harvest_job(
+                HarvestJobRequest(source="ndl_japan", year=2023, page_size=25),
+                workbench_db_path=wb_path,
+                sleep_fn=lambda _: None,
+                urlopen_fn=slow_open,
+            )
+            j2 = start_harvest_job(
+                HarvestJobRequest(source="ndl_japan", year=2023, page_size=25),
+                workbench_db_path=wb_path,
+                sleep_fn=lambda _: None,
+                urlopen_fn=slow_open,
+            )
+            self.assertEqual(j1.job_id, j2.job_id)
+            cancel_harvest_job(wb_path, j1.job_id)
+            gate.set()
+            time.sleep(0.05)
+
+            # 3 consecutive failures -> status='failed'
+            def always_fail(req, timeout=0):
+                raise urllib.error.URLError("down")
+
+            j_fail = start_harvest_job(
+                HarvestJobRequest(source="ndl_japan", year=2022, page_size=25),
+                workbench_db_path=wb_path,
+                sleep_fn=lambda _: None,
+                urlopen_fn=always_fail,
+            )
+            failed_st = j_fail
+            for _ in range(60):
+                st = get_harvest_job(wb_path, j_fail.job_id)
+                if st and st.status in ("completed", "failed", "cancelled"):
+                    failed_st = st
+                    break
+                time.sleep(0.02)
+            self.assertEqual(failed_st.status, "failed")
+            self.assertTrue(bool(failed_st.error_message))
 
 
 if __name__ == "__main__":

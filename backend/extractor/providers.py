@@ -792,6 +792,11 @@ class GeminiVisionProvider:
     """Google Gemini multimodal extraction provider using x-goog-api-key header only."""
 
     provider_type = ExtractorProvider.GEMINI
+    _FALLBACK_MODELS: tuple[str, ...] = (
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-2.5-flash-lite",
+    )
 
     def __init__(
         self,
@@ -827,7 +832,6 @@ class GeminiVisionProvider:
                 "GEMINI_API_KEY is not configured; set it in the environment to use Gemini extraction."
             )
 
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         prompt = _build_vlm_prompt(images, image_labels=image_labels, base_draft=base_draft)
         parts: list[dict[str, Any]] = [{"text": prompt}]
         for idx, img in enumerate(images):
@@ -846,14 +850,42 @@ class GeminiVisionProvider:
             "contents": [{"parts": parts}],
             "generationConfig": {"responseMimeType": "application/json"},
         }
-        response_json = _perform_json_post(
-            endpoint,
-            payload,
-            headers={"x-goog-api-key": self._api_key},
-            timeout_seconds=self.timeout_seconds,
-            urlopen_fn=self._urlopen_fn,
-            secrets=(self._api_key,),
-        )
+
+        candidate_models: list[str] = []
+        for candidate in (self.model.strip(), *self._FALLBACK_MODELS):
+            if candidate and candidate not in candidate_models:
+                candidate_models.append(candidate)
+
+        response_json: dict[str, Any] | None = None
+        used_model = self.model
+        last_unavailable: ProviderUnavailableError | None = None
+
+        for candidate_model in candidate_models:
+            endpoint = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{candidate_model}:generateContent"
+            )
+            try:
+                response_json = _perform_json_post(
+                    endpoint,
+                    payload,
+                    headers={"x-goog-api-key": self._api_key},
+                    timeout_seconds=self.timeout_seconds,
+                    urlopen_fn=self._urlopen_fn,
+                    secrets=(self._api_key,),
+                )
+                used_model = candidate_model
+                break
+            except ProviderAuthError:
+                raise
+            except ProviderUnavailableError as exc:
+                last_unavailable = exc
+                continue
+
+        if response_json is None:
+            if last_unavailable is not None:
+                raise last_unavailable
+            raise ProviderUnavailableError("No Gemini model candidates succeeded.")
 
         candidates = response_json.get("candidates")
         if not isinstance(candidates, list) or not candidates:
@@ -872,13 +904,20 @@ class GeminiVisionProvider:
             raise ExtractionParseError("Gemini candidate text part was empty.")
 
         try:
-            return _parse_vlm_json_payload(
+            output = _parse_vlm_json_payload(
                 combined,
                 provider_type=self.provider_type,
                 base_draft=base_draft,
             )
         except ExtractionParseError as exc:
             raise ExtractionParseError(redact_secret(str(exc), self._api_key)) from exc
+
+        if used_model != self.model:
+            output.warnings.append(
+                f"Primary Gemini model '{self.model}' was temporarily unavailable; "
+                f"used fallback model '{used_model}'."
+            )
+        return output
 
 
 def build_provider(
