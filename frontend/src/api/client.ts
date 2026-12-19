@@ -24,7 +24,11 @@ import type {
   GcdEmailSyncRequest,
   GcdEmailSyncResult,
   GcdSearchResult,
+  HarvestCacheOverview,
   HarvestedComicRecord,
+  HarvesterSource,
+  HarvestJobRequest,
+  HarvestJobStatus,
   HarvestRequest,
   HarvestRunResult,
   HealthResponse,
@@ -533,7 +537,7 @@ export const apiClient = {
     return requestJson<HarvestRunResult>("/harvesters/run", {
       method: "POST",
       body: JSON.stringify(payload),
-      timeoutMs: 35000,
+      timeoutMs: 60000,
     });
   },
 
@@ -542,5 +546,52 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify(record),
     });
+  },
+
+  getHarvesterCacheSummary(): Promise<HarvestCacheOverview> {
+    return requestJson<HarvestCacheOverview>("/harvesters/cache/summary");
+  },
+
+  browseHarvesterCache(params: {
+    source: HarvesterSource;
+    year: number;
+    page?: number;
+    limit?: number;
+    query?: string;
+    only_missing?: boolean;
+    translate_titles?: boolean;
+  }): Promise<HarvestRunResult> {
+    const search = new URLSearchParams();
+    search.set("source", params.source);
+    search.set("year", String(params.year));
+    search.set("page", String(params.page ?? 1));
+    search.set("limit", String(params.limit ?? 25));
+    if (params.query) search.set("query", params.query);
+    if (params.only_missing) search.set("only_missing", "true");
+    if (params.translate_titles) search.set("translate_titles", "true");
+    return requestJson<HarvestRunResult>(
+      `/harvesters/cache/browse?${search.toString()}`,
+      { timeoutMs: 60000 },
+    );
+  },
+
+  startHarvestJob(payload: HarvestJobRequest): Promise<HarvestJobStatus> {
+    return requestJson<HarvestJobStatus>("/harvesters/jobs/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getHarvestJobStatus(jobId: string): Promise<HarvestJobStatus> {
+    return requestJson<HarvestJobStatus>(
+      `/harvesters/jobs/${encodeURIComponent(jobId)}`
+    );
+  },
+
+  cancelHarvestJob(jobId: string): Promise<HarvestJobStatus> {
+    return requestJson<HarvestJobStatus>(
+      `/harvesters/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: "POST" }
+    );
   },
 };

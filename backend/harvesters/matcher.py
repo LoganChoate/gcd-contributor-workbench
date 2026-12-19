@@ -1,7 +1,8 @@
-"""Cross-matching against read-only GCD dumps and draft seeding for harvested records."""
+"""Cross-matching against read-only GCD dumps, pagination, and draft seeding for harvested records."""
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -19,8 +20,10 @@ from backend.harvesters._common import (
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     HarvesterError,
     normalize_isbn_digits,
+    translate_records_safe,
 )
 from backend.harvesters.bnf_france import harvest_bnf_france
+from backend.harvesters.cache_store import browse_cached_harvest, has_cached_records
 from backend.harvesters.ndl_japan import harvest_ndl_japan
 from shared.schemas.models import (
     HarvestedComicRecord,
@@ -188,7 +191,11 @@ def _parse_key_date(publication_date: str) -> str:
 
 
 def harvested_record_to_issue_draft(record: HarvestedComicRecord) -> IssueDraft:
-    """Convert a HarvestedComicRecord into a conservative IssueDraft skeleton."""
+    """Convert a HarvestedComicRecord into an original-language GCD IssueDraft skeleton.
+
+    CRITICAL GCD RULE: `series_name` and `title` ALWAYS preserve the original printed
+    language (`series_title` / `title`) and NEVER use `title_english` or `title_romaji`.
+    """
     series_name = (record.series_title or record.title).strip()
     number = record.volume_or_number.strip() or "1"
     publisher_name = record.publisher.strip()
@@ -255,11 +262,44 @@ def run_harvester(
     req: HarvestRequest,
     *,
     dump_path: Path | str | None = None,
-    urlopen_fn: Callable[..., object] | None = None,
-    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     base_dir: Path | str | None = None,
+    workbench_db_path: Path | str | None = None,
+    api_key: str = "",
+    model_name: str = "gemini-3.5-flash",
+    timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    urlopen_fn: Callable[..., object] | None = None,
+    generate_fn: Callable[[str], str] | None = None,
 ) -> HarvestRunResult:
-    """Run the requested national legal-deposit harvester and cross-match against GCD."""
+    """Run NDL/BnF harvester (live paginated or cached full-year), cross-match, and translate."""
+    if workbench_db_path is not None and (
+        req.use_cache
+        or (
+            req.source == "ndl_japan"
+            and req.month is None
+            and has_cached_records(
+                workbench_db_path,
+                source=req.source,
+                year=req.year,
+                base_dir=base_dir,
+            )
+        )
+    ):
+        return browse_cached_harvest(
+            workbench_db_path,
+            source=req.source,
+            year=req.year,
+            page=req.page,
+            limit=req.limit,
+            query=req.query,
+            only_missing=req.only_missing,
+            translate_titles=req.translate_titles,
+            dump_path=dump_path,
+            api_key=api_key,
+            model_name=model_name,
+            generate_fn=generate_fn,
+            base_dir=base_dir,
+        )
+
     warnings: list[str] = []
     if req.source == "ndl_japan":
         source_label = "NDL Japan (National Diet Library · NDC 726.1)"
@@ -267,14 +307,23 @@ def run_harvester(
             year=req.year,
             month=req.month,
             limit=req.limit,
+            page=req.page,
+            query=req.query,
             timeout=timeout,
             urlopen_fn=urlopen_fn,
         )
+        if req.month is None:
+            warnings.append(
+                "Live full-year NDL preview sampled January to avoid NDL full-year server timeouts; "
+                "click 'Sync Full Year to Cache' to harvest all 12 months (~16,000 volumes)."
+            )
     elif req.source == "bnf_france":
         source_label = "BnF France (Bibliothèque nationale · Dépôt Légal)"
         total_available, raw_records, query_desc = harvest_bnf_france(
             year=req.year,
             limit=req.limit,
+            page=req.page,
+            query=req.query,
             timeout=timeout,
             urlopen_fn=urlopen_fn,
         )
@@ -287,22 +336,48 @@ def run_harvester(
     if not gcd_loaded:
         warnings.append("No GCD SQLite dump mounted — ISBN cross-matching skipped.")
 
-    fetched_count = len(matched_records)
+    checked_count = len(matched_records)
     already_in_gcd = sum(1 for r in matched_records if r.in_gcd)
-    missing_from_gcd = fetched_count - already_in_gcd
-    missing_pct = round((missing_from_gcd / fetched_count) * 100.0, 1) if fetched_count else 0.0
+    missing_from_gcd = checked_count - already_in_gcd
+    missing_pct = round((missing_from_gcd / checked_count) * 100.0, 1) if checked_count else 0.0
+
+    filtered_records = (
+        [r for r in matched_records if not r.in_gcd]
+        if req.only_missing
+        else matched_records
+    )
+
+    translated_records, translations_applied, translation_provider = translate_records_safe(
+        filtered_records,
+        workbench_db_path=workbench_db_path,
+        api_key=api_key,
+        model_name=model_name,
+        enable_ai=req.translate_titles,
+        generate_fn=generate_fn,
+    )
+
+    total_pages = max(1, math.ceil(total_available / req.limit)) if total_available > 0 else 1
 
     return HarvestRunResult(
         source=req.source,
         source_label=source_label,
         query_description=query_desc,
         total_available_at_source=total_available,
-        fetched_count=fetched_count,
+        fetched_count=len(translated_records),
         already_in_gcd_count=already_in_gcd,
         missing_from_gcd_count=missing_from_gcd,
         missing_pct=missing_pct,
         gcd_dump_loaded=gcd_loaded,
         harvested_at=datetime.now(timezone.utc),
+        page=req.page,
+        page_size=req.limit,
+        total_pages=total_pages,
+        has_next_page=req.page < total_pages,
+        has_prev_page=req.page > 1,
+        query=(req.query or "").strip(),
+        from_cache=False,
+        translations_applied=translations_applied,
+        translation_provider=translation_provider,
         warnings=warnings,
-        records=matched_records,
+        records=translated_records,
     )

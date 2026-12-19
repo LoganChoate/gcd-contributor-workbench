@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import importlib
 import re
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-from typing import Callable
+from pathlib import Path
+from typing import Any, Callable
+
+from shared.schemas.models import HarvestedComicRecord
 
 USER_AGENT = "GCD-Contributor-Workbench/0.1"
 DEFAULT_HTTP_TIMEOUT_SECONDS = 25.0
@@ -85,3 +89,32 @@ def fetch_and_parse_xml(
         return ET.fromstring(xml_text)
     except ET.ParseError as exc:
         raise HarvesterError(f"Malformed XML payload from catalog: {exc}", code="HARVESTER_PARSE_ERROR") from exc
+
+
+def translate_records_safe(
+    records: list[HarvestedComicRecord],
+    *,
+    workbench_db_path: Path | str | None = None,
+    api_key: str = "",
+    model_name: str = "gemini-3.5-flash",
+    enable_ai: bool = False,
+    generate_fn: Callable[[str], str] | None = None,
+) -> tuple[list[HarvestedComicRecord], int, str]:
+    """Lazily invoke backend.harvesters.translator.translate_harvested_records if present."""
+    if not records:
+        return records, 0, ""
+    try:
+        mod: Any = importlib.import_module("backend.harvesters.translator")
+        fn = getattr(mod, "translate_harvested_records", None)
+    except ImportError:
+        fn = None
+    if fn is None:
+        return records, 0, ""
+    return fn(
+        records,
+        workbench_db_path=workbench_db_path,
+        api_key=api_key,
+        model_name=model_name,
+        enable_ai=enable_ai,
+        generate_fn=generate_fn,
+    )

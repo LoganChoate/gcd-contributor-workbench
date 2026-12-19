@@ -270,6 +270,9 @@ export interface HarvestedComicRecord {
   language_code: string;
   title: string;
   title_transcription: string;
+  title_romaji?: string;
+  title_english?: string;
+  translation_source?: "none" | "romaji_only" | "gemini" | "cache";
   series_title: string;
   volume_or_number: string;
   publisher: string;
@@ -287,6 +290,11 @@ export interface HarvestRequest {
   year: number;
   month?: number | null;
   limit: number;
+  page?: number;
+  query?: string;
+  translate_titles?: boolean;
+  use_cache?: boolean;
+  only_missing?: boolean;
 }
 
 export interface HarvestRunResult {
@@ -300,6 +308,63 @@ export interface HarvestRunResult {
   missing_pct: number;
   gcd_dump_loaded: boolean;
   harvested_at: string;
+  page?: number;
+  page_size?: number;
+  total_pages?: number;
+  has_next_page?: boolean;
+  has_prev_page?: boolean;
+  query?: string;
+  from_cache?: boolean;
+  translations_applied?: number;
+  translation_provider?: string;
   warnings: string[];
   records: HarvestedComicRecord[];
+}
+
+export type HarvestJobState =
+  | "queued"
+  | "running"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface HarvestJobRequest {
+  source: HarvesterSource;
+  year: number;
+  page_size?: number;
+  max_records?: number | null;
+}
+
+export interface HarvestJobStatus {
+  job_id: string;
+  source: HarvesterSource;
+  year: number;
+  status: HarvestJobState;
+  current_month?: number | null;
+  total_estimated: number;
+  records_fetched: number;
+  pages_fetched: number;
+  already_in_gcd_count: number;
+  missing_from_gcd_count: number;
+  progress_pct: number;
+  started_at: string;
+  updated_at: string;
+  completed_at?: string | null;
+  error_message: string;
+}
+
+export interface HarvestCacheEntrySummary {
+  source: HarvesterSource;
+  year: number;
+  total_cached: number;
+  already_in_gcd_count: number;
+  missing_from_gcd_count: number;
+  missing_pct: number;
+  translated_count: number;
+  last_harvested_at?: string | null;
+}
+
+export interface HarvestCacheOverview {
+  entries: HarvestCacheEntrySummary[];
+  active_jobs: HarvestJobStatus[];
 }

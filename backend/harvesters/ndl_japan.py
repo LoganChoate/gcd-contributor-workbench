@@ -81,26 +81,42 @@ def harvest_ndl_japan(
     year: int = 2025,
     month: int | None = 11,
     limit: int = 25,
+    page: int = 1,
+    query: str = "",
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     urlopen_fn: Callable[..., object] | None = None,
 ) -> tuple[int, list[HarvestedComicRecord], str]:
-    """Query NDL Japan OpenSearch (NDC 726.1 manga) and parse HarvestedComicRecord entries."""
-    effective_month = month if month is not None else 11
+    """Query NDL Japan OpenSearch (NDC 726.1 manga) with pagination and search."""
+    effective_month = month if month is not None else 1
     last_day = calendar.monthrange(year, effective_month)[1]
     from_date = f"{year:04d}-{effective_month:02d}-01"
     until_date = f"{year:04d}-{effective_month:02d}-{last_day:02d}"
+    idx_start = max(1, (max(1, page) - 1) * limit + 1)
 
-    params = urllib.parse.urlencode(
-        {
-            "dpid": "iss-ndl-opac",
-            "ndc": "726.1",
-            "from": from_date,
-            "until": until_date,
-            "cnt": str(limit),
-        }
+    query_params: dict[str, str] = {
+        "dpid": "iss-ndl-opac",
+        "ndc": "726.1",
+        "from": from_date,
+        "until": until_date,
+        "cnt": str(limit),
+        "idx": str(idx_start),
+    }
+
+    clean_q = re.sub(r"[\x00-\x1f\x7f]+", " ", (query or "")).strip()
+    if clean_q:
+        norm_isbn = normalize_isbn_digits(clean_q)
+        if norm_isbn:
+            query_params["isbn"] = norm_isbn
+        else:
+            query_params["any"] = clean_q
+
+    url = f"{_NDL_ENDPOINT}?{urllib.parse.urlencode(query_params)}"
+    sample_note = " (Jan preview for full-year)" if month is None else ""
+    q_note = f" · q='{clean_q}'" if clean_q else ""
+    query_description = (
+        f"NDC 726.1 (Manga/Comics) · {from_date} to {until_date}{sample_note}"
+        f" · page={page} (cnt={limit}, idx={idx_start}){q_note}"
     )
-    url = f"{_NDL_ENDPOINT}?{params}"
-    query_description = f"NDC 726.1 (Manga/Comics) · {from_date} to {until_date} · cnt={limit}"
 
     root = fetch_and_parse_xml(url, timeout=timeout, urlopen_fn=urlopen_fn)
 
@@ -110,7 +126,7 @@ def harvest_ndl_japan(
         total_available = int(total_node.text.strip())
 
     records: list[HarvestedComicRecord] = []
-    for idx, item in enumerate(root.findall(".//item"), start=1):
+    for offset_i, item in enumerate(root.findall(".//item")):
         title = _elem_text(item, "dc:title") or _elem_text(item, "title")
         if not title:
             continue
@@ -124,7 +140,11 @@ def harvest_ndl_japan(
         link_url = _elem_text(item, "link")
         guid_val = _elem_text(item, "guid")
         source_url = link_url or (guid_val if guid_val.startswith("http") else "")
-        source_record_id = guid_val or link_url.rstrip("/").rsplit("/", 1)[-1] or f"ndl-{year}-{effective_month:02d}-{idx}"
+        source_record_id = (
+            guid_val
+            or link_url.rstrip("/").rsplit("/", 1)[-1]
+            or f"ndl-{year}-{effective_month:02d}-{idx_start + offset_i}"
+        )
 
         pub_date = (
             _elem_text(item, "dcterms:issued")

@@ -28,6 +28,15 @@ _CREATOR_ROLE_RE = re.compile(
     r"[EÉ]diteur scientifique).*$",
     re.IGNORECASE,
 )
+_CQL_UNSAFE_CHARS_RE = re.compile(r'["\'()\\=<>\[\]{};/*\x00-\x1f\x7f]+')
+_CQL_OPS_RE = re.compile(r"\b(?:and|or|not|all|any|exact|prox|adj|within|bib\.\w+)\b", re.IGNORECASE)
+
+
+def sanitize_cql_query(raw_query: str) -> str:
+    """Strip quotes, parentheses, control chars, and CQL keywords to prevent CQL injection."""
+    no_chars = _CQL_UNSAFE_CHARS_RE.sub(" ", raw_query or "")
+    no_ops = _CQL_OPS_RE.sub(" ", no_chars)
+    return re.sub(r"\s+", " ", no_ops).strip()
 
 
 def _clean_space(text: str | None) -> str:
@@ -49,11 +58,26 @@ def harvest_bnf_france(
     *,
     year: int = 2025,
     limit: int = 25,
+    page: int = 1,
+    query: str = "",
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     urlopen_fn: Callable[..., object] | None = None,
 ) -> tuple[int, list[HarvestedComicRecord], str]:
-    """Query BnF Catalogue Général SRU for legal-deposit bandes dessinées in `year`."""
-    cql_query = f'(bib.subject all "bandes dessinées") and (bib.date = "{year}")'
+    """Query BnF Catalogue Général SRU for legal-deposit bandes dessinées with pagination & search."""
+    cql_clauses = [f'(bib.subject all "bandes dessinées") and (bib.date = "{year}")']
+    raw_q = (query or "").strip()
+    if raw_q:
+        norm_isbn = normalize_isbn_digits(raw_q)
+        if norm_isbn:
+            cql_clauses.append(f'(bib.isbn all "{norm_isbn}")')
+        else:
+            sanitized = sanitize_cql_query(raw_q)
+            if sanitized:
+                cql_clauses.append(f'(bib.anywhere all "{sanitized}")')
+
+    cql_query = " and ".join(cql_clauses)
+    start_record = max(1, (max(1, page) - 1) * limit + 1)
+
     params = urllib.parse.urlencode(
         {
             "version": "1.2",
@@ -61,11 +85,15 @@ def harvest_bnf_france(
             "query": cql_query,
             "recordSchema": "dublinCore",
             "maximumRecords": str(limit),
-            "startRecord": "1",
+            "startRecord": str(start_record),
         }
     )
     url = f"{_BNF_SRU_ENDPOINT}?{params}"
-    query_description = f'bib.subject all "bandes dessinées" · bib.date={year} · max={limit}'
+    q_note = f" · q='{raw_q}'" if raw_q else ""
+    query_description = (
+        f'bib.subject all "bandes dessinées" · bib.date={year}'
+        f" · page={page} (max={limit}, start={start_record}){q_note}"
+    )
 
     root = fetch_and_parse_xml(url, timeout=timeout, urlopen_fn=urlopen_fn)
 
@@ -75,7 +103,7 @@ def harvest_bnf_france(
         total_available = int(total_node.text.strip())
 
     records: list[HarvestedComicRecord] = []
-    for idx, rec_node in enumerate(root.findall(".//srw:record", _NS), start=1):
+    for offset_i, rec_node in enumerate(root.findall(".//srw:record", _NS)):
         titles = _dc_texts(rec_node, "title")
         if not titles:
             continue
@@ -98,7 +126,10 @@ def harvest_bnf_france(
                     isbn = norm_plain
 
         if not source_record_id:
-            source_record_id = source_url.rstrip("/").rsplit("/", 1)[-1] or f"bnf-{year}-{idx}"
+            source_record_id = (
+                source_url.rstrip("/").rsplit("/", 1)[-1]
+                or f"bnf-{year}-{start_record + offset_i}"
+            )
 
         creators: list[str] = []
         seen_creators: set[str] = set()

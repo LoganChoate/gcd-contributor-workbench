@@ -25,6 +25,7 @@ from backend.api.main import (
     audit_history,
     audit_latest,
     audit_targets,
+    cancel_harvester_job_route,
     confirm_collection_item,
     confirm_collection_series,
     create_app,
@@ -46,7 +47,10 @@ from backend.api.main import (
     get_collection_items,
     get_collections,
     get_drafts,
+    get_harvester_job,
     get_saved_draft,
+    harvester_cache_browse,
+    harvester_cache_summary,
     harvested_to_draft,
     health,
     import_collection,
@@ -59,6 +63,7 @@ from backend.api.main import (
     reconcile_benchmarks_dump,
     run_legal_deposit_harvester,
     scan_dumps,
+    start_harvester_job,
     sync_benchmark_email,
     sync_collection,
     update_saved_draft,
@@ -96,7 +101,11 @@ from shared.schemas.models import (
     ExtractorProvider,
     ExtractorStatus,
     GcdEmailSyncRequest,
+    HarvestCacheEntrySummary,
+    HarvestCacheOverview,
     HarvestedComicRecord,
+    HarvestJobRequest,
+    HarvestJobStatus,
     HarvestRequest,
     HarvestRunResult,
     IssueDraft,
@@ -317,6 +326,11 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
             "/api/benchmarks/reconcile-dump",
             "/api/harvesters/run",
             "/api/harvesters/to-draft",
+            "/api/harvesters/cache/summary",
+            "/api/harvesters/cache/browse",
+            "/api/harvesters/jobs/start",
+            "/api/harvesters/jobs/{job_id}",
+            "/api/harvesters/jobs/{job_id}/cancel",
             "/api/collections/import",
             "/api/collections",
             "/api/collections/{collection_id}",
@@ -1749,6 +1763,174 @@ class HarvestersApiTests(unittest.TestCase):
                             HarvestRequest(source="ndl_japan")
                         )
                     self.assertEqual(h_parse_ctx.exception.code, "HARVESTER_PARSE_ERROR")
+
+
+    def test_harvesters_v2_cache_jobs_and_translation_params(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dump_path = build_sample_gcd_sqlite(base / "gcd.db")
+            secret = "AIza" + "SyHarvesterV2Secret123456789"
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dump_path,
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=base / "dumps",
+                user_uploads_dir=base / "uploads",
+                gemini_api_key=secret,
+                gemini_model="gemini-3.5-flash",
+            )
+            test_app = create_app(cfg)
+            now = datetime.now(timezone.utc)
+
+            sample_result = HarvestRunResult(
+                source="ndl_japan",
+                source_label="NDL Japan",
+                query_description="2025-11",
+                total_available_at_source=50,
+                fetched_count=1,
+                missing_from_gcd_count=1,
+                missing_pct=100.0,
+                gcd_dump_loaded=True,
+                harvested_at=now,
+                page=2,
+                page_size=25,
+                total_pages=2,
+                has_prev_page=True,
+                query="One Piece",
+                from_cache=True,
+                translations_applied=1,
+                translation_provider="gemini",
+                records=[],
+            )
+            overview = HarvestCacheOverview(
+                entries=[
+                    HarvestCacheEntrySummary(
+                        source="ndl_japan",
+                        year=2025,
+                        total_cached=120,
+                        already_in_gcd_count=60,
+                        missing_from_gcd_count=60,
+                        missing_pct=50.0,
+                        translated_count=40,
+                        last_harvested_at=now,
+                    )
+                ],
+                active_jobs=[],
+            )
+            job_status = HarvestJobStatus(
+                job_id="job-1",
+                source="ndl_japan",
+                year=2025,
+                status="running",
+                current_month=3,
+                total_estimated=1200,
+                records_fetched=300,
+                pages_fetched=3,
+                progress_pct=25.0,
+                started_at=now,
+                updated_at=now,
+            )
+
+            captured: dict[str, Any] = {}
+
+            def fake_loader(module_path: str, symbol_name: str) -> Any:
+                self.assertEqual(module_path, "backend.harvesters")
+                if symbol_name == "run_harvester":
+                    def _run(
+                        req: HarvestRequest,
+                        *,
+                        dump_path: Path | None = None,
+                        workbench_db_path: Path | None = None,
+                        api_key: str = "",
+                        model_name: str = "",
+                    ) -> HarvestRunResult:
+                        captured["run"] = (req, dump_path, workbench_db_path, api_key, model_name)
+                        return sample_result
+                    return _run
+                if symbol_name == "get_cache_overview":
+                    return lambda _wb: overview
+                if symbol_name == "browse_cached_harvest":
+                    def _browse(
+                        _wb: Path,
+                        *,
+                        source: str,
+                        year: int,
+                        page: int,
+                        limit: int,
+                        query: str,
+                        only_missing: bool,
+                        translate_titles: bool,
+                        api_key: str = "",
+                        model_name: str = "",
+                    ) -> HarvestRunResult:
+                        captured["browse"] = (
+                            source, year, page, limit, query, only_missing, translate_titles, api_key, model_name
+                        )
+                        return sample_result
+                    return _browse
+                if symbol_name == "start_harvest_job":
+                    return lambda _req, **_kw: job_status
+                if symbol_name == "get_harvest_job":
+                    return lambda _wb, jid: job_status if jid == "job-1" else None
+                if symbol_name == "cancel_harvest_job":
+                    return lambda _wb, jid: (
+                        job_status.model_copy(update={"status": "cancelled"})
+                        if jid == "job-1"
+                        else None
+                    )
+                raise AssertionError(symbol_name)
+
+            with patch.object(api_main, "app", test_app), patch(
+                "backend.api.main._load_symbol", side_effect=fake_loader
+            ):
+                res = run_legal_deposit_harvester(
+                    HarvestRequest(
+                        source="ndl_japan",
+                        year=2025,
+                        month=None,
+                        limit=25,
+                        page=2,
+                        query="One Piece",
+                        translate_titles=True,
+                        use_cache=True,
+                        only_missing=True,
+                    )
+                )
+                self.assertEqual(res.page, 2)
+                self.assertNotIn(secret, res.model_dump_json())
+                self.assertEqual(captured["run"][2], cfg.workbench_db_path)
+                self.assertEqual(captured["run"][3], secret)
+                self.assertEqual(captured["run"][4], "gemini-3.5-flash")
+
+                ov = harvester_cache_summary()
+                self.assertEqual(ov.entries[0].total_cached, 120)
+
+                br = harvester_cache_browse(
+                    source="ndl_japan",
+                    year=2025,
+                    page=2,
+                    limit=25,
+                    query="One Piece",
+                    only_missing=True,
+                    translate_titles=True,
+                )
+                self.assertTrue(br.from_cache)
+                self.assertEqual(captured["browse"][0:7], ("ndl_japan", 2025, 2, 25, "One Piece", True, True))
+
+                started = start_harvester_job(HarvestJobRequest(source="ndl_japan", year=2025))
+                self.assertEqual(started.job_id, "job-1")
+
+                got = get_harvester_job("job-1")
+                self.assertEqual(got.progress_pct, 25.0)
+                with self.assertRaises(NotFoundError) as nf_get:
+                    get_harvester_job("missing-job")
+                self.assertEqual(nf_get.exception.code, "HARVEST_JOB_NOT_FOUND")
+
+                cancelled = cancel_harvester_job_route("job-1")
+                self.assertEqual(cancelled.status, "cancelled")
+                with self.assertRaises(NotFoundError) as nf_cancel:
+                    cancel_harvester_job_route("missing-job")
+                self.assertEqual(nf_cancel.exception.code, "HARVEST_JOB_NOT_FOUND")
 
 
 if __name__ == "__main__":

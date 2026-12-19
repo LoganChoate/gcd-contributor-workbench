@@ -3,21 +3,37 @@
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from backend.harvesters import (
     HarvesterError,
+    browse_cached_harvest,
+    cancel_harvest_job,
     cross_match_harvested_with_gcd,
+    get_cache_overview,
+    get_harvest_job,
     harvest_bnf_france,
     harvest_ndl_japan,
     harvested_record_to_issue_draft,
     run_harvester,
+    sanitize_cql_query,
+    start_harvest_job,
+    upsert_harvested_records,
 )
 from backend.tests.fixtures.sample_gcd import build_sample_gcd_sqlite
-from shared.schemas.models import HarvestRequest, StoryType
+from shared.schemas.models import (
+    HarvestJobRequest,
+    HarvestRequest,
+    HarvestedComicRecord,
+    StoryType,
+)
 
 
 class _FakeHttpResponse:
@@ -231,6 +247,227 @@ class HarvesterTests(unittest.TestCase):
             )
             self.assertFalse(loaded)
             self.assertEqual(len(no_dump_recs), 2)
+
+    def test_pagination_search_cql_sanitization_and_month_none_preview(self) -> None:
+        captured_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=0):
+            captured_urls.append(req.full_url)
+            if "catalogue.bnf.fr" in req.full_url:
+                return _FakeHttpResponse(_SAMPLE_BNF_SRU_XML)
+            return _FakeHttpResponse(_SAMPLE_NDL_XML)
+
+        # NDL month=None + page=2 + text query -> Jan preview + idx=26 + any=...
+        harvest_ndl_japan(
+            year=2025, month=None, limit=25, page=2, query="Sakura", urlopen_fn=fake_urlopen
+        )
+        qs_ndl = parse_qs(urlparse(captured_urls[-1]).query)
+        self.assertEqual(qs_ndl["from"], ["2025-01-01"])
+        self.assertEqual(qs_ndl["until"], ["2025-01-31"])
+        self.assertEqual(qs_ndl["idx"], ["26"])
+        self.assertEqual(qs_ndl["any"], ["Sakura"])
+
+        # NDL ISBN query -> isbn=<digits>
+        harvest_ndl_japan(
+            year=2025, month=11, query="978-4-08-881234-5", urlopen_fn=fake_urlopen
+        )
+        qs_isbn = parse_qs(urlparse(captured_urls[-1]).query)
+        self.assertEqual(qs_isbn["isbn"], ["9784088812345"])
+
+        # BnF page=3, limit=10 -> startRecord=21 + CQL injection stripped safely
+        poisoned = 'Asterix") OR (bib.title any "Hack'
+        sanitized = sanitize_cql_query(poisoned)
+        self.assertNotIn('"', sanitized)
+        self.assertNotIn("(", sanitized)
+        self.assertNotIn("bib.title", sanitized.lower())
+
+        harvest_bnf_france(
+            year=2025, limit=10, page=3, query=poisoned, urlopen_fn=fake_urlopen
+        )
+        qs_bnf = parse_qs(urlparse(captured_urls[-1]).query)
+        self.assertEqual(qs_bnf["startRecord"], ["21"])
+        self.assertNotIn('bib.title any "Hack"', qs_bnf["query"][0])
+
+    def test_run_harvester_translation_and_original_language_draft_fidelity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            wb_path = tmp / "workbench.db"
+            db_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+
+            def fake_ai(_prompt: str) -> str:
+                return json.dumps(
+                    {
+                        "translations": [
+                            {
+                                "id": "R100000002-I00001",
+                                "english": "Cherry Blossom Quest",
+                                "romaji": "Sakura Kuesuto",
+                            },
+                            {
+                                "id": "R100000002-I00002",
+                                "english": "Missing Manga EN",
+                                "romaji": "Missing Manga RM",
+                            },
+                        ]
+                    }
+                )
+
+            res = run_harvester(
+                HarvestRequest(
+                    source="ndl_japan",
+                    year=2025,
+                    month=None,
+                    limit=25,
+                    page=1,
+                    translate_titles=True,
+                ),
+                dump_path=db_path,
+                workbench_db_path=wb_path,
+                urlopen_fn=lambda req, timeout=0: _FakeHttpResponse(_SAMPLE_NDL_XML),
+                generate_fn=fake_ai,
+            )
+            self.assertFalse(res.from_cache)
+            self.assertEqual(res.total_pages, 52)
+            self.assertTrue(res.has_next_page)
+            self.assertFalse(res.has_prev_page)
+            self.assertTrue(any("sampled January" in w for w in res.warnings))
+            self.assertEqual(res.records[0].title_english, "Cherry Blossom Quest")
+            self.assertEqual(res.records[0].title_romaji, "Sakura Kuesuto")
+
+            # Critical GCD fidelity: IssueDraft MUST keep original language, never English/Romaji
+            draft = harvested_record_to_issue_draft(res.records[0])
+            self.assertEqual(draft.series_name, "Sakura Comic Series")
+            self.assertEqual(draft.sequences[1].title, "Sakura Quest")
+            self.assertNotIn("Cherry Blossom", draft.series_name)
+            self.assertNotIn("Cherry Blossom", draft.sequences[1].title)
+
+    def test_cache_store_browse_and_background_sync_job_and_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            wb_path = tmp / "workbench.db"
+            db_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("ALTER TABLE gcd_issue ADD COLUMN valid_isbn TEXT DEFAULT ''")
+            conn.execute(
+                "UPDATE gcd_issue SET valid_isbn = '9784088812345' WHERE id = 10001"
+            )
+            conn.commit()
+            conn.close()
+
+            # 1. Start a BnF background sync job (multi-page mocked SRU)
+            bnf_page_1 = _SAMPLE_BNF_SRU_XML.replace(
+                b"<srw:numberOfRecords>5331</srw:numberOfRecords>",
+                b"<srw:numberOfRecords>2</srw:numberOfRecords>",
+            )
+            bnf_page_2 = _SAMPLE_BNF_SRU_XML.replace(
+                b"<srw:numberOfRecords>5331</srw:numberOfRecords>",
+                b"<srw:numberOfRecords>2</srw:numberOfRecords>",
+            ).replace(b"cb47500001x", b"cb47500002y").replace(
+                b"Les Chroniques de Lune. Tome 2", b"Le Voyage Fantastique"
+            )
+
+            def multi_page_urlopen(req, timeout=0):
+                qs = parse_qs(urlparse(req.full_url).query)
+                start = int(qs.get("startRecord", ["1"])[0])
+                return _FakeHttpResponse(bnf_page_1 if start == 1 else bnf_page_2)
+
+            job = start_harvest_job(
+                HarvestJobRequest(source="bnf_france", year=2025, page_size=25),
+                workbench_db_path=wb_path,
+                dump_path=db_path,
+                sleep_fn=lambda _: None,
+                urlopen_fn=multi_page_urlopen,
+            )
+
+            final_job = job
+            for _ in range(50):
+                st = get_harvest_job(wb_path, job.job_id)
+                if st and st.status in ("completed", "failed", "cancelled"):
+                    final_job = st
+                    break
+                time.sleep(0.02)
+
+            self.assertEqual(final_job.status, "completed")
+            self.assertEqual(final_job.progress_pct, 100.0)
+            self.assertGreaterEqual(final_job.records_fetched, 1)
+
+            # Upsert NDL records and test offline browse + search + translation join
+            upsert_harvested_records(
+                wb_path,
+                [
+                    HarvestedComicRecord(
+                        source="ndl_japan",
+                        source_record_id="rec-1",
+                        country_code="jp",
+                        language_code="ja",
+                        title="サクラ",
+                        title_transcription="サクラ",
+                        title_english="Cherry Blossom",
+                        publisher="Shueisha",
+                        isbn="9784088812345",
+                        in_gcd=True,
+                        matched_gcd_issue_id=10001,
+                        match_method="isbn",
+                    ),
+                    HarvestedComicRecord(
+                        source="ndl_japan",
+                        source_record_id="rec-2",
+                        country_code="jp",
+                        language_code="ja",
+                        title="月光",
+                        title_transcription="ゲッコウ",
+                        title_english="Moonlight",
+                        publisher="Kodansha",
+                        isbn="9784065301111",
+                        in_gcd=False,
+                    ),
+                ],
+                source="ndl_japan",
+                year=2025,
+                month=1,
+            )
+
+            overview = get_cache_overview(wb_path)
+            ndl_entry = next(
+                e for e in overview.entries if e.source == "ndl_japan" and e.year == 2025
+            )
+            self.assertEqual(ndl_entry.total_cached, 2)
+            self.assertEqual(ndl_entry.already_in_gcd_count, 1)
+            self.assertEqual(ndl_entry.missing_from_gcd_count, 1)
+            self.assertEqual(ndl_entry.translated_count, 2)
+
+            # Offline search by English title + only_missing filter
+            browsed = browse_cached_harvest(
+                wb_path,
+                source="ndl_japan",
+                year=2025,
+                query="Moonlight",
+                only_missing=True,
+            )
+            self.assertTrue(browsed.from_cache)
+            self.assertEqual(len(browsed.records), 1)
+            self.assertEqual(browsed.records[0].source_record_id, "rec-2")
+            self.assertEqual(browsed.records[0].title_romaji, "Gekkou")
+
+            # Cancellation test for in-progress job
+            gate = threading.Event()
+
+            def blocking_urlopen(req, timeout=0):
+                gate.wait(timeout=1.5)
+                return _FakeHttpResponse(_SAMPLE_NDL_XML)
+
+            job_c = start_harvest_job(
+                HarvestJobRequest(source="ndl_japan", year=2024, page_size=25),
+                workbench_db_path=wb_path,
+                sleep_fn=lambda _: None,
+                urlopen_fn=blocking_urlopen,
+            )
+            cancelled = cancel_harvest_job(wb_path, job_c.job_id)
+            self.assertIsNotNone(cancelled)
+            assert cancelled is not None
+            self.assertEqual(cancelled.status, "cancelled")
+            gate.set()
+            time.sleep(0.05)
 
 
 if __name__ == "__main__":

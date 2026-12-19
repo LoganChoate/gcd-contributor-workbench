@@ -61,7 +61,11 @@ from shared.schemas.models import (
     GcdEmailSyncRequest,
     GcdEmailSyncResult,
     GcdSearchResult,
+    HarvestCacheOverview,
     HarvestedComicRecord,
+    HarvesterSource,
+    HarvestJobRequest,
+    HarvestJobStatus,
     HarvestRequest,
     HarvestRunResult,
     ImpactTarget,
@@ -1283,16 +1287,34 @@ def reconcile_benchmarks_dump() -> DumpReconcileResult:
 # ---------------------------------------------------------------------------
 
 
+def _filter_kwargs_for_callable(
+    fn: Callable[..., Any], candidate_kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    sig = inspect.signature(fn)
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if accepts_var_kw:
+        return candidate_kwargs
+    return {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+
+
 @app.post("/api/harvesters/run", response_model=HarvestRunResult)
 def run_legal_deposit_harvester(payload: HarvestRequest) -> HarvestRunResult:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
     run_fn = _load_symbol("backend.harvesters", "run_harvester")
+    kwargs = _filter_kwargs_for_callable(
+        run_fn,
+        {
+            "dump_path": dump_path if dump_path.is_file() else None,
+            "workbench_db_path": cfg.workbench_db_path,
+            "api_key": cfg.gemini_api_key,
+            "model_name": cfg.gemini_model,
+        },
+    )
     try:
-        return run_fn(
-            payload,
-            dump_path=dump_path if dump_path.is_file() else None,
-        )
+        return run_fn(payload, **kwargs)
     except WorkbenchError:
         raise
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -1323,3 +1345,80 @@ def run_legal_deposit_harvester(payload: HarvestRequest) -> HarvestRunResult:
 def harvested_to_draft(record: HarvestedComicRecord) -> IssueDraft:
     to_draft_fn = _load_symbol("backend.harvesters", "harvested_record_to_issue_draft")
     return to_draft_fn(record)
+
+
+@app.get("/api/harvesters/cache/summary", response_model=HarvestCacheOverview)
+def harvester_cache_summary() -> HarvestCacheOverview:
+    cfg = _active_settings()
+    overview_fn = _load_symbol("backend.harvesters", "get_cache_overview")
+    return overview_fn(cfg.workbench_db_path)
+
+
+@app.get("/api/harvesters/cache/browse", response_model=HarvestRunResult)
+def harvester_cache_browse(
+    source: Annotated[HarvesterSource, Query()],
+    year: Annotated[int, Query(ge=1950, le=2030)] = 2025,
+    page: Annotated[int, Query(ge=1, le=1000)] = 1,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    query: Annotated[str, Query()] = "",
+    only_missing: Annotated[bool, Query()] = False,
+    translate_titles: Annotated[bool, Query()] = False,
+) -> HarvestRunResult:
+    cfg = _active_settings()
+    browse_fn = _load_symbol("backend.harvesters", "browse_cached_harvest")
+    kwargs = _filter_kwargs_for_callable(
+        browse_fn,
+        {
+            "source": source,
+            "year": year,
+            "page": page,
+            "limit": limit,
+            "query": query,
+            "only_missing": only_missing,
+            "translate_titles": translate_titles,
+            "api_key": cfg.gemini_api_key,
+            "model_name": cfg.gemini_model,
+        },
+    )
+    return browse_fn(cfg.workbench_db_path, **kwargs)
+
+
+@app.post("/api/harvesters/jobs/start", response_model=HarvestJobStatus)
+def start_harvester_job(payload: HarvestJobRequest) -> HarvestJobStatus:
+    cfg = _active_settings()
+    dump_path = _active_dump_path(cfg)
+    start_fn = _load_symbol("backend.harvesters", "start_harvest_job")
+    kwargs = _filter_kwargs_for_callable(
+        start_fn,
+        {
+            "workbench_db_path": cfg.workbench_db_path,
+            "dump_path": dump_path if dump_path.is_file() else None,
+        },
+    )
+    return start_fn(payload, **kwargs)
+
+
+@app.get("/api/harvesters/jobs/{job_id}", response_model=HarvestJobStatus)
+def get_harvester_job(job_id: str) -> HarvestJobStatus:
+    cfg = _active_settings()
+    status_fn = _load_symbol("backend.harvesters", "get_harvest_job")
+    status = status_fn(cfg.workbench_db_path, job_id)
+    if status is None:
+        raise NotFoundError(
+            f"Harvest job '{job_id}' was not found.",
+            code="HARVEST_JOB_NOT_FOUND",
+        )
+    return status
+
+
+@app.post("/api/harvesters/jobs/{job_id}/cancel", response_model=HarvestJobStatus)
+def cancel_harvester_job_route(job_id: str) -> HarvestJobStatus:
+    cfg = _active_settings()
+    cancel_fn = _load_symbol("backend.harvesters", "cancel_harvest_job")
+    status = cancel_fn(cfg.workbench_db_path, job_id)
+    if status is None:
+        raise NotFoundError(
+            f"Harvest job '{job_id}' was not found.",
+            code="HARVEST_JOB_NOT_FOUND",
+        )
+    return status

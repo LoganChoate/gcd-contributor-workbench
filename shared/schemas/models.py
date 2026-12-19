@@ -787,6 +787,9 @@ class HarvestedComicRecord(BaseModel):
     language_code: str = ""
     title: str
     title_transcription: str = ""
+    title_romaji: str = ""
+    title_english: str = ""
+    translation_source: Literal["none", "romaji_only", "gemini", "cache"] = "none"
     series_title: str = ""
     volume_or_number: str = ""
     publisher: str = ""
@@ -804,6 +807,11 @@ class HarvestRequest(BaseModel):
     year: int = Field(default=2025, ge=1950, le=2030)
     month: int | None = Field(default=11, ge=1, le=12)
     limit: int = Field(default=25, ge=1, le=100)
+    page: int = Field(default=1, ge=1, le=1000)
+    query: str = ""
+    translate_titles: bool = False
+    use_cache: bool = False
+    only_missing: bool = False
 
 
 class HarvestRunResult(BaseModel):
@@ -817,5 +825,58 @@ class HarvestRunResult(BaseModel):
     missing_pct: float = Field(default=0.0, ge=0.0, le=100.0)
     gcd_dump_loaded: bool = False
     harvested_at: datetime
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=25, ge=1, le=100)
+    total_pages: int = Field(default=1, ge=1)
+    has_next_page: bool = False
+    has_prev_page: bool = False
+    query: str = ""
+    from_cache: bool = False
+    translations_applied: int = Field(default=0, ge=0)
+    translation_provider: str = ""
     warnings: list[str] = Field(default_factory=list)
     records: list[HarvestedComicRecord] = Field(default_factory=list)
+
+
+HarvestJobState = Literal["queued", "running", "completed", "cancelled", "failed"]
+
+
+class HarvestJobRequest(BaseModel):
+    source: HarvesterSource
+    year: int = Field(default=2025, ge=1950, le=2030)
+    page_size: int = Field(default=100, ge=25, le=100)
+    max_records: int | None = Field(default=None, ge=1, le=50000)
+
+
+class HarvestJobStatus(BaseModel):
+    job_id: str
+    source: HarvesterSource
+    year: int
+    status: HarvestJobState = "queued"
+    current_month: int | None = None
+    total_estimated: int = Field(default=0, ge=0)
+    records_fetched: int = Field(default=0, ge=0)
+    pages_fetched: int = Field(default=0, ge=0)
+    already_in_gcd_count: int = Field(default=0, ge=0)
+    missing_from_gcd_count: int = Field(default=0, ge=0)
+    progress_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    started_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None = None
+    error_message: str = ""
+
+
+class HarvestCacheEntrySummary(BaseModel):
+    source: HarvesterSource
+    year: int
+    total_cached: int = Field(default=0, ge=0)
+    already_in_gcd_count: int = Field(default=0, ge=0)
+    missing_from_gcd_count: int = Field(default=0, ge=0)
+    missing_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    translated_count: int = Field(default=0, ge=0)
+    last_harvested_at: datetime | None = None
+
+
+class HarvestCacheOverview(BaseModel):
+    entries: list[HarvestCacheEntrySummary] = Field(default_factory=list)
+    active_jobs: list[HarvestJobStatus] = Field(default_factory=list)
