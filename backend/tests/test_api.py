@@ -122,6 +122,20 @@ from shared.schemas.models import (
 )
 
 
+def _iter_all_routes(routes: Any, prefix: str = "") -> list[tuple[str, Any]]:
+    """Recursively yield (full_path, route) across both flat and nested FastAPI/Starlette Mounts."""
+    collected: list[tuple[str, Any]] = []
+    for route in routes:
+        route_path = getattr(route, "path", "") or ""
+        full_path = f"{prefix}{route_path}"
+        nested = getattr(route, "routes", None)
+        if nested:
+            collected.extend(_iter_all_routes(nested, prefix=full_path))
+        else:
+            collected.append((full_path, route))
+    return collected
+
+
 def _run_coro(coro: Any) -> Any:
     """Drive a pure-Python coroutine without creating an asyncio event loop socketpair."""
     try:
@@ -305,7 +319,7 @@ class ErrorHandlerAndMiddlewareTests(unittest.TestCase):
         self.assertEqual(headers["permissions-policy"], "camera=(self)")
 
     def test_all_contract_routes_registered(self) -> None:
-        paths = {getattr(route, "path", "") for route in app.routes}
+        paths = {path for path, _ in _iter_all_routes(app.routes)}
         expected = {
             "/api/health",
             "/api/dumps/ingest",
@@ -1956,7 +1970,7 @@ class HarvestersApiTests(unittest.TestCase):
             )
             custom_app = create_app(custom_cfg)
             self.assertIs(custom_app.state.settings, custom_cfg)
-            custom_paths = {getattr(r, "path", "") for r in custom_app.routes}
+            custom_paths = {path for path, _ in _iter_all_routes(custom_app.routes)}
             self.assertIn("/api/health", custom_paths)
             self.assertIn("/api/harvesters/gap-report", custom_paths)
             self.assertIn("/api/harvesters/gap-report/export", custom_paths)
@@ -2329,14 +2343,14 @@ class Wave1SecurityHardeningTests(unittest.TestCase):
             ("POST", "/api/harvesters/jobs/{job_id}/cancel"),
         }
         found: set[tuple[str, str]] = set()
-        for route in app.routes:
+        for full_path, route in _iter_all_routes(app.routes):
             dependant = getattr(route, "dependant", None)
             if dependant is None:
                 continue
             deps = {d.call for d in dependant.dependencies}
             if _require_admin_if_configured in deps:
                 for method in getattr(route, "methods", set()):
-                    found.add((method, route.path))
+                    found.add((method, full_path))
         self.assertTrue(expected.issubset(found), f"Missing admin guard on: {expected - found}")
 
     def test_h3_rate_limiter_cache_translate_and_upload_buckets(self) -> None:
