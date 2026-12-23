@@ -1,0 +1,30 @@
+name: Upstream Dependencies Canary
+
+on:
+  schedule:
+    # Weekly Monday 13:00 UTC check against unlocked latest upstream Python packages
+    - cron: "0 13 * * 1"
+  workflow_dispatch:
+
+jobs:
+  backend-latest-deps:
+    name: Unlocked Upstream Deps (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install latest unlocked dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip list
+      - name: Run Python unit tests against latest upstream packages
+        run: python -m unittest discover -s backend/tests -p "test_*.py" -v
+      - name: Run ruff lint check
+        run: ruff check backend shared frontend/e2e/run_e2e_backend.py

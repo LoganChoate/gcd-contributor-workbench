@@ -20,9 +20,9 @@ RUN apt-get update \
     && useradd --uid 10001 --gid workbench --create-home --shell /usr/sbin/nologin workbench
 
 # Install third-party dependencies in a cached layer before copying app source
-COPY pyproject.toml ./
+COPY pyproject.toml requirements.lock ./
 RUN pip install --upgrade pip setuptools wheel \
-    && python -c "import subprocess, sys, tomllib; p = tomllib.loads(open('pyproject.toml', encoding='utf-8').read())['project']; deps = list(p.get('dependencies', [])) + list(p.get('optional-dependencies', {}).get('ocr', [])); subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps])"
+    && python -c "import subprocess, sys, tomllib; p = tomllib.loads(open('pyproject.toml', encoding='utf-8').read())['project']; deps = list(p.get('dependencies', [])) + list(p.get('optional-dependencies', {}).get('ocr', [])); subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-c', 'requirements.lock', *deps])"
 
 # Copy application code and install package metadata without re-resolving wheels
 COPY backend ./backend
