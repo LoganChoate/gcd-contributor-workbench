@@ -135,9 +135,26 @@ def _lookup_creator_name(
         return "ambiguous", cands, ""
 
     # Step B: Bounded accent-folded / diacritic suggestion (e.g. "Jerome Opena" -> "Jerome Opeña")
+    # Scan only (nd.id, nd.name) without ORDER BY temp B-tree before Python accent folding,
+    # then hydrate full creator/birth-date rows only for the <=5 matched IDs.
+    _ACCENT_SCAN_LIMIT = 10000
     folded_target = _fold_accents(parsed_name).strip().lower()
     words = [w for w in re.split(r"\s+", parsed_name.strip()) if w]
-    cand_rows: list[sqlite3.Row] = []
+    nd_del = " AND +nd.deleted = 0" if has_deleted else ""
+    matched_ids: list[int] = []
+    seen_ids: set[int] = set()
+
+    def _collect_folded_matches(rows_iter: list[sqlite3.Row]) -> None:
+        for row in rows_iter:
+            nd_id = int(row["id"])
+            if nd_id in seen_ids:
+                continue
+            nd_name = str(row["name"] or "")
+            if _fold_accents(nd_name).strip().lower() == folded_target:
+                seen_ids.add(nd_id)
+                matched_ids.append(nd_id)
+                if len(matched_ids) >= 5:
+                    return
 
     if words:
         first_tok = words[0]
@@ -147,43 +164,62 @@ def _lookup_creator_name(
                 [p for p in (first_tok, first_tok.capitalize(), folded_first, folded_first.capitalize()) if p]
             )
         )
+        # Prefer token-boundary range ("Jose " .. "Jose!") when multi-word to avoid
+        # sweeping unrelated prefixes like "Joseph*"; fall back to broader prefix range.
+        range_probes: list[tuple[str, str]] = []
+        if len(words) > 1:
+            for pfx in pfx_cands:
+                range_probes.append((f"{pfx} ", f"{pfx}!"))
         for pfx in pfx_cands:
             upper = pfx[:-1] + chr(ord(pfx[-1]) + 1)
-            sql_range = _build_candidate_select_sql(
-                has_deleted=has_deleted,
-                has_creator=has_creator,
-                has_creator_deleted=has_creator_deleted,
-                has_birth_date=has_birth_date,
-                where_sql="nd.name >= ? AND nd.name < ?",
-            )
-            range_rows = conn.execute(sql_range, (pfx, upper, 300)).fetchall()
+            range_probes.append((pfx, upper))
+
+        seen_probes: set[tuple[str, str]] = set()
+        any_range_rows = False
+        for lo, hi in range_probes:
+            if (lo, hi) in seen_probes:
+                continue
+            seen_probes.add((lo, hi))
+            range_rows = conn.execute(
+                f"""
+                SELECT nd.id, nd.name
+                FROM gcd_creator_name_detail nd
+                WHERE nd.name >= ? AND nd.name < ?{nd_del}
+                LIMIT ?
+                """,
+                (lo, hi, _ACCENT_SCAN_LIMIT),
+            ).fetchall()
             if range_rows:
-                cand_rows.extend(range_rows)
-                break
+                any_range_rows = True
+                _collect_folded_matches(range_rows)
+                if len(matched_ids) >= 5:
+                    break
 
-        if not cand_rows and len(folded_first) >= 2:
+        if not matched_ids and not any_range_rows and len(folded_first) >= 2:
             like_pat = f"{folded_first} %" if len(words) > 1 else f"{folded_first[:3]}%"
-            sql_like = _build_candidate_select_sql(
-                has_deleted=has_deleted,
-                has_creator=has_creator,
-                has_creator_deleted=has_creator_deleted,
-                has_birth_date=has_birth_date,
-                where_sql="nd.name LIKE ?",
-            )
-            cand_rows = conn.execute(sql_like, (like_pat, 300)).fetchall()
+            like_rows = conn.execute(
+                f"""
+                SELECT nd.id, nd.name
+                FROM gcd_creator_name_detail nd
+                WHERE nd.name LIKE ?{nd_del}
+                LIMIT ?
+                """,
+                (like_pat, _ACCENT_SCAN_LIMIT),
+            ).fetchall()
+            _collect_folded_matches(like_rows)
 
-    seen_ids: set[int] = set()
     suggested_cands: list[CreatorLinkCandidate] = []
-    for row in cand_rows:
-        nd_id = int(row["id"])
-        if nd_id in seen_ids:
-            continue
-        nd_name = str(row["name"] or "")
-        if _fold_accents(nd_name).strip().lower() == folded_target:
-            seen_ids.add(nd_id)
-            suggested_cands.append(_row_to_candidate(row, exact=False))
-            if len(suggested_cands) >= 5:
-                break
+    if matched_ids:
+        id_placeholders = ", ".join("?" for _ in matched_ids)
+        sql_hydrate = _build_candidate_select_sql(
+            has_deleted=has_deleted,
+            has_creator=has_creator,
+            has_creator_deleted=has_creator_deleted,
+            has_birth_date=has_birth_date,
+            where_sql=f"nd.id IN ({id_placeholders})",
+        )
+        hydrated = conn.execute(sql_hydrate, [*matched_ids, 5]).fetchall()
+        suggested_cands = [_row_to_candidate(row, exact=False) for row in hydrated]
 
     suggested_name = suggested_cands[0].name if suggested_cands else ""
     return "unmatched", suggested_cands, suggested_name

@@ -78,5 +78,12 @@ describe("ErrorBoundary and AppShell", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "My Collection" }));
     expect(onNavigate).toHaveBeenCalledWith("collection");
+
+    expect(
+      screen.getByRole("link", {
+        name: /Grand Comics Database \(CC BY-SA 4\.0\)/i,
+      }),
+    ).toHaveAttribute("href", "https://www.comics.org/download/");
+    expect(screen.getByText(/GPL-3\.0-or-later/i)).toBeInTheDocument();
   });
 });

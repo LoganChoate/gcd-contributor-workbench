@@ -93,10 +93,12 @@ export function HarvestersPanel({
     ) {
       return;
     }
+    let consecutiveErrors = 0;
     const timer = window.setInterval(() => {
       void apiClient
         .getHarvestJobStatus(activeHarvestJob.job_id)
         .then((updated) => {
+          consecutiveErrors = 0;
           setActiveHarvestJob(updated);
           if (
             updated.status === "completed" ||
@@ -106,8 +108,16 @@ export function HarvestersPanel({
             void loadHarvesterCacheSummary();
           }
         })
-        .catch(() => {
-          // Keep polling on transient error
+        .catch((err) => {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 5) {
+            window.clearInterval(timer);
+            setHarvestError(
+              err instanceof Error
+                ? `Stopped polling harvest job after 5 errors: ${err.message}`
+                : "Stopped polling harvest job after 5 consecutive errors.",
+            );
+          }
         });
     }, 2000);
     return () => window.clearInterval(timer);
@@ -258,7 +268,7 @@ export function HarvestersPanel({
             Global Legal-Deposit Harvesters ($0 Open Library Feeds)
           </h2>
           <p className="mt-0.5 text-xs text-slate-500">
-            Bibliographic metadata from open national legal-deposit catalogs (CC0 / Public Domain); always verify with physical copy in hand before submitting to comics.org.
+            Bibliographic metadata from open national legal-deposit catalogs (NDL Japan (CC0) · DNB Germany (CC0) · BnF France (Licence Ouverte 2.0)); always verify with physical copy in hand before submitting to comics.org.
           </p>
         </div>
 
@@ -301,7 +311,7 @@ export function HarvestersPanel({
           </button>
 
           <div
-            className="inline-flex flex-wrap rounded-lg bg-slate-100 p-1"
+            className="flex w-full flex-col gap-1 rounded-lg bg-slate-100 p-1 sm:inline-flex sm:w-auto sm:flex-row sm:flex-wrap"
             role="group"
             aria-label="Harvester source"
           >
@@ -311,7 +321,7 @@ export function HarvestersPanel({
                 setHarvestSource("ndl_japan");
                 setHarvestPage(1);
               }}
-              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+              className={`w-full rounded-md px-3 py-1.5 text-left text-xs font-semibold transition sm:w-auto sm:text-center ${
                 harvestSource === "ndl_japan"
                   ? "bg-slate-900 text-amber-300 shadow-xs"
                   : "text-slate-600 hover:text-slate-900"
@@ -325,7 +335,7 @@ export function HarvestersPanel({
                 setHarvestSource("bnf_france");
                 setHarvestPage(1);
               }}
-              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+              className={`w-full rounded-md px-3 py-1.5 text-left text-xs font-semibold transition sm:w-auto sm:text-center ${
                 harvestSource === "bnf_france"
                   ? "bg-slate-900 text-amber-300 shadow-xs"
                   : "text-slate-600 hover:text-slate-900"
@@ -339,7 +349,7 @@ export function HarvestersPanel({
                 setHarvestSource("dnb_germany");
                 setHarvestPage(1);
               }}
-              className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
+              className={`w-full rounded-md px-3 py-1.5 text-left text-xs font-semibold transition sm:w-auto sm:text-center ${
                 harvestSource === "dnb_germany"
                   ? "bg-slate-900 text-amber-300 shadow-xs"
                   : "text-slate-600 hover:text-slate-900"

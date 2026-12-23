@@ -144,11 +144,16 @@ class _FakeUploadFile:
     def __init__(self, filename: str, data: bytes) -> None:
         self.filename = filename
         self._data = data
+        self._offset = 0
 
     async def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
-            return self._data
-        return self._data[:size]
+            chunk = self._data[self._offset :]
+            self._offset = len(self._data)
+            return chunk
+        chunk = self._data[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return chunk
 
 
 class SettingsSecurityTests(unittest.TestCase):
@@ -2013,6 +2018,7 @@ class RateLimitTests(unittest.TestCase):
         method: str,
         path: str,
         *,
+        query_string: bytes = b"",
         client_ip: str = "198.51.100.10",
         headers: list[tuple[bytes, bytes]] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
@@ -2030,6 +2036,7 @@ class RateLimitTests(unittest.TestCase):
             "type": "http",
             "method": method,
             "path": path,
+            "query_string": query_string,
             "headers": headers or [],
             "client": (client_ip, 50000),
         }
@@ -2162,17 +2169,25 @@ class RateLimitTests(unittest.TestCase):
             "POST",
             "/api/extract",
             client_ip="10.0.0.1",
-            headers=[(b"x-forwarded-for", b"203.0.113.1, 10.0.0.1")],
+            headers=[(b"x-forwarded-for", b"203.0.113.1, 198.51.100.7")],
         )
         t2, _, _ = self._invoke_middleware(
             trusted,
             "POST",
             "/api/extract",
             client_ip="10.0.0.1",
-            headers=[(b"x-forwarded-for", b"203.0.113.2, 10.0.0.1")],
+            headers=[(b"x-forwarded-for", b"203.0.113.2, 198.51.100.7")],
+        )
+        t3, _, _ = self._invoke_middleware(
+            trusted,
+            "POST",
+            "/api/extract",
+            client_ip="10.0.0.1",
+            headers=[(b"x-forwarded-for", b"203.0.113.2, 198.51.100.8")],
         )
         self.assertEqual(t1, 200)
-        self.assertEqual(t2, 200)  # trusted proxy distinguishes first hop
+        self.assertEqual(t2, 429)  # trusted proxy uses rightmost hop (same client)
+        self.assertEqual(t3, 200)  # different rightmost hop -> separate bucket
 
     def test_settings_rate_limit_env_parsing_and_app_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2206,6 +2221,274 @@ class RateLimitTests(unittest.TestCase):
         app1 = create_app(cfg)
         app2 = create_app(cfg)
         self.assertIsNot(app1.state.rate_limiter, app2.state.rate_limiter)
+
+
+class Wave1SecurityHardeningTests(unittest.TestCase):
+    def test_c1_streaming_ingest_valid_invalid_magic_and_oversized(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            dumps = base / "dumps"
+            uploads = base / "uploads"
+            dumps.mkdir(parents=True)
+            uploads.mkdir(parents=True)
+            source_db = build_sample_gcd_sqlite(base / "source.db")
+            valid_bytes = source_db.read_bytes()
+
+            cfg = Settings(
+                data_dir=base,
+                gcd_sqlite_path=dumps / "gcd.db",
+                workbench_db_path=base / "workbench.db",
+                gcd_dump_watch_dir=dumps,
+                user_uploads_dir=uploads,
+                max_dump_upload_mb=1,
+            )
+            fake_req = _FakeRequest(headers={"content-type": "multipart/form-data"})
+
+            with (
+                patch.object(api_main, "_active_settings", return_value=cfg),
+                patch.dict(os.environ, {"GCD_SQLITE_PATH": str(dumps / "gcd.db")}, clear=False),
+            ):
+                # Invalid SQLite magic -> 400 INVALID_DUMP_FILE and no .part leftover
+                with self.assertRaises(BadRequestError) as ctx_bad:
+                    _run_coro(
+                        ingest_dump(
+                            request=fake_req,  # type: ignore[arg-type]
+                            background_tasks=BackgroundTasks(),
+                            file=_FakeUploadFile("bad.db", b"NOT_SQLITE_HEADER_BYTES"),  # type: ignore[arg-type]
+                            dump_path=None,
+                        )
+                    )
+                self.assertEqual(ctx_bad.exception.code, "INVALID_DUMP_FILE")
+                self.assertEqual(list(dumps.glob("*.part")), [])
+
+                # Oversized (> 1 MiB) -> 413 PAYLOAD_TOO_LARGE and no .part leftover
+                oversized = b"SQLite format 3\x00" + (b"x" * (1024 * 1024))
+                with self.assertRaises(WorkbenchError) as ctx_big:
+                    _run_coro(
+                        ingest_dump(
+                            request=fake_req,  # type: ignore[arg-type]
+                            background_tasks=BackgroundTasks(),
+                            file=_FakeUploadFile("huge.db", oversized),  # type: ignore[arg-type]
+                            dump_path=None,
+                        )
+                    )
+                self.assertEqual(ctx_big.exception.status_code, 413)
+                self.assertEqual(ctx_big.exception.code, "PAYLOAD_TOO_LARGE")
+                self.assertEqual(list(dumps.glob("*.part")), [])
+
+                # Valid SQLite upload -> succeeds, no .part leftover, no dump_path leaked
+                resp = _run_coro(
+                    ingest_dump(
+                        request=fake_req,  # type: ignore[arg-type]
+                        background_tasks=BackgroundTasks(),
+                        file=_FakeUploadFile("uploaded.db", valid_bytes),  # type: ignore[arg-type]
+                        dump_path=None,
+                    )
+                )
+                self.assertNotIn("dump_path", resp)
+                self.assertEqual(list(dumps.glob("*.part")), [])
+                self.assertTrue((dumps / "uploaded.db").exists())
+
+                status_resp = dump_status()
+                self.assertNotIn("dump_path", status_resp)
+
+    def test_c2_admin_token_guard_and_route_coverage(self) -> None:
+        from backend.api.main import _require_admin_if_configured
+
+        # Empty token -> local dev allowed
+        cfg_open = Settings(admin_api_token="")
+        with patch.object(api_main, "_active_settings", return_value=cfg_open):
+            _require_admin_if_configured(_FakeRequest())  # type: ignore[arg-type]
+
+        # Configured token -> reject missing/wrong, accept Bearer and X-Admin-Token
+        cfg_locked = Settings(admin_api_token="top-secret-admin-token")
+        with patch.object(api_main, "_active_settings", return_value=cfg_locked):
+            for bad_headers in ({}, {"authorization": "Bearer wrong"}, {"x-admin-token": "wrong"}):
+                with self.assertRaises(WorkbenchError) as ctx:
+                    _require_admin_if_configured(_FakeRequest(headers=bad_headers))  # type: ignore[arg-type]
+                self.assertEqual(ctx.exception.status_code, 401)
+                self.assertEqual(ctx.exception.code, "ADMIN_AUTH_REQUIRED")
+
+            _require_admin_if_configured(
+                _FakeRequest(headers={"authorization": "Bearer top-secret-admin-token"})  # type: ignore[arg-type]
+            )
+            _require_admin_if_configured(
+                _FakeRequest(headers={"x-admin-token": "top-secret-admin-token"})  # type: ignore[arg-type]
+            )
+
+        # Verify all 9 admin/destructive routes carry _require_admin_if_configured
+        expected = {
+            ("POST", "/api/dumps/ingest"),
+            ("POST", "/api/dumps/scan"),
+            ("DELETE", "/api/drafts/{draft_id}"),
+            ("DELETE", "/api/collections/{collection_id}"),
+            ("DELETE", "/api/benchmarks/{benchmark_id}"),
+            ("POST", "/api/benchmarks/sync/email"),
+            ("POST", "/api/benchmarks/reconcile-dump"),
+            ("POST", "/api/harvesters/jobs/start"),
+            ("POST", "/api/harvesters/jobs/{job_id}/cancel"),
+        }
+        found: set[tuple[str, str]] = set()
+        for route in app.routes:
+            dependant = getattr(route, "dependant", None)
+            if dependant is None:
+                continue
+            deps = {d.call for d in dependant.dependencies}
+            if _require_admin_if_configured in deps:
+                for method in getattr(route, "methods", set()):
+                    found.add((method, route.path))
+        self.assertTrue(expected.issubset(found), f"Missing admin guard on: {expected - found}")
+
+    def test_h3_rate_limiter_cache_translate_and_upload_buckets(self) -> None:
+        from backend.core.rate_limit import RateLimitMiddleware, SlidingWindowRateLimiter
+
+        mw = RateLimitMiddleware(
+            None,
+            enabled=True,
+            extract_per_min=5,
+            harvester_per_min=1,
+            upload_per_min=1,
+            limiter=SlidingWindowRateLimiter(),
+        )
+        # translate_titles=false is NOT rate-limited
+        for _ in range(3):
+            s, hdrs, _ = RateLimitTests._invoke_middleware(
+                mw, "GET", "/api/harvesters/cache/browse", query_string=b"translate_titles=false"
+            )
+            self.assertEqual(s, 200)
+            self.assertNotIn("x-ratelimit-limit", hdrs)
+
+        # translate_titles=true IS guarded under harvester bucket
+        s1, h1, _ = RateLimitTests._invoke_middleware(
+            mw, "GET", "/api/harvesters/cache/browse", query_string=b"translate_titles=TRUE"
+        )
+        s2, _, _ = RateLimitTests._invoke_middleware(
+            mw, "GET", "/api/harvesters/cache/browse", query_string=b"foo=1&translate_titles=true"
+        )
+        self.assertEqual(s1, 200)
+        self.assertEqual(h1["x-ratelimit-limit"], "1")
+        self.assertEqual(s2, 429)
+
+        # All 6 upload/sync/ingest/scan routes share upload bucket
+        upload_paths = [
+            "/api/collections/import",
+            "/api/collections/col-1/sync",
+            "/api/import/tsv",
+            "/api/import/structured",
+            "/api/dumps/ingest",
+            "/api/dumps/scan",
+        ]
+        for idx, path in enumerate(upload_paths):
+            fresh_mw = RateLimitMiddleware(
+                None,
+                enabled=True,
+                upload_per_min=1,
+                limiter=SlidingWindowRateLimiter(),
+            )
+            ip = f"198.51.100.{idx + 1}"
+            r1, rh1, _ = RateLimitTests._invoke_middleware(
+                fresh_mw, "POST", path, client_ip=ip
+            )
+            r2, _, _ = RateLimitTests._invoke_middleware(
+                fresh_mw, "POST", path, client_ip=ip
+            )
+            self.assertEqual(r1, 200, f"{path} first request failed")
+            self.assertEqual(rh1["x-ratelimit-limit"], "1")
+            self.assertEqual(r2, 429, f"{path} second request was not rate-limited")
+
+    def test_h4_extract_and_import_tsv_size_bounds(self) -> None:
+        # /api/extract rejects > 10 images
+        too_many = [_FakeUploadFile(f"p{i}.png", b"\x89PNG\r\n\x1a\n") for i in range(11)]
+        with self.assertRaises(BadRequestError) as ctx_count:
+            _run_coro(extract_draft(images=too_many))  # type: ignore[arg-type]
+        self.assertEqual(ctx_count.exception.status_code, 400)
+        self.assertEqual(ctx_count.exception.code, "TOO_MANY_IMAGES")
+
+        # /api/extract rejects image > 15 MiB
+        big_img = _FakeUploadFile("huge.png", b"\x89PNG" + (b"0" * (15 * 1024 * 1024)))
+        with self.assertRaises(WorkbenchError) as ctx_img:
+            _run_coro(extract_draft(images=[big_img]))  # type: ignore[arg-type]
+        self.assertEqual(ctx_img.exception.status_code, 413)
+        self.assertEqual(ctx_img.exception.code, "PAYLOAD_TOO_LARGE")
+
+        # /api/import/tsv rejects issue_tsv > 5 MiB and sequences_tsv > 5 MiB
+        big_tsv = b"a" * (5 * 1024 * 1024 + 1)
+        with self.assertRaises(WorkbenchError) as ctx_issue:
+            _run_coro(
+                import_tsv(
+                    issue_tsv=_FakeUploadFile("issue.tsv", big_tsv),  # type: ignore[arg-type]
+                    sequences_tsv=_FakeUploadFile("seq.tsv", b"ok\n"),  # type: ignore[arg-type]
+                )
+            )
+        self.assertEqual(ctx_issue.exception.status_code, 413)
+
+        with self.assertRaises(WorkbenchError) as ctx_seq:
+            _run_coro(
+                import_tsv(
+                    issue_tsv=_FakeUploadFile("issue.tsv", b"ok\n"),  # type: ignore[arg-type]
+                    sequences_tsv=_FakeUploadFile("seq.tsv", big_tsv),  # type: ignore[arg-type]
+                )
+            )
+        self.assertEqual(ctx_seq.exception.status_code, 413)
+
+    def test_m6_limiter_eviction_and_cors_wildcard_credentials(self) -> None:
+        from fastapi.middleware.cors import CORSMiddleware
+
+        from backend.core.rate_limit import SlidingWindowRateLimiter
+
+        now = [100.0]
+        limiter = SlidingWindowRateLimiter(clock=lambda: now[0], max_tracked_keys=2)
+        limiter.check("upload", "k1", limit=5)
+        now[0] += 1.0
+        limiter.check("upload", "k2", limit=5)
+        now[0] += 1.0
+        limiter.check("upload", "k3", limit=5)
+        self.assertLessEqual(len(limiter._buckets), 2)
+        self.assertNotIn(("upload", "k1"), limiter._buckets)
+        self.assertIn(("upload", "k2"), limiter._buckets)
+        self.assertIn(("upload", "k3"), limiter._buckets)
+
+        wildcard_app = create_app(Settings(allowed_origins=("*",)))
+        cors_mw = next(m for m in wildcard_app.user_middleware if m.cls is CORSMiddleware)
+        self.assertFalse(cors_mw.kwargs.get("allow_credentials", True))
+
+        strict_app = create_app(Settings(allowed_origins=("https://gcd.example.com",)))
+        strict_cors = next(m for m in strict_app.user_middleware if m.cls is CORSMiddleware)
+        self.assertTrue(strict_cors.kwargs.get("allow_credentials", False))
+
+
+class Wave3InfraAndPermissionTests(unittest.TestCase):
+    def test_h6_dump_watcher_permission_error_actionable_message(self) -> None:
+        from backend.core.dump_watcher import (
+            extract_sqlite_from_zip_safe,
+            scan_watch_dir_for_dumps,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            watch_dir = Path(tmpdir) / "dumps"
+            watch_dir.mkdir(parents=True)
+            source_db = build_sample_gcd_sqlite(Path(tmpdir) / "src.db")
+            zip_path = watch_dir / "2026-12-01.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.write(source_db, arcname="2026-12-01.db")
+
+            with patch.object(Path, "open", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError) as ctx:
+                    extract_sqlite_from_zip_safe(zip_path, watch_dir)
+                self.assertIn("chown -R 10001:10001 data/dumps", str(ctx.exception))
+
+                scan_res = scan_watch_dir_for_dumps(watch_dir)
+                self.assertIsNone(scan_res["extracted_db"])
+                self.assertTrue(
+                    any("chown -R 10001:10001 data/dumps" in w for w in scan_res["warnings"])
+                )
+
+            with patch.object(Path, "glob", side_effect=PermissionError("dir denied")):
+                scan_dir_err = scan_watch_dir_for_dumps(watch_dir)
+                self.assertIsNone(scan_dir_err["newest_db"])
+                self.assertTrue(
+                    any("chown -R 10001:10001 data/dumps" in w for w in scan_dir_err["warnings"])
+                )
 
 
 if __name__ == "__main__":

@@ -368,12 +368,20 @@ export function DashboardView({
         draft,
         `${target.series_name} #${target.issue_number}`,
       );
-    } catch {
-      const fallback = buildSampleDraftForTarget(target);
-      onOpenWorkbench(
-        fallback,
-        `${target.series_name} #${target.issue_number} (Offline Preview)`,
-      );
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        const fallback = buildSampleDraftForTarget(target);
+        onOpenWorkbench(
+          fallback,
+          `${target.series_name} #${target.issue_number} (Offline Preview)`,
+        );
+      } else {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Failed to load issue draft from backend.",
+        );
+      }
     } finally {
       setOpeningIssueId(null);
     }
@@ -387,8 +395,16 @@ export function DashboardView({
         target.gcd_issue_id,
       );
       setForumModalReq(res);
-    } catch {
-      setForumModalReq(buildSampleForumRequest(target));
+    } catch (err) {
+      if (err instanceof ApiClientError && err.isNetworkError) {
+        setForumModalReq(buildSampleForumRequest(target));
+      } else {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : "Failed to generate forum verification request.",
+        );
+      }
     } finally {
       setForumLoading(false);
     }
@@ -988,7 +1004,7 @@ export function DashboardView({
               aria-label="Filter by publisher"
               value={publisherFilter}
               onChange={(e) => setPublisherFilter(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+              className="w-full min-w-0 max-w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 sm:w-auto sm:max-w-[240px]"
             >
               <option value="">All Publishers</option>
               {summary.by_publisher.map((p) => (
@@ -1002,7 +1018,7 @@ export function DashboardView({
               aria-label="Filter by decade"
               value={decadeFilter}
               onChange={(e) => setDecadeFilter(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+              className="w-full min-w-0 max-w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 sm:w-auto"
             >
               <option value="">All Decades</option>
               {summary.by_decade.map((d) => (
@@ -1016,7 +1032,7 @@ export function DashboardView({
               aria-label="Filter by country"
               value={countryFilter}
               onChange={(e) => setCountryFilter(e.target.value)}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+              className="w-full min-w-0 max-w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 sm:w-auto"
             >
               <option value="">All Countries</option>
               {summary.by_country.map((c) => (
@@ -1032,7 +1048,7 @@ export function DashboardView({
               onChange={(e) =>
                 setEffortFilter(e.target.value as EffortTier | "")
               }
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+              className="w-full min-w-0 max-w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 sm:w-auto"
             >
               <option value="">All Effort Tiers</option>
               <option value="quick_win">Quick Win</option>
@@ -1233,7 +1249,7 @@ export function DashboardView({
               onChange={(e) => setDumpPathInput(e.target.value)}
               placeholder="/path/to/gcd_dump.db"
               aria-label="Local GCD SQLite dump path"
-              className="w-64 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none"
+              className="w-full min-w-0 max-w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none sm:w-64"
             />
             <button
               type="submit"

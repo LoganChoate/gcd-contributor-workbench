@@ -1,6 +1,6 @@
 # Collection Parity Checking & Cross-Referencing Specification
 
-This document defines the hardened ingestion, upfront normalization, multi-tier GCD parity matching, discrepancy diagnostics, and multi-user isolation design for `backend/collection/`.
+This document is the current design reference for the hardened ingestion, upfront normalization, multi-tier GCD parity matching, discrepancy diagnostics, and multi-user isolation implemented in `backend/collection/`.
 
 ## 1. Supported Formats & Security Guardrails
 
@@ -12,9 +12,9 @@ This document defines the hardened ingestion, upfront normalization, multi-tier 
 | `clz_xml` | CLZ Comic Collector XML export (`<comicinfo><comiclist><comic>...</comic>`) | Hardened XML parsing: rejects `<!DOCTYPE` / `<!ENTITY` / DTD declarations before parsing to prevent XXE & billion-laughs DoS |
 | `txt` | Pipe/tab-delimited lists or human shelf lists (`Amazing Spider-Man #300`, `Fantastic Four Vol. 1 #380-385`) | Line-by-line regex parser with range expansion (capped safely per line) |
 
-- **Upload limit:** 15 MB max file size (HTTP `413` / `400` above cap).
+- **Upload limit:** 50 MB max file size (HTTP `413` / `400` above cap).
 - **Session isolation:** Each import gets a random `UUID4` `collection_id`; optional `ephemeral=true` sets a 24-hour TTL (`expires_at`) with lazy cleanup on read/write.
-- **Privacy:** Local user collections under `data/collections/` are strictly `.gitignore`d and never pushed to GitHub.
+- **Storage & privacy:** Imported collections and manual overrides are persisted in `data/workbench.db` (separate from the read-only GCD SQLite dump); local `data/` files and raw exports are strictly `.gitignore`d and never pushed to GitHub.
 
 ## 2. Upfront Normalization Pipeline (Hardened Against All 6 Real-World Nuances)
 

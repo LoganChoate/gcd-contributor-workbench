@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import importlib
 import inspect
 import os
@@ -15,6 +16,7 @@ from typing import Annotated, Any, Callable, Literal
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Depends,
     FastAPI,
     File,
     Form,
@@ -29,6 +31,7 @@ from pydantic import BaseModel
 
 from backend.core.config import Settings, get_settings, resolve_safe_path
 from backend.core.dump_watcher import (
+    SQLITE_MAGIC_HEADER,
     compute_dump_freshness,
     scan_watch_dir_for_dumps,
 )
@@ -147,15 +150,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.allowed_origins),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=("*" not in cfg.allowed_origins),
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Content-Type",
+            "Authorization",
+            "Accept",
+            "X-Gemini-Api-Key",
+            "X-Admin-Token",
+        ],
     )
     application.add_middleware(
         RateLimitMiddleware,
         enabled=cfg.rate_limit_enabled,
         extract_per_min=cfg.rate_limit_extract_per_min,
         harvester_per_min=cfg.rate_limit_harvester_per_min,
+        upload_per_min=cfg.rate_limit_upload_per_min,
         trust_proxy_headers=cfg.trust_proxy_headers,
         limiter=limiter,
     )
@@ -217,6 +227,28 @@ def _load_symbol(module_path: str, symbol_name: str) -> Callable[..., Any]:
 
 def _active_settings() -> Settings:
     return getattr(app.state, "settings", None) or get_settings()
+
+
+def _require_admin_if_configured(request: Request) -> None:
+    """Enforce ADMIN_API_TOKEN when configured (empty = local dev mode)."""
+    cfg = _active_settings()
+    expected = cfg.admin_api_token
+    if not expected:
+        return
+
+    provided = ""
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        provided = auth_header[7:].strip()
+    if not provided:
+        provided = request.headers.get("x-admin-token", "").strip()
+
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise WorkbenchError(
+            status_code=401,
+            code="ADMIN_AUTH_REQUIRED",
+            message="Valid admin API token required.",
+        )
 
 
 def _active_dump_path(cfg: Settings) -> Path:
@@ -291,7 +323,16 @@ def _run_background_audit(dump_path: Path, workbench_db_path: Path) -> None:
         job_state["last_updated"] = datetime.now(timezone.utc).isoformat()
 
 
-@router.post("/api/dumps/ingest")
+_DUMP_UPLOAD_CHUNK_BYTES = 1024 * 1024
+_MAX_EXTRACT_IMAGES = 10
+_MAX_EXTRACT_IMAGE_BYTES = 15 * 1024 * 1024
+_MAX_TSV_BYTES = 5 * 1024 * 1024
+
+
+@router.post(
+    "/api/dumps/ingest",
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 async def ingest_dump(
     background_tasks: BackgroundTasks,
     request: Request,
@@ -313,8 +354,41 @@ async def ingest_dump(
         resolved_path = resolve_safe_path(
             cfg.gcd_dump_watch_dir / safe_name, [cfg.gcd_dump_watch_dir]
         )
-        content = await file.read()
-        resolved_path.write_bytes(content)
+        part_path = resolve_safe_path(
+            cfg.gcd_dump_watch_dir / f"{safe_name}.part", [cfg.gcd_dump_watch_dir]
+        )
+        max_bytes = cfg.max_dump_upload_mb * 1024 * 1024
+        total_written = 0
+        header_buf = bytearray()
+        try:
+            with part_path.open("wb") as dst:
+                while True:
+                    chunk = await file.read(_DUMP_UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > max_bytes:
+                        raise WorkbenchError(
+                            status_code=413,
+                            code="PAYLOAD_TOO_LARGE",
+                            message=(
+                                f"Uploaded dump exceeds {cfg.max_dump_upload_mb} MiB limit."
+                            ),
+                        )
+                    if len(header_buf) < 16:
+                        need = 16 - len(header_buf)
+                        header_buf.extend(chunk[:need])
+                    dst.write(chunk)
+            if bytes(header_buf[:16]) != SQLITE_MAGIC_HEADER:
+                raise BadRequestError(
+                    "Uploaded file is not a valid SQLite 3 database.",
+                    code="INVALID_DUMP_FILE",
+                )
+            os.replace(part_path, resolved_path)
+        except Exception:
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
+            raise
     else:
         raw_path = dump_path
         if raw_path is None:
@@ -373,7 +447,6 @@ async def ingest_dump(
     return {
         "dump_loaded": True,
         "dump_filename": resolved_path.name,
-        "dump_path": str(resolved_path),
         "fts_ready": True,
         "job_status": app.state.dump_job_state["job_status"],
         "progress_pct": app.state.dump_job_state["progress_pct"],
@@ -489,7 +562,6 @@ def _build_dump_status_payload(
     return {
         "dump_loaded": dump_loaded,
         "dump_filename": dump_path.name if dump_loaded else None,
-        "dump_path": str(dump_path) if dump_loaded else None,
         "fts_ready": bool(job_state.get("fts_ready", False)),
         "job_status": job_state.get("job_status", "idle"),
         "progress_pct": int(job_state.get("progress_pct", 100 if dump_loaded else 0)),
@@ -513,7 +585,10 @@ def dump_status() -> dict[str, Any]:
     return _build_dump_status_payload(_active_settings(), force_reconcile=False)
 
 
-@router.post("/api/dumps/scan")
+@router.post(
+    "/api/dumps/scan",
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 def scan_dumps() -> dict[str, Any]:
     """Scan watch directory for new .zip/.db dumps, auto-extract, and reconcile."""
     return _build_dump_status_payload(_active_settings(), force_reconcile=True)
@@ -764,12 +839,24 @@ async def extract_draft(
 
     if not images:
         raise BadRequestError("At least one image file is required.", code="NO_IMAGES")
+    if len(images) > _MAX_EXTRACT_IMAGES:
+        raise BadRequestError(
+            f"Too many images uploaded (maximum {_MAX_EXTRACT_IMAGES}).",
+            code="TOO_MANY_IMAGES",
+        )
 
     selected_provider = provider or ExtractorProvider(cfg.extractor_provider)
     image_tuples: list[tuple[str, bytes]] = []
     for idx, upload in enumerate(images):
         filename = upload.filename or f"image_{idx}.jpg"
-        image_tuples.append((filename, await upload.read()))
+        data = await upload.read(_MAX_EXTRACT_IMAGE_BYTES + 1)
+        if len(data) > _MAX_EXTRACT_IMAGE_BYTES:
+            raise WorkbenchError(
+                status_code=413,
+                code="PAYLOAD_TOO_LARGE",
+                message="Uploaded image exceeds the 15 MiB limit.",
+            )
+        image_tuples.append((filename, data))
 
     dump_path = _active_dump_path(cfg)
     has_dump = dump_path.is_file()
@@ -840,12 +927,24 @@ async def import_tsv(
     sequences_tsv: UploadFile | None = File(default=None),
 ) -> IssueDraft:
     import_fn = _load_symbol("backend.exporter", "import_tsv_to_draft")
-    issue_text = (await issue_tsv.read()).decode("utf-8")
-    sequences_text = (
-        (await sequences_tsv.read()).decode("utf-8")
-        if sequences_tsv is not None
-        else None
-    )
+    issue_raw = await issue_tsv.read(_MAX_TSV_BYTES + 1)
+    if len(issue_raw) > _MAX_TSV_BYTES:
+        raise WorkbenchError(
+            status_code=413,
+            code="PAYLOAD_TOO_LARGE",
+            message="Uploaded issue TSV exceeds the 5 MiB limit.",
+        )
+    issue_text = issue_raw.decode("utf-8")
+    sequences_text: str | None = None
+    if sequences_tsv is not None:
+        seq_raw = await sequences_tsv.read(_MAX_TSV_BYTES + 1)
+        if len(seq_raw) > _MAX_TSV_BYTES:
+            raise WorkbenchError(
+                status_code=413,
+                code="PAYLOAD_TOO_LARGE",
+                message="Uploaded sequences TSV exceeds the 5 MiB limit.",
+            )
+        sequences_text = seq_raw.decode("utf-8")
     return import_fn(issue_text, sequences_text)
 
 
@@ -942,7 +1041,10 @@ def update_saved_draft(draft_id: str, draft: IssueDraft) -> IssueDraft:
     return _call_drafts(save_fn, cfg.workbench_db_path, draft, draft_id=draft_id)
 
 
-@router.delete("/api/drafts/{draft_id}")
+@router.delete(
+    "/api/drafts/{draft_id}",
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 def delete_saved_draft(draft_id: str) -> dict[str, object]:
     cfg = _active_settings()
     delete_fn = _load_symbol("backend.drafts", "delete_draft")
@@ -1195,7 +1297,10 @@ def export_collection(
     )
 
 
-@router.delete("/api/collections/{collection_id}")
+@router.delete(
+    "/api/collections/{collection_id}",
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 def delete_collection_route(collection_id: str) -> dict[str, object]:
     cfg = _active_settings()
     delete_fn = _load_symbol("backend.collection", "delete_collection")
@@ -1260,7 +1365,10 @@ def patch_benchmark(
     return updated
 
 
-@router.delete("/api/benchmarks/{benchmark_id}")
+@router.delete(
+    "/api/benchmarks/{benchmark_id}",
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 def delete_benchmark_route(benchmark_id: str) -> dict[str, object]:
     cfg = _active_settings()
     delete_fn = _load_symbol("backend.benchmarks", "delete_benchmark")
@@ -1273,7 +1381,11 @@ def delete_benchmark_route(benchmark_id: str) -> dict[str, object]:
     return {"deleted": True, "benchmark_id": benchmark_id}
 
 
-@router.post("/api/benchmarks/sync/email", response_model=GcdEmailSyncResult)
+@router.post(
+    "/api/benchmarks/sync/email",
+    response_model=GcdEmailSyncResult,
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 def sync_benchmark_email(payload: GcdEmailSyncRequest) -> GcdEmailSyncResult:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -1285,7 +1397,11 @@ def sync_benchmark_email(payload: GcdEmailSyncRequest) -> GcdEmailSyncResult:
     )
 
 
-@router.post("/api/benchmarks/reconcile-dump", response_model=DumpReconcileResult)
+@router.post(
+    "/api/benchmarks/reconcile-dump",
+    response_model=DumpReconcileResult,
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 def reconcile_benchmarks_dump() -> DumpReconcileResult:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -1398,7 +1514,11 @@ def harvester_cache_browse(
     return browse_fn(cfg.workbench_db_path, **kwargs)
 
 
-@router.post("/api/harvesters/jobs/start", response_model=HarvestJobStatus)
+@router.post(
+    "/api/harvesters/jobs/start",
+    response_model=HarvestJobStatus,
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 def start_harvester_job(payload: HarvestJobRequest) -> HarvestJobStatus:
     cfg = _active_settings()
     dump_path = _active_dump_path(cfg)
@@ -1426,7 +1546,11 @@ def get_harvester_job(job_id: str) -> HarvestJobStatus:
     return status
 
 
-@router.post("/api/harvesters/jobs/{job_id}/cancel", response_model=HarvestJobStatus)
+@router.post(
+    "/api/harvesters/jobs/{job_id}/cancel",
+    response_model=HarvestJobStatus,
+    dependencies=[Depends(_require_admin_if_configured)],
+)
 def cancel_harvester_job_route(job_id: str) -> HarvestJobStatus:
     cfg = _active_settings()
     cancel_fn = _load_symbol("backend.harvesters", "cancel_harvest_job")

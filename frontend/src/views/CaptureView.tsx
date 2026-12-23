@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiClient, ApiClientError } from "../api/client";
 import { buildSampleExtractionResult } from "../data/sampleData";
+import { rotateImageFile90 } from "../utils/image";
 import type {
   CaptureSlotId,
   ExtractorProvider,
@@ -58,47 +59,6 @@ interface ExtraScanPhoto extends UploadedScanImage {
   label: string;
 }
 
-async function rotateImageFile90(file: File): Promise<{ file: File; url: string }> {
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("Could not decode image for rotation."));
-      el.src = objectUrl;
-    });
-    const canvas = document.createElement("canvas");
-    canvas.width = img.naturalHeight || img.height;
-    canvas.height = img.naturalWidth || img.width;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("Canvas 2D context unavailable.");
-    }
-    ctx.translate(canvas.width / 2, canvas.height / 2);
-    ctx.rotate(Math.PI / 2);
-    ctx.drawImage(img, -img.width / 2, -img.height / 2);
-
-    const mime =
-      file.type === "image/png" || file.type === "image/webp"
-        ? file.type
-        : "image/jpeg";
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (b) => (b ? resolve(b) : reject(new Error("Failed to encode rotated image."))),
-        mime,
-        0.92,
-      );
-    });
-    const rotatedFile = new File([blob], file.name, {
-      type: mime,
-      lastModified: Date.now(),
-    });
-    return { file: rotatedFile, url: URL.createObjectURL(rotatedFile) };
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
-}
-
 export function CaptureView({
   offlinePreview,
   onLaunchWorkbench,
@@ -116,6 +76,29 @@ export function CaptureView({
   const [showCustomByok, setShowCustomByok] = useState(false);
   const [extracting, setExtracting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const handedOffUrlsRef = useRef<Set<string>>(new Set());
+  const activeUrlsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const next = new Set<string>();
+    for (const img of Object.values(photos)) {
+      if (img?.url.startsWith("blob:")) next.add(img.url);
+    }
+    for (const extra of extraPhotos) {
+      if (extra.url.startsWith("blob:")) next.add(extra.url);
+    }
+    activeUrlsRef.current = next;
+  }, [photos, extraPhotos]);
+
+  useEffect(() => {
+    return () => {
+      for (const url of activeUrlsRef.current) {
+        if (!handedOffUrlsRef.current.has(url)) {
+          URL.revokeObjectURL(url);
+        }
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (offlinePreview) return;
@@ -317,6 +300,9 @@ export function CaptureView({
         imageLabels: allImageLabels,
         seedFromPrevious: hasValidIssueId && seedFromPrevious,
       });
+      for (const img of allCapturedImages) {
+        if (img.url.startsWith("blob:")) handedOffUrlsRef.current.add(img.url);
+      }
       onLaunchWorkbench({
         draft: result.draft,
         images: allCapturedImages,
@@ -331,6 +317,9 @@ export function CaptureView({
           provider,
           hasValidIssueId ? parsedIssueId : null,
         );
+        for (const img of allCapturedImages) {
+          if (img.url.startsWith("blob:")) handedOffUrlsRef.current.add(img.url);
+        }
         onLaunchWorkbench({
           draft: fallback.draft,
           images: allCapturedImages,

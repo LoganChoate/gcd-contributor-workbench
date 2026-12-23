@@ -15,6 +15,7 @@ RUN npm run build
 FROM caddy:2-alpine AS runtime
 
 COPY --from=builder /app/frontend/dist /srv/frontend
+COPY infra/Caddyfile.frontend /etc/caddy/Caddyfile
 EXPOSE 8080
 
-CMD ["caddy", "file-server", "--root", "/srv/frontend", "--listen", ":8080"]
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

@@ -54,6 +54,7 @@ services:
     environment:
       SITE_ADDRESS: ${SITE_ADDRESS:-localhost}
       CADDY_EMAIL: ${CADDY_EMAIL:-admin@localhost}
+      CADDY_HSTS_HEADER: ${CADDY_HSTS_HEADER:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

@@ -312,6 +312,18 @@ def export_global_gap_report(
                     f"{p.in_gcd_count:,} | {p.missing_count:,} | {p.missing_pct}% |"
                 )
 
+        lines.extend(
+            [
+                "",
+                "## Sources & Attribution",
+                "",
+                "- **Grand Comics Database (GCD):** CC BY-SA 4.0 — https://www.comics.org/download/",
+                "- **NDL Japan (National Diet Library OpenSearch):** CC0",
+                "- **DNB Germany (Deutsche Nationalbibliothek SRU, DDC 741.5):** CC0",
+                "- **BnF France (Bibliothèque nationale de France SRU):** Licence Ouverte 2.0",
+            ]
+        )
+
         return (
             f"gcd_global_gap_report{yr_suffix}.md",
             "text/markdown; charset=utf-8",

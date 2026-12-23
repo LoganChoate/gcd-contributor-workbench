@@ -7,21 +7,27 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install system OCR baseline (Tesseract + English traineddata) and create non-root user
+# Install system OCR baseline (Tesseract + EN/JP/FR/DE traineddata) and create non-root user
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng \
+    && apt-get install -y --no-install-recommends \
+        tesseract-ocr \
+        tesseract-ocr-eng \
+        tesseract-ocr-jpn \
+        tesseract-ocr-fra \
+        tesseract-ocr-deu \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 workbench \
     && useradd --uid 10001 --gid workbench --create-home --shell /usr/sbin/nologin workbench
 
-# Copy packaging metadata and application code before installing so setuptools builds cleanly
+# Install third-party dependencies in a cached layer before copying app source
 COPY pyproject.toml ./
+RUN pip install --upgrade pip setuptools wheel \
+    && python -c "import subprocess, sys, tomllib; p = tomllib.loads(open('pyproject.toml', encoding='utf-8').read())['project']; deps = list(p.get('dependencies', [])) + list(p.get('optional-dependencies', {}).get('ocr', [])); subprocess.check_call([sys.executable, '-m', 'pip', 'install', *deps])"
+
+# Copy application code and install package metadata without re-resolving wheels
 COPY backend ./backend
 COPY shared ./shared
-
-# Install Python dependencies (includes always-on pillow + zxing-cpp barcode layer, certifi TLS, and OCR extras)
-RUN pip install --upgrade pip \
-    && pip install ".[ocr]"
+RUN pip install --no-deps --no-build-isolation .
 
 # Ensure data directories exist with proper ownership
 RUN mkdir -p /app/data /app/data/dumps /app/data/uploads \

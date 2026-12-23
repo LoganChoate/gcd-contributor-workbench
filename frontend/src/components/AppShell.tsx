@@ -34,7 +34,7 @@ export function AppShell({
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900">
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-slate-900 text-white">
-        <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-4 px-4 py-3 sm:px-6">
+        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 py-3 sm:gap-4 sm:px-6">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -131,9 +131,33 @@ export function AppShell({
         </div>
       )}
 
-      <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5 pb-20 sm:px-6 md:pb-6">
+      <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5 pb-6 sm:px-6">
         {children}
       </main>
+
+      <footer className="border-t border-slate-200 bg-white px-4 py-4 pb-20 text-center text-[11px] text-slate-500 sm:px-6 md:pb-4">
+        <div className="mx-auto flex max-w-[1600px] flex-col items-center justify-between gap-1.5 sm:flex-row">
+          <p>
+            Data derived from the{" "}
+            <a
+              href="https://www.comics.org/download/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold text-slate-700 hover:text-amber-700 hover:underline"
+            >
+              Grand Comics Database (CC BY-SA 4.0)
+            </a>
+            . No cover scans redistributed.
+          </p>
+          <p>
+            Open-source code licensed under{" "}
+            <span className="font-semibold text-slate-700">
+              GPL-3.0-or-later
+            </span>
+            .
+          </p>
+        </div>
+      </footer>
 
       {/* Mobile bottom navigation bar */}
       <nav

@@ -597,5 +597,11 @@ describe("WorkbenchView", () => {
       initialDraft.series_name,
     );
     expect(screen.getByLabelText(/^Issue Notes$/i)).toBeInTheDocument();
+
+    // Verify htmlFor/id accessibility on Sequence Card labels
+    fireEvent.click(screen.getByRole("button", { name: /^Sequences \(/i }));
+    expect(screen.getAllByLabelText(/^Title$/i)[0]).toBeInTheDocument();
+    expect(screen.getAllByLabelText(/^Genre$/i)[0]).toBeInTheDocument();
+    expect(screen.getAllByLabelText(/^Synopsis$/i)[0]).toBeInTheDocument();
   });
 });

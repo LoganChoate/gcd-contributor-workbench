@@ -4,16 +4,24 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections import deque
 from typing import Any, Callable
+from urllib.parse import parse_qs
 
 _GUARDED_POST_PATHS: dict[str, str] = {
     "/api/extract": "extract",
     "/api/harvesters/run": "harvester",
     "/api/harvesters/jobs/start": "harvester",
+    "/api/collections/import": "upload",
+    "/api/import/tsv": "upload",
+    "/api/import/structured": "upload",
+    "/api/dumps/ingest": "upload",
+    "/api/dumps/scan": "upload",
 }
+_COLLECTION_SYNC_RE = re.compile(r"^/api/collections/[^/]+/sync$")
 
 _MAX_TRACKED_KEYS = 4096
 
@@ -21,8 +29,14 @@ _MAX_TRACKED_KEYS = 4096
 class SlidingWindowRateLimiter:
     """Thread-safe in-memory sliding-window rate limiter keyed by (bucket, client_ip)."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        *,
+        max_tracked_keys: int = _MAX_TRACKED_KEYS,
+    ) -> None:
         self._clock = clock
+        self._max_tracked_keys = max(1, max_tracked_keys)
         self._lock = threading.Lock()
         self._buckets: dict[tuple[str, str], deque[float]] = {}
 
@@ -45,8 +59,16 @@ class SlidingWindowRateLimiter:
         with self._lock:
             dq = self._buckets.get(key)
             if dq is None:
-                if len(self._buckets) >= _MAX_TRACKED_KEYS:
+                if len(self._buckets) >= self._max_tracked_keys:
                     self._prune_stale_locked(cutoff)
+                while len(self._buckets) >= self._max_tracked_keys:
+                    oldest_key = min(
+                        self._buckets,
+                        key=lambda k: self._buckets[k][-1]
+                        if self._buckets[k]
+                        else float("-inf"),
+                    )
+                    del self._buckets[oldest_key]
                 dq = deque()
                 self._buckets[key] = dq
 
@@ -73,15 +95,15 @@ class SlidingWindowRateLimiter:
 
 
 def extract_client_ip(scope: dict[str, Any], trust_proxy_headers: bool) -> str:
-    """Extract client IP, trusting X-Forwarded-For only when explicitly enabled."""
+    """Extract client IP, trusting the rightmost X-Forwarded-For hop only when enabled."""
     if trust_proxy_headers:
         for raw_key, raw_val in scope.get("headers") or ():
             if raw_key.lower() == b"x-forwarded-for":
                 decoded = raw_val.decode("latin-1").strip()
                 if decoded:
-                    first_hop = decoded.split(",", 1)[0].strip()
-                    if first_hop:
-                        return first_hop
+                    hops = [h.strip() for h in decoded.split(",") if h.strip()]
+                    if hops:
+                        return hops[-1]
 
     client = scope.get("client")
     if isinstance(client, (tuple, list)) and client and client[0]:
@@ -89,8 +111,24 @@ def extract_client_ip(scope: dict[str, Any], trust_proxy_headers: bool) -> str:
     return "unknown"
 
 
+def _resolve_bucket(method: str, path: str, query_string: bytes) -> str | None:
+    if method == "POST":
+        if path in _GUARDED_POST_PATHS:
+            return _GUARDED_POST_PATHS[path]
+        if _COLLECTION_SYNC_RE.match(path):
+            return "upload"
+        return None
+
+    if method == "GET" and path == "/api/harvesters/cache/browse" and query_string:
+        params = parse_qs(query_string.decode("latin-1"), keep_blank_values=False)
+        for val in params.get("translate_titles", ()):
+            if val.strip().lower() in {"true", "1", "yes", "on"}:
+                return "harvester"
+    return None
+
+
 class RateLimitMiddleware:
-    """Pure ASGI middleware applying per-IP rate limits to expensive POST routes."""
+    """Pure ASGI middleware applying per-IP rate limits to expensive routes."""
 
     def __init__(
         self,
@@ -99,6 +137,7 @@ class RateLimitMiddleware:
         enabled: bool = True,
         extract_per_min: int = 20,
         harvester_per_min: int = 30,
+        upload_per_min: int = 20,
         trust_proxy_headers: bool = False,
         limiter: SlidingWindowRateLimiter | None = None,
     ) -> None:
@@ -107,6 +146,7 @@ class RateLimitMiddleware:
         self.limits = {
             "extract": max(1, extract_per_min),
             "harvester": max(1, harvester_per_min),
+            "upload": max(1, upload_per_min),
         }
         self.trust_proxy_headers = trust_proxy_headers
         self.limiter = limiter or SlidingWindowRateLimiter()
@@ -123,7 +163,8 @@ class RateLimitMiddleware:
 
         method = str(scope.get("method", "")).upper()
         path = str(scope.get("path", "")).rstrip("/") or "/"
-        bucket = _GUARDED_POST_PATHS.get(path) if method == "POST" else None
+        query_string = bytes(scope.get("query_string") or b"")
+        bucket = _resolve_bucket(method, path, query_string)
         if bucket is None:
             await self.app(scope, receive, send)
             return

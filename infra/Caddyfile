@@ -8,7 +8,9 @@
 	encode gzip zstd
 
 	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		# Empty by default so localhost/HTTP LAN testing is never locked into HTTPS.
+		# For public HTTPS deployments set CADDY_HSTS_HEADER="max-age=31536000; includeSubDomains".
+		Strict-Transport-Security "{$CADDY_HSTS_HEADER:}"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
@@ -17,7 +19,9 @@
 	}
 
 	handle /api/* {
-		reverse_proxy backend:8000
+		reverse_proxy backend:8000 {
+			header_up X-Forwarded-For {remote_host}
+		}
 	}
 
 	handle {

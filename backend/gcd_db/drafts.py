@@ -668,16 +668,36 @@ def resolve_gcd_issue_from_signals(
                     (prefix12, upper12),
                 ).fetchall()
                 if not ser_rows:
-                    ser_rows = conn.execute(
-                        f"""
-                        SELECT DISTINCT i.series_id
-                        FROM gcd_issue i
-                        WHERE {_not_deleted_fast('i', iss_cols)}
-                          AND REPLACE(REPLACE(i.barcode, '-', ''), ' ', '') LIKE ?
-                        LIMIT 10
-                        """,
-                        (f"{prefix12}%",),
-                    ).fetchall()
+                    if prefix12[:4].isdigit():
+                        p4 = prefix12[:4]
+                        upper4 = p4[:-1] + chr(ord(p4[-1]) + 1)
+                        ser_rows = conn.execute(
+                            f"""
+                            SELECT DISTINCT i.series_id
+                            FROM gcd_issue i
+                            WHERE {_not_deleted_fast('i', iss_cols)}
+                              AND i.barcode >= ? AND i.barcode < ?
+                              AND REPLACE(REPLACE(i.barcode, '-', ''), ' ', '') LIKE ?
+                            LIMIT 10
+                            """,
+                            (p4, upper4, f"{prefix12}%"),
+                        ).fetchall()
+                    else:
+                        is_large_dump = (
+                            conn.execute("SELECT 1 FROM gcd_issue LIMIT 1 OFFSET 50000").fetchone()
+                            is not None
+                        )
+                        if not is_large_dump:
+                            ser_rows = conn.execute(
+                                f"""
+                                SELECT DISTINCT i.series_id
+                                FROM gcd_issue i
+                                WHERE {_not_deleted_fast('i', iss_cols)}
+                                  AND REPLACE(REPLACE(i.barcode, '-', ''), ' ', '') LIKE ?
+                                LIMIT 10
+                                """,
+                                (f"{prefix12}%",),
+                            ).fetchall()
 
                 variant_sel = "i.variant_of_id" if has_variant_of else "NULL AS variant_of_id"
                 for s_row in ser_rows:
@@ -705,8 +725,9 @@ def resolve_gcd_issue_from_signals(
         clean_series = (series_name or "").strip()
         clean_number = (number or "").strip()
         if clean_series and clean_number:
-            t3_rows = conn.execute(
-                f"""
+            name_cands = list(dict.fromkeys([clean_series, clean_series.title()]))
+            name_placeholders = ", ".join("?" for _ in name_cands)
+            t3_select = f"""
                 SELECT
                     i.id,
                     s.name AS series_name,
@@ -715,18 +736,38 @@ def resolve_gcd_issue_from_signals(
                     {_col('i', iss_cols, 'key_date', "''")},
                     {_col('i', iss_cols, 'publication_date', "''")},
                     {_col('i', raw_iss_cols, 'variant_of_id', 'NULL')}
+            """
+            t3_rows = conn.execute(
+                f"""
+                {t3_select}
                 FROM gcd_series s
-                JOIN gcd_issue i ON i.series_id = s.id
+                CROSS JOIN gcd_issue i ON i.series_id = s.id
                 LEFT JOIN gcd_publisher p
                     ON p.id = s.publisher_id AND {_not_deleted_fast('p', pub_cols)}
-                WHERE LOWER(s.name) = LOWER(?)
-                  AND i.number = ?
+                WHERE s.name IN ({name_placeholders})
+                  AND +i.number = ?
                   AND {_not_deleted_fast('s', ser_cols)}
                   AND {_not_deleted_fast('i', iss_cols)}
                 ORDER BY i.id ASC
                 """,
-                (clean_series, clean_number),
+                [*name_cands, clean_number],
             ).fetchall()
+            if not t3_rows:
+                t3_rows = conn.execute(
+                    f"""
+                    {t3_select}
+                    FROM gcd_series s
+                    JOIN gcd_issue i ON i.series_id = s.id
+                    LEFT JOIN gcd_publisher p
+                        ON p.id = s.publisher_id AND {_not_deleted_fast('p', pub_cols)}
+                    WHERE LOWER(s.name) = LOWER(?)
+                      AND i.number = ?
+                      AND {_not_deleted_fast('s', ser_cols)}
+                      AND {_not_deleted_fast('i', iss_cols)}
+                    ORDER BY i.id ASC
+                    """,
+                    (clean_series, clean_number),
+                ).fetchall()
 
             candidates = list(t3_rows)
             clean_pub = (publisher_name or "").strip().lower()

@@ -205,25 +205,17 @@ def harvested_record_to_issue_draft(record: HarvestedComicRecord) -> IssueDraft:
     key_date = _parse_key_date(publication_date)
     isbn = normalize_isbn_digits(record.isbn) or record.isbn.strip()
 
-    note_ref = record.source_url or record.source_record_id
-    notes = (
-        f"Seeded from {record.source} legal-deposit record ({note_ref}). "
-        "Verify all credits and details with physical comic in hand before submitting to comics.org."
-    )
+    # Keep exported issue.notes clean of workbench scaffolding so comics.org approvers
+    # never reject an upload for internal reminders; the UI displays verification banners.
+    notes = ""
 
     creators = [c.strip() for c in record.creators if c.strip()]
-    if len(creators) == 1:
-        story_script = creators[0]
-        story_pencils = creators[0]
-        story_notes = ""
-    elif len(creators) >= 2:
-        story_script = creators[0]
-        story_pencils = "; ".join(creators[1:])
-        story_notes = f"Catalog creators (verify exact roles in hand): {'; '.join(creators)}"
-    else:
-        story_script = ""
-        story_pencils = ""
-        story_notes = ""
+    # Never fabricate script vs. pencils vs. translator roles from unverified catalog strings.
+    story_script = ""
+    story_pencils = ""
+    story_notes = (
+        f"Catalog creators (verify roles in hand): {'; '.join(creators)}" if creators else ""
+    )
 
     sequences = [
         SequenceDraft(

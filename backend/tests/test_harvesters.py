@@ -269,12 +269,18 @@ class HarvesterTests(unittest.TestCase):
             self.assertEqual(draft.publisher_name, "Kodansha")
             self.assertEqual(draft.key_date, "2025-11-00")
             self.assertEqual(draft.isbn, "9784065301111")
-            self.assertIn("physical comic in hand", draft.notes)
+            # H1: Exported issue.notes must remain free of workbench scaffolding, and
+            # creator roles must not be fabricated until verified with comic in hand.
+            self.assertEqual(draft.notes, "")
             self.assertEqual(len(draft.sequences), 2)
             self.assertEqual(draft.sequences[0].story_type, StoryType.COVER)
             self.assertEqual(draft.sequences[1].story_type, StoryType.COMIC_STORY)
-            self.assertEqual(draft.sequences[1].script, "Aoi Tanaka")
-            self.assertEqual(draft.sequences[1].pencils, "Aoi Tanaka")
+            self.assertEqual(draft.sequences[1].script, "")
+            self.assertEqual(draft.sequences[1].pencils, "")
+            self.assertEqual(
+                draft.sequences[1].notes,
+                "Catalog creators (verify roles in hand): Aoi Tanaka",
+            )
 
             # Graceful no-dump cross match
             no_dump_recs, loaded = cross_match_harvested_with_gcd(
@@ -738,6 +744,13 @@ class HarvesterTests(unittest.TestCase):
         self.assertEqual(draft.series_name, "Abenteuer in Berlin. Band 1")
         self.assertEqual(draft.isbn, "9783551712349")
         self.assertEqual(draft.page_count, 128.0)
+        self.assertEqual(draft.notes, "")
+        self.assertEqual(draft.sequences[1].script, "")
+        self.assertEqual(draft.sequences[1].pencils, "")
+        self.assertIn("Catalog creators (verify roles in hand):", draft.sequences[1].notes)
+        self.assertIn("Max Mustermann", draft.sequences[1].notes)
+        self.assertIn("Anna Zeichnerin", draft.sequences[1].notes)
+        self.assertIn("Otto Schmidt", draft.sequences[1].notes)
 
         # 3. Polite HTTP 429 + 503 exponential backoff & Retry-After clamping
         sleep_calls: list[float] = []
@@ -892,6 +905,10 @@ class HarvesterTests(unittest.TestCase):
             self.assertIn("text/markdown", mt_md)
             self.assertIn("| Source | Country |", body_md)
             self.assertIn("DNB Germany", body_md)
+            self.assertIn("## Sources & Attribution", body_md)
+            self.assertIn("CC BY-SA 4.0", body_md)
+            self.assertIn("https://www.comics.org/download/", body_md)
+            self.assertIn("Licence Ouverte 2.0", body_md)
 
             with self.assertRaises(HarvesterError) as ctx_fmt:
                 export_global_gap_report(wb_path, fmt="xlsx")

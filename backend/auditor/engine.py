@@ -128,7 +128,7 @@ def _load_credit_masks(
         f"""
         SELECT sc.story_id, sc.credit_type_id
         FROM gcd_story_credit sc
-        WHERE {_not_deleted("sc", sc_cols)}
+        WHERE {"+sc.deleted = 0" if "deleted" in sc_cols else "1 = 1"}
         """
     )
     while True:

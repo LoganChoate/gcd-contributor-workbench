@@ -104,9 +104,12 @@ class Settings:
     gemini_api_key: str = field(default="", repr=False)
     gemini_model: str = "gemini-3.5-flash"
     gcd_sync_enabled: bool = False
+    admin_api_token: str = field(default="", repr=False)
+    max_dump_upload_mb: int = 8192
     rate_limit_enabled: bool = True
     rate_limit_extract_per_min: int = 20
     rate_limit_harvester_per_min: int = 30
+    rate_limit_upload_per_min: int = 20
     trust_proxy_headers: bool = False
     allowed_origins: tuple[str, ...] = (
         "http://localhost:5173",
@@ -155,12 +158,17 @@ class Settings:
             gemini_model=get_var("GEMINI_MODEL", "gemini-3.5-flash")
             or "gemini-3.5-flash",
             gcd_sync_enabled=_parse_bool(get_var("GCD_SYNC_ENABLED"), False),
+            admin_api_token=(get_var("ADMIN_API_TOKEN", "") or "").strip(),
+            max_dump_upload_mb=max(1, _parse_int(get_var("MAX_DUMP_UPLOAD_MB"), 8192)),
             rate_limit_enabled=_parse_bool(get_var("RATE_LIMIT_ENABLED"), True),
             rate_limit_extract_per_min=max(
                 1, _parse_int(get_var("RATE_LIMIT_EXTRACT_PER_MIN"), 20)
             ),
             rate_limit_harvester_per_min=max(
                 1, _parse_int(get_var("RATE_LIMIT_HARVESTER_PER_MIN"), 30)
+            ),
+            rate_limit_upload_per_min=max(
+                1, _parse_int(get_var("RATE_LIMIT_UPLOAD_PER_MIN"), 20)
             ),
             trust_proxy_headers=_parse_bool(get_var("TRUST_PROXY_HEADERS"), False),
             allowed_origins=_parse_origins(get_var("ALLOWED_ORIGINS")),

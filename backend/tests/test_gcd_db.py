@@ -489,6 +489,94 @@ class GcdDbTests(unittest.TestCase):
             self.assertEqual(by_key[("sequences[1].letters", "typeset")].status, "skipped")
             self.assertEqual(by_key[("sequences[1].script", "?")].status, "skipped")
 
+    def test_tier2_dashed_upc_and_tier3_mixed_case_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                INSERT INTO gcd_series
+                    (id, name, sort_name, year_began, year_ended, publisher_id, country_id, language_id, is_current, issue_count, deleted)
+                VALUES
+                    (3100, 'Dashed Series', 'Dashed Series', 2022, 2024, 10, 1, 1, 0, 10, 0),
+                    (3101, 'iZombie', 'iZombie', 2010, 2012, 10, 1, 1, 0, 28, 0);
+                INSERT INTO gcd_issue
+                    (id, series_id, number, publication_date, key_date, barcode, deleted)
+                VALUES
+                    (31001, 3100, '1', 'January 2022', '2022-01-00', '7098-5302-2251-00111', 0),
+                    (31005, 3100, '5', 'May 2022', '2022-05-00', '', 0),
+                    (31101, 3101, '1', 'May 2010', '2010-05-00', '', 0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            # H2: Tier 2 bounded p4/upper4 REPLACE fallback finds dashed barcode prefix
+            gid2, msg2 = resolve_gcd_issue_from_signals(
+                db_path, barcode="70985302225100511"
+            )
+            self.assertEqual(gid2, 31005)
+            self.assertIn("709853022251", str(msg2))
+
+            # Clean miss on unindexed UPC
+            self.assertEqual(
+                resolve_gcd_issue_from_signals(db_path, barcode="99999999999900111"),
+                (None, None),
+            )
+
+            # M1: Tier 3 LOWER(s.name) fallback handles unusual casing like "iZombie"
+            gid3, _ = resolve_gcd_issue_from_signals(
+                db_path, series_name="izombie", number="1"
+            )
+            self.assertEqual(gid3, 31101)
+
+    def test_preview_creator_links_finds_accented_match_past_300_colliding_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db_path = build_sample_gcd_sqlite(tmp / "gcd.db")
+            conn = sqlite3.connect(db_path)
+            rows_c = [(2000 + i, f"Jose Filler{i:03d}", f"Filler{i:03d}, Jose", 0) for i in range(360)]
+            rows_nd = [
+                (3000 + i, 2000 + i, f"Jose Filler{i:03d}", f"Filler{i:03d}, Jose", 1, 0)
+                for i in range(360)
+            ]
+            # Place target accented match beyond row 300
+            rows_c.append((2999, "Jose Núñez", "Núñez, Jose", 0))
+            rows_nd.append((3999, 2999, "Jose Núñez", "Núñez, Jose", 1, 0))
+            conn.executemany(
+                "INSERT INTO gcd_creator (id, gcd_official_name, sort_name, deleted) VALUES (?, ?, ?, ?)",
+                rows_c,
+            )
+            conn.executemany(
+                "INSERT INTO gcd_creator_name_detail (id, creator_id, name, sort_name, is_official_name, deleted) VALUES (?, ?, ?, ?, ?, ?)",
+                rows_nd,
+            )
+            conn.commit()
+            conn.close()
+
+            draft = IssueDraft(
+                series_name="Test",
+                number="1",
+                sequences=[
+                    SequenceDraft(
+                        sequence_number=0,
+                        story_type=StoryType.COMIC_STORY,
+                        pencils="Jose Nunez",
+                        no_script=True,
+                        no_inks=True,
+                        no_colors=True,
+                        no_letters=True,
+                        no_editing=True,
+                    )
+                ],
+            )
+            res = preview_creator_links(db_path, draft)
+            self.assertEqual(len(res.entries), 1)
+            entry = res.entries[0]
+            self.assertEqual(entry.status, "unmatched")
+            self.assertEqual(entry.suggested_name, "Jose Núñez")
+
 
 if __name__ == "__main__":
     unittest.main()

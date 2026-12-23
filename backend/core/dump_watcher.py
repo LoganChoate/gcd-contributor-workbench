@@ -94,7 +94,13 @@ def extract_sqlite_from_zip_safe(
     max_uncompressed_bytes: int = 20 * 1024 * 1024 * 1024,
 ) -> Path | None:
     """Safely stream-extract a GCD SQLite dump from zip_path into target_dir."""
-    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except PermissionError as exc:
+        raise PermissionError(
+            "Permission denied writing to dump directory; on Linux Docker run "
+            "'chown -R 10001:10001 data/dumps'."
+        ) from exc
     resolved_target_dir = target_dir.resolve()
 
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -163,6 +169,13 @@ def extract_sqlite_from_zip_safe(
                 )
 
             os.replace(part_path, output_db)
+        except PermissionError as exc:
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
+            raise PermissionError(
+                "Permission denied writing to dump directory; on Linux Docker run "
+                "'chown -R 10001:10001 data/dumps'."
+            ) from exc
         except Exception:
             if part_path.exists():
                 part_path.unlink(missing_ok=True)
@@ -181,25 +194,32 @@ def scan_watch_dir_for_dumps(
     extracted_db: Path | None = None
 
     if watch_dir.is_dir():
-        zip_files = sorted(
-            (p for p in watch_dir.glob("*.zip") if p.is_file()),
-            key=lambda p: (p.stat().st_mtime, p.name),
-            reverse=True,
-        )
-        for zp in zip_files:
-            try:
-                out = extract_sqlite_from_zip_safe(zp, watch_dir)
-                if out is not None and extracted_db is None:
-                    extracted_db = out
-            except Exception as exc:
-                warnings.append(f"Skipped zip '{zp.name}': {exc}")
+        try:
+            zip_files = sorted(
+                (p for p in watch_dir.glob("*.zip") if p.is_file()),
+                key=lambda p: (p.stat().st_mtime, p.name),
+                reverse=True,
+            )
+            for zp in zip_files:
+                try:
+                    out = extract_sqlite_from_zip_safe(zp, watch_dir)
+                    if out is not None and extracted_db is None:
+                        extracted_db = out
+                except Exception as exc:
+                    warnings.append(f"Skipped zip '{zp.name}': {exc}")
 
-        db_files = sorted(
-            (p for p in watch_dir.glob("*.db") if p.is_file()),
-            key=lambda p: (p.stat().st_mtime, p.name),
-            reverse=True,
-        )
-        newest_db: Path | None = db_files[0] if db_files else None
+            db_files = sorted(
+                (p for p in watch_dir.glob("*.db") if p.is_file()),
+                key=lambda p: (p.stat().st_mtime, p.name),
+                reverse=True,
+            )
+            newest_db: Path | None = db_files[0] if db_files else None
+        except PermissionError:
+            warnings.append(
+                "Permission denied accessing dump directory; on Linux Docker run "
+                "'chown -R 10001:10001 data/dumps'."
+            )
+            newest_db = None
     else:
         newest_db = None
 

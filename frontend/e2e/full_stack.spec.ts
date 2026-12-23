@@ -135,4 +135,45 @@ test.describe("GCD Contributor Workbench Full-Stack E2E", () => {
 
     guards.assertClean();
   });
+
+  test("5. Mobile 390x844 viewport has zero horizontal overflow across all 4 views", async ({
+    page,
+  }) => {
+    const guards = attachRuntimeGuards(page);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await expect(
+      page.getByRole("heading", { name: "Overall Completeness" }),
+    ).toBeVisible();
+
+    const checkNoOverflow = async (label: string) => {
+      const dims = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect(
+        dims.scrollWidth,
+        `Horizontal overflow on ${label}: scrollWidth=${dims.scrollWidth} > innerWidth=${dims.innerWidth}`,
+      ).toBeLessThanOrEqual(dims.innerWidth);
+    };
+
+    await checkNoOverflow("Dashboard");
+
+    const mobileNav = page.getByRole("navigation", {
+      name: "Mobile Navigation",
+    });
+    await mobileNav.getByRole("button", { name: "Collection" }).click();
+    await expect(page.getByText(/My Collection — GCD Parity/i)).toBeVisible();
+    await checkNoOverflow("Collection");
+
+    await mobileNav.getByRole("button", { name: "Workbench" }).click();
+    await expect(page.getByLabel(/^Series Name$/i)).toBeVisible();
+    await checkNoOverflow("Workbench");
+
+    await mobileNav.getByRole("button", { name: "Capture" }).click();
+    await expect(page.getByText(/Mobile Comic Capture Flow/i)).toBeVisible();
+    await checkNoOverflow("Capture");
+
+    guards.assertClean();
+  });
 });

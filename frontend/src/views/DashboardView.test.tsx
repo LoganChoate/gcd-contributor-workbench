@@ -532,6 +532,9 @@ describe("DashboardView", () => {
     expect(
       await screen.findByText(/Global Coverage Gap Report/i),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText(/BnF France \(Licence Ouverte 2\.0\)/i),
+    ).toBeInTheDocument();
     expect(screen.getByText(/600 \(60\.0%\)/)).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: /Export Markdown \(gcd-tech\)/i }),

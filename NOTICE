@@ -1,0 +1,44 @@
+GCD Contributor Workbench — Attribution & Licensing Notice
+==========================================================
+
+1. Source Code License
+----------------------
+The source code of GCD Contributor Workbench is licensed under the
+GNU General Public License v3.0 or later (GPL-3.0-or-later). See the
+LICENSE file at the repository root for the full license text.
+
+This license aligns with the upstream Grand Comics Database Django
+application (GrandComicsDatabase/gcd-django).
+
+2. Grand Comics Database (GCD) Data Attribution
+-----------------------------------------------
+Grand Comics Database SQLite dumps downloaded from
+https://www.comics.org/download/ are licensed by the Grand Comics Database
+under the Creative Commons Attribution-ShareAlike 4.0 International License
+(CC BY-SA 4.0): https://creativecommons.org/licenses/by-sa/4.0/
+
+- Comic book cover images and artwork remain the property of their
+  respective copyright holders and are never scraped or redistributed
+  by this application.
+- Editorial Integrity / Comic-in-Hand Policy: Every extracted, harvested,
+  or matched field is treated as a draft requiring human verification
+  against the physical comic in hand before submission through comics.org.
+- Third-party collection exports (e.g., CLZ, LOCG) are never auto-copied
+  into GCD TSV/JSON/YAML exports.
+
+3. Open National Legal-Deposit Catalogs
+---------------------------------------
+Optional global gap-hunting harvesters query public bibliographic feeds
+under their respective open-data licenses:
+
+- National Diet Library (NDL) Japan — OpenSearch bibliographic metadata:
+  Creative Commons Zero (CC0 1.0 Universal)
+  https://ndlsearch.ndl.go.jp/
+
+- Deutsche Nationalbibliothek (DNB) Germany — SRU DDC 741.5 metadata:
+  Creative Commons Zero (CC0 1.0 Universal)
+  https://www.dnb.de/EN/Professionell/Metadatendienste/Datenbezug/OpenData/openData_node.html
+
+- Bibliothèque nationale de France (BnF) — SRU bibliographic metadata:
+  Licence Ouverte / Etalab 2.0 (Open Licence 2.0)
+  https://api.bnf.fr/
