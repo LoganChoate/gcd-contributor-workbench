@@ -6,7 +6,8 @@ services:
     container_name: gcd-workbench-backend
     restart: unless-stopped
     env_file:
-      - ../.env
+      - path: ../.env
+        required: false
     environment:
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"
@@ -14,11 +15,11 @@ services:
       WORKBENCH_DB_PATH: /app/data/workbench.db
       GCD_DUMP_WATCH_DIR: /app/data/dumps
       USER_UPLOADS_DIR: /app/data/uploads
+      TRUST_PROXY_HEADERS: "true"
     volumes:
-      # Official GCD SQLite dump mounted strictly read-only
-      - ../data/gcd.db:/app/data/gcd.db:ro
+      # Drop-in official GCD .zip / .db dumps auto-unzip & ingest without pre-requiring gcd.db
+      - ../data/dumps:/app/data/dumps
       - workbench_data:/app/data
-      - workbench_dumps:/app/data/dumps
       - workbench_uploads:/app/data/uploads
     networks:
       - workbench_net
@@ -65,7 +66,6 @@ services:
 
 volumes:
   workbench_data:
-  workbench_dumps:
   workbench_uploads:
   caddy_data:
   caddy_config:

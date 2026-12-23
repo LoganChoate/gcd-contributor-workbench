@@ -2006,5 +2006,207 @@ class HarvestersApiTests(unittest.TestCase):
                 self.assertEqual(bad_fmt.exception.code, "INVALID_EXPORT_FORMAT")
 
 
+class RateLimitTests(unittest.TestCase):
+    @staticmethod
+    def _invoke_middleware(
+        mw: Any,
+        method: str,
+        path: str,
+        *,
+        client_ip: str = "198.51.100.10",
+        headers: list[tuple[bytes, bytes]] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        captured: list[dict[str, Any]] = []
+
+        async def dummy_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+        async def fake_send(msg: dict[str, Any]) -> None:
+            captured.append(msg)
+
+        mw.app = dummy_app
+        scope = {
+            "type": "http",
+            "method": method,
+            "path": path,
+            "headers": headers or [],
+            "client": (client_ip, 50000),
+        }
+        _run_coro(mw(scope, None, fake_send))
+        status = int(captured[0]["status"])
+        resp_headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in captured[0].get("headers", [])
+        }
+        body = b"".join(m.get("body", b"") for m in captured[1:])
+        return status, resp_headers, body
+
+    def test_guarded_routes_headers_and_429_retry_after(self) -> None:
+        from backend.core.rate_limit import (
+            RateLimitMiddleware,
+            SlidingWindowRateLimiter,
+        )
+
+        now = [100.0]
+        limiter = SlidingWindowRateLimiter(clock=lambda: now[0])
+        mw = RateLimitMiddleware(
+            None,
+            enabled=True,
+            extract_per_min=2,
+            harvester_per_min=1,
+            trust_proxy_headers=False,
+            limiter=limiter,
+        )
+
+        # /api/extract allows 2 requests then returns 429
+        s1, h1, _ = self._invoke_middleware(mw, "POST", "/api/extract")
+        self.assertEqual(s1, 200)
+        self.assertEqual(h1["x-ratelimit-limit"], "2")
+        self.assertEqual(h1["x-ratelimit-remaining"], "1")
+
+        s2, h2, _ = self._invoke_middleware(mw, "POST", "/api/extract")
+        self.assertEqual(s2, 200)
+        self.assertEqual(h2["x-ratelimit-limit"], "2")
+        self.assertEqual(h2["x-ratelimit-remaining"], "0")
+
+        s3, h3, b3 = self._invoke_middleware(mw, "POST", "/api/extract")
+        self.assertEqual(s3, 429)
+        self.assertEqual(h3["x-ratelimit-limit"], "2")
+        self.assertEqual(h3["x-ratelimit-remaining"], "0")
+        self.assertTrue(int(h3["retry-after"]) >= 1)
+        payload = json.loads(b3.decode("utf-8"))
+        self.assertEqual(payload["error"]["code"], "RATE_LIMITED")
+
+        # Window advances -> allowed again
+        now[0] += 61.0
+        s4, h4, _ = self._invoke_middleware(mw, "POST", "/api/extract")
+        self.assertEqual(s4, 200)
+        self.assertEqual(h4["x-ratelimit-remaining"], "1")
+
+        # /api/harvesters/run & /jobs/start share harvester bucket (limit 1)
+        hs1, hh1, _ = self._invoke_middleware(mw, "POST", "/api/harvesters/run")
+        self.assertEqual(hs1, 200)
+        self.assertEqual(hh1["x-ratelimit-limit"], "1")
+        hs2, _, _ = self._invoke_middleware(mw, "POST", "/api/harvesters/jobs/start")
+        self.assertEqual(hs2, 429)
+
+    def test_health_never_limited_and_disabled_bypass(self) -> None:
+        from backend.core.rate_limit import (
+            RateLimitMiddleware,
+            SlidingWindowRateLimiter,
+        )
+
+        mw = RateLimitMiddleware(
+            None,
+            enabled=True,
+            extract_per_min=1,
+            harvester_per_min=1,
+            limiter=SlidingWindowRateLimiter(),
+        )
+        for _ in range(5):
+            st, hdrs, _ = self._invoke_middleware(mw, "GET", "/api/health")
+            self.assertEqual(st, 200)
+            self.assertNotIn("x-ratelimit-limit", hdrs)
+
+        disabled_mw = RateLimitMiddleware(
+            None,
+            enabled=False,
+            extract_per_min=1,
+            limiter=SlidingWindowRateLimiter(),
+        )
+        for _ in range(5):
+            st, hdrs, _ = self._invoke_middleware(disabled_mw, "POST", "/api/extract")
+            self.assertEqual(st, 200)
+            self.assertNotIn("x-ratelimit-limit", hdrs)
+
+    def test_x_forwarded_for_ignored_unless_trusted(self) -> None:
+        from backend.core.rate_limit import (
+            RateLimitMiddleware,
+            SlidingWindowRateLimiter,
+        )
+
+        untrusted = RateLimitMiddleware(
+            None,
+            enabled=True,
+            extract_per_min=1,
+            trust_proxy_headers=False,
+            limiter=SlidingWindowRateLimiter(),
+        )
+        s1, _, _ = self._invoke_middleware(
+            untrusted,
+            "POST",
+            "/api/extract",
+            client_ip="10.0.0.1",
+            headers=[(b"x-forwarded-for", b"203.0.113.1")],
+        )
+        s2, _, _ = self._invoke_middleware(
+            untrusted,
+            "POST",
+            "/api/extract",
+            client_ip="10.0.0.1",
+            headers=[(b"x-forwarded-for", b"203.0.113.2")],
+        )
+        self.assertEqual(s1, 200)
+        self.assertEqual(s2, 429)  # spoofed XFF ignored -> same client_ip bucket
+
+        trusted = RateLimitMiddleware(
+            None,
+            enabled=True,
+            extract_per_min=1,
+            trust_proxy_headers=True,
+            limiter=SlidingWindowRateLimiter(),
+        )
+        t1, _, _ = self._invoke_middleware(
+            trusted,
+            "POST",
+            "/api/extract",
+            client_ip="10.0.0.1",
+            headers=[(b"x-forwarded-for", b"203.0.113.1, 10.0.0.1")],
+        )
+        t2, _, _ = self._invoke_middleware(
+            trusted,
+            "POST",
+            "/api/extract",
+            client_ip="10.0.0.1",
+            headers=[(b"x-forwarded-for", b"203.0.113.2, 10.0.0.1")],
+        )
+        self.assertEqual(t1, 200)
+        self.assertEqual(t2, 200)  # trusted proxy distinguishes first hop
+
+    def test_settings_rate_limit_env_parsing_and_app_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_file = Path(tmpdir) / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "RATE_LIMIT_ENABLED=false",
+                        "RATE_LIMIT_EXTRACT_PER_MIN=7",
+                        "RATE_LIMIT_HARVESTER_PER_MIN=12",
+                        "TRUST_PROXY_HEADERS=true",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=False):
+                for k in (
+                    "RATE_LIMIT_ENABLED",
+                    "RATE_LIMIT_EXTRACT_PER_MIN",
+                    "RATE_LIMIT_HARVESTER_PER_MIN",
+                    "TRUST_PROXY_HEADERS",
+                ):
+                    os.environ.pop(k, None)
+                cfg = Settings.from_env(env_file=env_file)
+
+        self.assertFalse(cfg.rate_limit_enabled)
+        self.assertEqual(cfg.rate_limit_extract_per_min, 7)
+        self.assertEqual(cfg.rate_limit_harvester_per_min, 12)
+        self.assertTrue(cfg.trust_proxy_headers)
+
+        app1 = create_app(cfg)
+        app2 = create_app(cfg)
+        self.assertIsNot(app1.state.rate_limiter, app2.state.rate_limiter)
+
+
 if __name__ == "__main__":
     unittest.main()

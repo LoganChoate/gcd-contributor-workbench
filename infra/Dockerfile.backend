@@ -7,21 +7,21 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install system OCR baseline (Tesseract) and create non-root user
+# Install system OCR baseline (Tesseract + English traineddata) and create non-root user
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tesseract-ocr \
+    && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 workbench \
     && useradd --uid 10001 --gid workbench --create-home --shell /usr/sbin/nologin workbench
 
-# Install Python dependencies (includes always-on pillow + zxing-cpp barcode layer and OCR extras)
+# Copy packaging metadata and application code before installing so setuptools builds cleanly
 COPY pyproject.toml ./
-RUN pip install --upgrade pip \
-    && pip install ".[ocr]"
-
-# Copy application code
 COPY backend ./backend
 COPY shared ./shared
+
+# Install Python dependencies (includes always-on pillow + zxing-cpp barcode layer, certifi TLS, and OCR extras)
+RUN pip install --upgrade pip \
+    && pip install ".[ocr]"
 
 # Ensure data directories exist with proper ownership
 RUN mkdir -p /app/data /app/data/dumps /app/data/uploads \

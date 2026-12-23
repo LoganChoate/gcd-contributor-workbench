@@ -39,6 +39,7 @@ from backend.core.errors import (
     WorkbenchError,
     register_exception_handlers,
 )
+from backend.core.rate_limit import RateLimitMiddleware, SlidingWindowRateLimiter
 from shared.schemas.models import (
     AuditSnapshotHistoryPoint,
     AuditSnapshotSummary,
@@ -140,12 +141,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     register_exception_handlers(application)
 
+    limiter = SlidingWindowRateLimiter()
+    application.state.rate_limiter = limiter
+
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.allowed_origins),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+    )
+    application.add_middleware(
+        RateLimitMiddleware,
+        enabled=cfg.rate_limit_enabled,
+        extract_per_min=cfg.rate_limit_extract_per_min,
+        harvester_per_min=cfg.rate_limit_harvester_per_min,
+        trust_proxy_headers=cfg.trust_proxy_headers,
+        limiter=limiter,
     )
     application.add_middleware(SecurityHeadersMiddleware)
 
